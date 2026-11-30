@@ -367,10 +367,9 @@ class Admission(models.Model):
 
     @property
     def total_fees(self):
-        """Total fees defined for this admission based on fee structure, payment_type and module.
-        Strictly prioritizes FeeStructure.total_amount for full_payment and token_amount for token
-        (as per requirement). Falls back to module-fee logic (ICSI/group adjustments) only for
-        other cases. Never falls back to ₹1 — uses course defaults or StudentFee instead.
+        """Total fees defined for this admission based on fee structure and selected group_module.
+        Resolves module-specific fees (e.g. module_1, module_2, or both/all modules) via _get_module_fee,
+        falling back to FeeStructure.total_amount, StudentFee, or course defaults.
         """
         from decimal import Decimal
         fs = self.fee_structure
@@ -384,17 +383,6 @@ class Admission(models.Model):
 
         if fs:
             from onboarding.views import _get_module_fee
-            # Priority: full_payment → total_amount; token → token_amount (direct from FS)
-            if self.payment_type in ['full_payment','token']:
-                total = getattr(fs, 'total_amount', 0)
-                if total and Decimal(str(total)) > Decimal('0'):
-                    return Decimal(str(total))
-            # elif self.payment_type == 'token':
-            #     token_amt = getattr(fs, 'token_amount', 0)
-            #     if token_amt and Decimal(str(token_amt)) > Decimal('0'):
-            #         return Decimal(str(token_amt))
-            # For finance or unset: use module fee (handles ICSI pay_yourself / pay_through_institute,
-            # group_module specific institute fees)
             fee = _get_module_fee(
                 fs,
                 self.group_module,
@@ -425,10 +413,27 @@ class Admission(models.Model):
     @property
     def remaining_fees(self):
         """
-        Calculates remaining fee strictly from total fees minus verified paid amount:
-        max(0, total_fees - paid_amount).
+        Calculates remaining fee from total fees:
+        - If verified payments exist (paid_amount > 0), returns max(0, total_fees - paid_amount).
+        - If payment_type == 'token' (before payment is verified), returns max(0, total_fees - token_amount)
+          so the remaining balance after the token payment is reflected.
+        - Otherwise returns max(0, total_fees - paid_amount).
         """
-        return max(Decimal('0'), self.total_fees - self.paid_amount)
+        total = self.total_fees
+        paid = self.paid_amount
+        if paid > Decimal('0'):
+            return max(Decimal('0'), total - paid)
+        if self.payment_type == 'token':
+            token_amt = Decimal(
+                str(
+                    (getattr(self.fee_structure, 'token_amount', 0) if self.fee_structure else 0)
+                    or self.payment_amount
+                    or 0
+                )
+            )
+            if Decimal('0') < token_amt < total:
+                return max(Decimal('0'), total - token_amt)
+        return max(Decimal('0'), total - paid)
 
     @property
     def token_payment_terms_note(self):
@@ -677,8 +682,8 @@ class Admission(models.Model):
             item['token_amount'] = token_amt
             item['paid_amount'] = paid_amt
             item['remaining_fees'] = rem_fee
-            item.setdefault('terms_note', self.token_payment_terms_note)
-            item.setdefault('fee_terms_note', self.token_payment_terms_note)
+            item['terms_note'] = self.token_payment_terms_note
+            item['fee_terms_note'] = self.token_payment_terms_note
 
             expected_amount = Decimal(str(self.payment_amount or 0))
             if expected_amount <= 0 or (p_type == 'token' and total_fee > 0 and expected_amount >= Decimal(str(total_fee)) and token_amt > 0):
