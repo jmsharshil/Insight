@@ -17,6 +17,7 @@ from .models import (
     BatchHistory,
     DigitalIDCard,
     StudentStatusHistory,
+    CourseUpgrade,
 )
 
 logger = logging.getLogger(__name__)
@@ -391,7 +392,443 @@ class StudentService:
         logger.info(f"ID card {'created' if created else 'regenerated'} for {student.admission_number}")
         return id_card
 
-    # ── Build QR Identity Payload ─────────────────────────────────────────────
+    # ── Course Upgrade: CSEET → CS Executive ─────────────────────────────────
+
+    @staticmethod
+    def _resolve_cs_exec_course(organization=None):
+        """Resolve the active CS Executive Course object (org-scoped when available)."""
+        from batches.models import Course
+
+        qs = Course.objects.filter(is_active=True)
+        if organization:
+            org_qs = qs.filter(organization=organization)
+            if org_qs.exists():
+                qs = org_qs
+        return (
+            qs.filter(levels__course_type='cs_executive').first()
+            or qs.filter(levels__name__icontains='executive').first()
+            or qs.filter(name__icontains='executive').first()
+            or qs.first()
+        )
+
+    @staticmethod
+    def _resolve_or_create_cs_exec_batch(
+        student: 'Student',
+        group_module: str,
+        batch_attempt: str,
+        attempt_year: int,
+        create_if_missing: bool = True,
+        preferred_batch=None,
+    ):
+        """
+        Find an active CS Executive batch with free capacity for the student's
+        branch/attempt/module/year, or auto-create one when create_if_missing=True.
+        """
+        from batches.models import Batch, BatchSequenceCounter
+        from batches.services import get_batch_dates
+        from django.db.models import Count, Q
+        from django.utils import timezone
+        from leads.models import COURSE_TYPE_CHOICES
+
+        course_type = 'cs_executive'
+        branch = student.branch
+        organization = getattr(branch, 'organization', None) if branch else None
+        today = timezone.now().date()
+
+        if preferred_batch is not None:
+            enrolled = preferred_batch.batch_students.count()
+            if (
+                preferred_batch.is_active
+                and (preferred_batch.end_date is None or preferred_batch.end_date >= today)
+                and enrolled < preferred_batch.max_students
+            ):
+                return preferred_batch
+
+        course_obj = StudentService._resolve_cs_exec_course(organization=organization)
+        if course_obj is None:
+            raise ValueError("No active Course found for CS Executive. Please create one first.")
+
+        def _norm(text):
+            return (text or '').upper().replace(' ', '').replace('_', '')
+
+        wanted = {_norm(course_type), _norm(dict(COURSE_TYPE_CHOICES).get(course_type, ''))}
+
+        common_qs = Batch.objects.filter(
+            batch_attempt=batch_attempt,
+            attempt_year=attempt_year,
+            group_module=group_module,
+            is_active=True,
+            end_date__gte=today,
+        )
+        if branch:
+            common_qs = common_qs.filter(branch=branch)
+        else:
+            common_qs = common_qs.filter(branch__isnull=True)
+
+        fs_batches = [
+            b for b in common_qs.filter(
+                fee_structure__isnull=False, fee_structure__level__isnull=False
+            ).select_related('fee_structure__level')
+            if _norm(b.fee_structure.level.name) in wanted
+        ]
+        fs_ids = [b.id for b in fs_batches]
+        legacy_qs = common_qs.filter(course=course_obj, fee_structure__isnull=True)
+
+        candidates = (
+            Batch.objects.filter(Q(id__in=fs_ids) | Q(id__in=legacy_qs.values('id')))
+            .distinct()
+            .annotate(enrolled_count=Count('batch_students'))
+            .order_by('created_at')
+        )
+
+        for candidate in candidates:
+            if candidate.enrolled_count < candidate.max_students:
+                return candidate
+
+        if not create_if_missing:
+            return None
+
+        counter_kwargs = {
+            'course_type': course_type,
+            'batch_attempt': batch_attempt,
+            'attempt_year': attempt_year,
+        }
+        if branch:
+            counter_kwargs['branch'] = branch
+        counter, _ = BatchSequenceCounter.objects.select_for_update().get_or_create(
+            **counter_kwargs,
+            defaults={'last_sequence': 100},
+        )
+        counter.last_sequence += 1
+        counter.save(update_fields=['last_sequence'])
+        sequence = counter.last_sequence
+        year_suffix = str(attempt_year)[-2:]
+
+        branch_prefix = ''
+        if branch and getattr(branch, 'name', None):
+            try:
+                parts = branch.name.split('-')
+                branch_prefix = (
+                    f"{parts[-1].lstrip('0') or '0'}" if len(parts) >= 2
+                    else branch.name[:3].upper()
+                )
+            except Exception:
+                branch_prefix = 'BXX'
+
+        gm_part = group_module.upper() if group_module else ''
+        base = f"CS_EXECUTIVE_{batch_attempt.upper()}_{year_suffix}_{gm_part}_{sequence}"
+        batch_name = f"{branch_prefix}_{base}" if branch_prefix else base
+
+        batch_start, batch_end = get_batch_dates(
+            course=course_type,
+            batch_attempt=batch_attempt,
+            group_module=group_module,
+            attempt_year=attempt_year,
+        )
+        if batch_start < today:
+            batch_start = today
+
+        new_batch = Batch.objects.create(
+            course=course_obj,
+            name=batch_name,
+            batch_attempt=batch_attempt,
+            attempt_year=attempt_year,
+            group_module=group_module,
+            auto_sequence=sequence,
+            is_auto_created=True,
+            is_active=True,
+            start_date=batch_start,
+            end_date=batch_end,
+            organization=organization,
+            branch=branch,
+        )
+        logger.info(
+            f"[CourseUpgrade] Created new CS Executive batch {new_batch.name} "
+            f"for student {student.admission_number}"
+        )
+        return new_batch
+
+    @staticmethod
+    @transaction.atomic
+    def initiate_upgrade(
+        student: 'Student',
+        group_module: str,
+        batch_attempt: str,
+        acting_user=None,
+        fee_structure_id=None,
+        batch_id=None,
+        notes: str = '',
+    ) -> 'CourseUpgrade':
+        """
+        Initiates a CSEET → CS Executive upgrade:
+          1. Validates student is currently on CSEET and has no pending upgrade.
+          2. Finds matching FeeStructure and creates StudentFee + default InstallmentPlan.
+          3. Pre-links an existing CS Executive batch if available (or leaves None to
+             auto-create upon payment confirmation).
+          4. Creates and returns a CourseUpgrade record (`status='payment_pending'`).
+        The student is NOT transferred until payment is verified/confirmed.
+        """
+        from datetime import timedelta
+        from decimal import Decimal
+        from django.db.models import Q
+        from django.utils import timezone
+        from fees.models import FeeStructure, InstallmentItem, InstallmentPlan, StudentFee
+        from fees.utils import get_installment_plan_status
+        from batches.models import Batch
+        from batches.services import get_exam_attempt_year
+
+        if student.course != 'cseet':
+            raise ValueError(
+                f"Student {student.admission_number} is on course '{student.course}', "
+                "not 'cseet'. Only CSEET students can be upgraded."
+            )
+
+        pending = CourseUpgrade.objects.filter(
+            student=student,
+            status__in=['payment_pending', 'payment_submitted'],
+        ).first()
+        if pending:
+            raise ValueError(
+                f"Student {student.admission_number} already has a pending upgrade "
+                f"(id={pending.id}, status={pending.status})."
+            )
+
+        course_type = 'cs_executive'
+        branch = student.branch
+        organization = getattr(branch, 'organization', None) if branch else None
+        today = timezone.now().date()
+
+        attempt_year = get_exam_attempt_year(
+            course=course_type,
+            batch_attempt=batch_attempt,
+            group_module=group_module,
+            form_date=today,
+        )
+
+        course_obj = StudentService._resolve_cs_exec_course(organization=organization)
+        if course_obj is None:
+            raise ValueError("No active Course found for CS Executive. Please create one first.")
+
+        # ── Resolve FeeStructure (required because StudentFee.fee_structure is NOT NULL) ──
+        fs = None
+        if fee_structure_id:
+            try:
+                fs = FeeStructure.objects.get(id=fee_structure_id, is_active=True)
+            except FeeStructure.DoesNotExist:
+                raise ValueError(f"FeeStructure {fee_structure_id} not found or inactive.")
+        else:
+            base_fs = FeeStructure.objects.filter(is_active=True, is_combo=False)
+            if organization:
+                org_fs = base_fs.filter(
+                    Q(course__organization=organization) | Q(course__organization__isnull=True)
+                )
+                if org_fs.exists():
+                    base_fs = org_fs
+
+            cs_exec_fs = base_fs.filter(
+                Q(level__course_type=course_type)
+                | Q(level__name__icontains='CS Executive')
+                | Q(level__name__icontains='executive')
+                | Q(name__icontains='CS_EXECUTIVE')
+                | Q(name__icontains='CS Executive')
+            )
+            if not cs_exec_fs.exists():
+                cs_exec_fs = base_fs.filter(course=course_obj)
+
+            fs = (
+                cs_exec_fs.filter(attempt=batch_attempt, group_module=group_module).first()
+                or cs_exec_fs.filter(group_module=group_module).first()
+                or cs_exec_fs.filter(attempt=batch_attempt).first()
+                or cs_exec_fs.first()
+            )
+
+        if fs is None:
+            raise ValueError(
+                "No active CS Executive FeeStructure found. "
+                "Please create a CS Executive FeeStructure or pass fee_structure_id."
+            )
+
+        # Create StudentFee + default InstallmentPlan/Item (mirrors fees.services.create_student_fee)
+        due_date = today + timedelta(days=30)
+        student_fee = StudentFee.objects.create(
+            student=student,
+            fee_structure=fs,
+            total_amount=fs.total_amount,
+            discount=Decimal('0'),
+            amount_paid=Decimal('0'),
+            status='approval_pending',
+            due_date=due_date,
+        )
+        level_name = (
+            (fs.level.name if fs.level_id else '')
+            or (fs.course.name if fs.course_id else '')
+            or 'CS Executive'
+        )
+        plan_status = get_installment_plan_status(level_name, 1)
+        plan = InstallmentPlan.objects.create(
+            student_fee=student_fee,
+            created_by=acting_user,
+            status=plan_status,
+        )
+        InstallmentItem.objects.create(
+            plan=plan,
+            amount=student_fee.total_amount,
+            due_date=due_date,
+            is_paid=False,
+        )
+
+        # Resolve optional explicit batch or existing matching batch (do NOT create a new
+        # batch prematurely before payment is confirmed; complete_upgrade creates it if missing)
+        preferred_batch = None
+        if batch_id:
+            try:
+                preferred_batch = Batch.objects.get(id=batch_id, is_active=True)
+            except Batch.DoesNotExist:
+                raise ValueError(f"Batch {batch_id} not found or inactive.")
+        else:
+            preferred_batch = StudentService._resolve_or_create_cs_exec_batch(
+                student=student,
+                group_module=group_module,
+                batch_attempt=batch_attempt,
+                attempt_year=attempt_year,
+                create_if_missing=False,
+            )
+
+        upgrade = CourseUpgrade.objects.create(
+            student=student,
+            from_course='cseet',
+            to_course='cs_executive',
+            group_module=group_module,
+            batch_attempt=batch_attempt,
+            attempt_year=attempt_year,
+            new_batch=preferred_batch,
+            student_fee=student_fee,
+            status='payment_pending',
+            initiated_by=acting_user,
+            notes=notes,
+        )
+        logger.info(
+            f"[CourseUpgrade] Initiated upgrade {upgrade.id} for student "
+            f"{student.admission_number} → CS Executive (fee=₹{fs.total_amount}, "
+            f"pre_batch={preferred_batch.name if preferred_batch else 'will auto-create on payment'})"
+        )
+        return upgrade
+
+    @staticmethod
+    @transaction.atomic
+    def complete_upgrade(
+        upgrade: 'CourseUpgrade',
+        acting_user=None,
+        require_verified_payment: bool = True,
+    ) -> 'CourseUpgrade':
+        """
+        Completes the course upgrade ONLY after payment is verified:
+          - Verifies that the linked StudentFee has at least one verified Payment
+          - Finds or auto-creates a CS Executive batch with room
+          - Updates Student.course, group_module, batch_attempt, batch, current_batch_name
+          - Enrols in BatchStudent & logs BatchHistory
+          - Marks upgrade.status = 'completed'
+        """
+        from batches.models import BatchStudent
+        from django.utils import timezone
+        from fees.models import Payment
+
+        upgrade = CourseUpgrade.objects.select_for_update(of=('self',)).select_related(
+            'student', 'new_batch', 'student_fee'
+        ).get(pk=upgrade.pk)
+
+        if upgrade.status == 'completed':
+            return upgrade
+        if upgrade.status == 'cancelled':
+            raise ValueError(f"Upgrade {upgrade.id} is cancelled and cannot be completed.")
+
+        if require_verified_payment and upgrade.student_fee_id:
+            has_verified_payment = Payment.objects.filter(
+                student_fee_id=upgrade.student_fee_id,
+                status='verified',
+            ).exists()
+            if not has_verified_payment:
+                raise ValueError(
+                    "Cannot complete course upgrade: payment for the upgrade fee "
+                    "has not been verified yet."
+                )
+
+        student = upgrade.student
+        attempt_year = upgrade.attempt_year or timezone.now().year
+        new_batch = StudentService._resolve_or_create_cs_exec_batch(
+            student=student,
+            group_module=upgrade.group_module,
+            batch_attempt=upgrade.batch_attempt,
+            attempt_year=attempt_year,
+            create_if_missing=True,
+            preferred_batch=upgrade.new_batch,
+        )
+
+        Student.objects.filter(pk=student.pk).update(
+            course='cs_executive',
+            group_module=upgrade.group_module,
+            batch_attempt=upgrade.batch_attempt,
+            batch=new_batch,
+            current_batch_name=new_batch.name if new_batch else '',
+        )
+        student.course = 'cs_executive'
+        student.group_module = upgrade.group_module
+        student.batch_attempt = upgrade.batch_attempt
+        student.batch = new_batch
+        student.current_batch_name = new_batch.name if new_batch else ''
+
+        if new_batch:
+            BatchStudent.objects.get_or_create(batch=new_batch, student=student)
+
+        BatchHistory.objects.create(
+            student=student,
+            batch_name=new_batch.name if new_batch else 'CS Executive (no batch)',
+            reason=f'Course upgrade from CSEET to CS Executive (upgrade id={upgrade.id})',
+            changed_by=acting_user,
+        )
+
+        upgrade.new_batch = new_batch
+        upgrade.status = 'completed'
+        upgrade.completed_at = timezone.now()
+        upgrade.completed_by = acting_user
+        upgrade.save(update_fields=['new_batch', 'status', 'completed_at', 'completed_by'])
+
+        logger.info(
+            f"[CourseUpgrade] Completed upgrade {upgrade.id}: "
+            f"student {student.admission_number} → CS Executive "
+            f"batch={new_batch.name if new_batch else 'N/A'}"
+        )
+        return upgrade
+
+    @staticmethod
+    @transaction.atomic
+    def cancel_upgrade(upgrade: 'CourseUpgrade', acting_user=None, reason: str = '') -> 'CourseUpgrade':
+        """Cancel a pending upgrade and clean up unpaid fee if no payments exist."""
+        if upgrade.status in ('completed', 'cancelled'):
+            raise ValueError(f"Upgrade {upgrade.id} is already {upgrade.status}.")
+        if upgrade.student_fee_id and upgrade.student_fee.payments.filter(status='verified').exists():
+            raise ValueError(
+                f"Cannot cancel upgrade {upgrade.id}: a verified payment already exists on its fee."
+            )
+
+        fee_to_delete = None
+        if upgrade.student_fee_id and not upgrade.student_fee.payments.exists():
+            fee_to_delete = upgrade.student_fee
+
+        upgrade.status = 'cancelled'
+        if fee_to_delete:
+            upgrade.student_fee = None
+        if reason:
+            upgrade.notes = (upgrade.notes + f'\nCancelled: {reason}').strip()
+        upgrade.save(update_fields=['status', 'student_fee', 'notes'])
+
+        if fee_to_delete:
+            fee_to_delete.delete()
+
+        logger.info(
+            f"[CourseUpgrade] Cancelled upgrade {upgrade.id} for {upgrade.student.admission_number}"
+        )
+        return upgrade
 
     @staticmethod
     def get_qr_identity_data(student: Student, request=None) -> dict:

@@ -14,8 +14,14 @@ from django_filters.rest_framework import DjangoFilterBackend
 
 from core.utils import apply_filters
 
-from .models import Student, InventoryIssue
-from .serializers import (StudentListSerializer,StudentDetailSerializer,StudentSelfProfileSerializer,StudentUpdateSerializer,StudentStatusUpdateSerializer,BatchAllocateSerializer,DocumentUploadSerializer,InventoryIssueCreateSerializer,InventoryIssueReadSerializer,QRIdentitySerializer,)
+from .models import Student, InventoryIssue, CourseUpgrade
+from .serializers import (
+    StudentListSerializer, StudentDetailSerializer, StudentSelfProfileSerializer,
+    StudentUpdateSerializer, StudentStatusUpdateSerializer, BatchAllocateSerializer,
+    DocumentUploadSerializer, InventoryIssueCreateSerializer, InventoryIssueReadSerializer,
+    QRIdentitySerializer, CourseUpgradeInitiateSerializer, CourseUpgradeCompleteSerializer,
+    CourseUpgradeReadSerializer, CourseUpgradeCancelSerializer,
+)
 from .utils import StudentService
 
 logger = logging.getLogger(__name__)
@@ -422,4 +428,282 @@ class StudentInventoryView(APIView):
                 'data'   : InventoryIssueReadSerializer(issue).data,
             },
             status=status.HTTP_201_CREATED,
+        )
+
+
+
+# ── Course Upgrade Views (CSEET → CS Executive) ──────────────────────────────
+
+UPGRADE_ALLOWED_ROLES = ('student', 'parents')
+
+PAYMENT_VERIFY_ROLES = ('super_admin', 'accountant')
+
+
+class CourseUpgradeInitiateView(APIView):
+    """
+    POST /api/v1/students/<student_id>/upgrade-course/
+    Allows the student or their linked parent to initiate a CSEET → CS Executive upgrade:
+      - Creates StudentFee + InstallmentPlan for CS Executive
+      - Creates CourseUpgrade (status='payment_pending')
+      - Student is NOT transferred until payment is confirmed/verified.
+    """
+
+    def post(self, request, student_id):
+        role = getattr(request.user, 'role', None)
+        if role not in UPGRADE_ALLOWED_ROLES:
+            return Response(
+                {'success': False, 'message': 'Only the student or their linked parent can initiate a course upgrade.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        student = _get_student(request, student_id)
+        if not student:
+            return _not_found(student_id)
+
+        serializer = CourseUpgradeInitiateSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(
+                {'success': False, 'errors': serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            upgrade = StudentService.initiate_upgrade(
+                student=student,
+                group_module=serializer.validated_data['group_module'],
+                batch_attempt=serializer.validated_data['batch_attempt'],
+                acting_user=request.user if request.user.is_authenticated else None,
+                fee_structure_id=serializer.validated_data.get('fee_structure_id'),
+                batch_id=serializer.validated_data.get('batch_id'),
+                notes=serializer.validated_data.get('notes', ''),
+            )
+        except ValueError as exc:
+            return Response(
+                {'success': False, 'message': str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        return Response(
+            {
+                'success': True,
+                'message': (
+                    'Course upgrade initiated. Please confirm/verify the upgrade fee payment '
+                    'to complete the transfer to CS Executive.'
+                ),
+                'data': CourseUpgradeReadSerializer(upgrade).data,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class CourseUpgradeCompleteView(APIView):
+    """
+    POST /api/students/<student_id>/upgrade-course/<upgrade_id>/complete/
+    Confirms payment (if inline payment_mode provided, records & verifies it first)
+    and completes the transfer to CS Executive, auto-creating a batch if needed.
+    """
+
+    def post(self, request, student_id, upgrade_id):
+        role = getattr(request.user, 'role', None)
+        if role not in UPGRADE_ALLOWED_ROLES + PAYMENT_VERIFY_ROLES:
+            return Response(
+                {'success': False, 'message': 'You do not have permission to complete a course upgrade.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        student = _get_student(request, student_id)
+        if not student:
+            return _not_found(student_id)
+
+        try:
+            upgrade = CourseUpgrade.objects.select_related('student', 'student_fee', 'new_batch').get(
+                id=upgrade_id, student=student
+            )
+        except CourseUpgrade.DoesNotExist:
+            return Response(
+                {'success': False, 'message': f'CourseUpgrade {upgrade_id} not found for this student.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if upgrade.status == 'completed':
+            return Response(
+                {
+                    'success': True,
+                    'message': 'Course upgrade is already completed.',
+                    'data': CourseUpgradeReadSerializer(upgrade).data,
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        if upgrade.status == 'cancelled':
+            return Response(
+                {'success': False, 'message': 'Cannot complete a cancelled course upgrade.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = CourseUpgradeCompleteSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(
+                {'success': False, 'errors': serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        data = serializer.validated_data
+
+        # If inline payment confirmation details are provided, verify permission & record+verify Payment
+        if data.get('payment_mode'):
+            from onboarding.notifications import user_has_payment_role
+            if not user_has_payment_role(request.user, PAYMENT_VERIFY_ROLES):
+                return Response(
+                    {
+                        'success': False,
+                        'message': 'Only Super Admin or Accountant can confirm and verify upgrade payments inline.',
+                    },
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+            if not upgrade.student_fee:
+                return Response(
+                    {'success': False, 'message': 'No upgrade fee found to record payment against.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            from django.utils import timezone
+            from fees.models import Payment
+
+            fee = upgrade.student_fee
+            pay_amount = data.get('amount') or fee.amount_due
+            if pay_amount <= 0:
+                return Response(
+                    {'success': False, 'message': 'Payment amount must be greater than zero.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            first_item = None
+            plan = fee.installment_plans.first()
+            if plan:
+                first_item = plan.items.filter(is_paid=False).first()
+
+            Payment.objects.create(
+                student=student,
+                student_fee=fee,
+                installment_item=first_item,
+                amount=pay_amount,
+                payment_mode=data['payment_mode'],
+                transaction_ref=data.get('transaction_ref', ''),
+                payment_date=data.get('payment_date') or timezone.now().date(),
+                note=data.get('note', '') or f'Confirmed during CS Executive upgrade ({upgrade.id})',
+                status='verified',
+                recorded_by=request.user if request.user.is_authenticated else None,
+                verified_by=request.user if request.user.is_authenticated else None,
+                verified_at=timezone.now(),
+            )
+            upgrade.refresh_from_db()
+            if upgrade.status == 'completed':
+                return Response(
+                    {
+                        'success': True,
+                        'message': 'Payment confirmed and student upgraded to CS Executive.',
+                        'data': CourseUpgradeReadSerializer(upgrade).data,
+                    },
+                    status=status.HTTP_200_OK,
+                )
+
+        try:
+            upgrade = StudentService.complete_upgrade(
+                upgrade=upgrade,
+                acting_user=request.user if request.user.is_authenticated else None,
+                require_verified_payment=True,
+            )
+        except ValueError as exc:
+            return Response(
+                {'success': False, 'message': str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        return Response(
+            {
+                'success': True,
+                'message': 'Student upgraded to CS Executive successfully.',
+                'data': CourseUpgradeReadSerializer(upgrade).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class CourseUpgradeCancelView(APIView):
+    """
+    POST /api/students/<student_id>/upgrade-course/<upgrade_id>/cancel/
+    Cancels a pending course upgrade.
+    """
+
+    def post(self, request, student_id, upgrade_id):
+        role = getattr(request.user, 'role', None)
+        if role not in UPGRADE_ALLOWED_ROLES:
+            return Response(
+                {'success': False, 'message': 'Only the student or their linked parent can cancel a course upgrade.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        student = _get_student(request, student_id)
+        if not student:
+            return _not_found(student_id)
+
+        try:
+            upgrade = CourseUpgrade.objects.get(id=upgrade_id, student=student)
+        except CourseUpgrade.DoesNotExist:
+            return Response(
+                {'success': False, 'message': f'CourseUpgrade {upgrade_id} not found for this student.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        serializer = CourseUpgradeCancelSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(
+                {'success': False, 'errors': serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            upgrade = StudentService.cancel_upgrade(
+                upgrade=upgrade,
+                acting_user=request.user if request.user.is_authenticated else None,
+                reason=serializer.validated_data.get('reason', ''),
+            )
+        except ValueError as exc:
+            return Response(
+                {'success': False, 'message': str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        return Response(
+            {
+                'success': True,
+                'message': 'Course upgrade cancelled.',
+                'data': CourseUpgradeReadSerializer(upgrade).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class CourseUpgradeHistoryView(APIView):
+    """
+    GET /api/students/<student_id>/upgrade-history/
+    Lists all course upgrade records for the student.
+    """
+
+    def get(self, request, student_id):
+        student = _get_student(request, student_id)
+        if not student:
+            return _not_found(student_id)
+
+        upgrades = (
+            CourseUpgrade.objects
+            .filter(student=student)
+            .select_related('student', 'new_batch', 'student_fee', 'initiated_by', 'completed_by')
+        )
+        serializer = CourseUpgradeReadSerializer(upgrades, many=True)
+        return Response(
+            {'success': True, 'count': upgrades.count(), 'data': serializer.data},
+            status=status.HTTP_200_OK,
         )

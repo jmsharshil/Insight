@@ -591,8 +591,15 @@ class PaymentVerifyView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        admission = payment.admission or (
-            payment.student.admission if getattr(payment, 'student', None) and hasattr(payment.student, 'admission') else None
+        from students.models import CourseUpgrade
+        is_upgrade_fee = bool(
+            payment.student_fee_id
+            and CourseUpgrade.objects.filter(student_fee_id=payment.student_fee_id).exists()
+        )
+        admission = None if is_upgrade_fee else (
+            payment.admission or (
+                payment.student.admission if getattr(payment, 'student', None) and hasattr(payment.student, 'admission') else None
+            )
         )
         is_level1_role = (user_has_payment_role(request.user, level1_approver_roles) and not user_has_payment_role(request.user, {'super_admin'}))
 
