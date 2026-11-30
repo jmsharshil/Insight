@@ -383,6 +383,45 @@ def send_admission_payment_notification(
         except Exception as pdf_err:
             logger.error(f"[Razorpay] ADM receipt PDF generation failed: {pdf_err}", exc_info=True)
 
+        # ── Save PDF to Payment.payment_document ────────────────────────────────────
+        # Look up the Payment record linked to this admission and persist the PDF so
+        # that the receipt is accessible via the admin/portal (payment_document field).
+        adm_payment_obj = None
+        if pdf_bytes:
+            try:
+                from .models import Payment as _Payment
+                from django.core.files.base import ContentFile as _ContentFile
+                # Prefer the payment that matches this specific Razorpay transaction ID
+                _qs = _Payment.objects.filter(admission=admission)
+                if rp_payment_id:
+                    adm_payment_obj = _qs.filter(transaction_ref=rp_payment_id).first()
+                if adm_payment_obj is None:
+                    adm_payment_obj = _qs.order_by('-created_at').first()
+                if adm_payment_obj and not (
+                    adm_payment_obj.payment_document and adm_payment_obj.payment_document.name
+                ):
+                    adm_payment_obj.payment_document.save(
+                        pdf_filename, _ContentFile(pdf_bytes), save=True
+                    )
+                    logger.info(
+                        f"[Razorpay] ADM receipt PDF saved to payment_document "
+                        f"(payment id={adm_payment_obj.id})"
+                    )
+                elif adm_payment_obj:
+                    logger.debug(
+                        f"[Razorpay] payment_document already set for payment {adm_payment_obj.id} — skipping save"
+                    )
+                else:
+                    logger.warning(
+                        f"[Razorpay] No Payment record found for admission {admission.id} — "
+                        f"cannot save to payment_document"
+                    )
+            except Exception as doc_save_err:
+                logger.error(
+                    f"[Razorpay] ADM receipt PDF save to payment_document failed: {doc_save_err}",
+                    exc_info=True,
+                )
+
         # ── Build recipient email list ──────────────────────────────────────────────
         raw_recipients = set()
         if getattr(admission, 'email', None):
@@ -453,16 +492,28 @@ def send_admission_payment_notification(
                     f"— Insight Institute of Professional Studies"
                 )
 
-                # Upload PDF to Azure Blob and share as WhatsApp document
+                # Derive a public URL for the WhatsApp document link.
+                # Prefer the URL from the payment_document field (already saved above);
+                # fall back to a direct blob upload if that wasn't possible.
                 pdf_public_url = None
-                if pdf_bytes:
+                if adm_payment_obj and getattr(adm_payment_obj, 'payment_document', None) and adm_payment_obj.payment_document.name:
+                    try:
+                        pdf_public_url = adm_payment_obj.payment_document.url
+                        logger.info(
+                            f"[Razorpay] Using payment_document URL for WhatsApp: {pdf_public_url}"
+                        )
+                    except Exception as url_err:
+                        logger.warning(
+                            f"[Razorpay] Could not get payment_document URL: {url_err}; will try direct upload"
+                        )
+                if not pdf_public_url and pdf_bytes:
                     try:
                         from django.core.files.base import ContentFile
                         from django.core.files.storage import default_storage
                         blob_path = f"receipts/admissions/{receipt_number}.pdf"
                         blob_name = default_storage.save(blob_path, ContentFile(pdf_bytes))
                         pdf_public_url = default_storage.url(blob_name)
-                        logger.info(f"[Razorpay] ADM receipt PDF uploaded to: {pdf_public_url}")
+                        logger.info(f"[Razorpay] ADM receipt PDF uploaded to blob (fallback): {pdf_public_url}")
                     except Exception as upload_err:
                         logger.error(f"[Razorpay] ADM PDF upload for WhatsApp failed: {upload_err}")
                 if pdf_public_url:
