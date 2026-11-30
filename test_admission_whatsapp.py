@@ -1,59 +1,99 @@
+import os
+import sys
+
 import requests
-import json
- 
+
+
 # Replace with the actual recipient's WhatsApp number (with country code, e.g., 918401611072)
-RECIPIENT_NUMBER = "918401611072"
-PHONE_NUMBER_ID = "1168578376348442"
-ACCESS_TOKEN = "EAA3kk7FBaZCIBSfO3yGnrqNyTlURSoReYETRyVZBnvrlcS56S7ZBnJUsCjAQ9wzH8GReo5N31DMCa7H1muvwvZC3l1ZCJoI8nvZCcW6OFrAcK4TAPJyFV9XZAc2LxncfivZAfJt2rqwf4TTzH4CZB5ZC732q93G8qqDPyeR4j5GdqCsuISpLZAJrJjdJOJmhnWiZCYUtB3j3UPwe065l2XmmyHQG2S384a0rzCllI1iTQN3p4mgIVhFjwReO84v63sgzoHFmZBdXLl6DSNAB1b68Nk3AX7ZBdWZASVEuskmm695ayihUtrIMJrvEx7PPV9yyr5yj0JaxB2Q3uMzKCQZD"
- 
-url = f"https://graph.facebook.com/v19.0/{PHONE_NUMBER_ID}/messages"
- 
-headers = {
-    "Authorization": f"Bearer {ACCESS_TOKEN}",
-    "Content-Type": "application/json"
-}
- 
-data = {
-    "messaging_product": "whatsapp",
-    "to": RECIPIENT_NUMBER,
-    "type": "template",
-    "template": {
-        "name": "admission_process",
-        "language": {
-            "code": "en"
-        },
-        "components": [
-            {
-                "type": "body",
-                "parameters": [
-                    {
-                        "type": "text",
-                        "text": "Rahul Mehta"
-                    },
-                    {
-                        "type": "text",
-                        "text": "Insight Institute of Professional Studies"
-                    }
-                ]
-            },
-            {
-                "type": "button",
-                "sub_type": "url",
-                "index": 0,
-                "parameters": [
-                    {
-                        "type": "text",
-                        "text": "insight/student/admission-form?id=1"
-                    }
-                ]
-            }
-        ]
+RECIPIENT_NUMBER = os.getenv("WHATSAPP_TEST_RECIPIENT", "918401611072")
+
+
+def _get_whatsapp_credentials():
+    """Load WhatsApp credentials from environment variables, .env, or Django settings."""
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv()
+    except ImportError:
+        pass
+
+    phone_number_id = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "")
+    access_token = os.getenv("WHATSAPP_ACCESS_TOKEN", "")
+    if phone_number_id and access_token:
+        return phone_number_id, access_token
+
+    try:
+        import django
+        from django.conf import settings
+
+        if not settings.configured:
+            os.environ.setdefault("DJANGO_SETTINGS_MODULE", "insight.settings")
+            django.setup()
+        phone_number_id = getattr(settings, "WHATSAPP_PHONE_NUMBER_ID", "") or phone_number_id
+        access_token = getattr(settings, "WHATSAPP_ACCESS_TOKEN", "") or access_token
+    except Exception:
+        pass
+
+    return phone_number_id, access_token
+
+
+def main():
+    phone_number_id, access_token = _get_whatsapp_credentials()
+    if not phone_number_id or not access_token:
+        print("Missing WHATSAPP_PHONE_NUMBER_ID or WHATSAPP_ACCESS_TOKEN in environment/.env.")
+        sys.exit(1)
+
+    url = f"https://graph.facebook.com/v19.0/{phone_number_id}/messages"
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Content-Type": "application/json",
     }
-}
- 
-response = requests.post(url, headers=headers, json=data)
- 
-print(f"Status Code: {response.status_code}")
-print(f"Response: {response.json()}")
- 
- 
+    data = {
+        "messaging_product": "whatsapp",
+        "to": RECIPIENT_NUMBER,
+        "type": "template",
+        "template": {
+            "name": "admission_process",
+            "language": {
+                "code": "en",
+            },
+            "components": [
+                {
+                    "type": "body",
+                    "parameters": [
+                        {
+                            "type": "text",
+                            "text": "Rahul Mehta",
+                        },
+                        {
+                            "type": "text",
+                            "text": "Insight Institute of Professional Studies",
+                        },
+                    ],
+                },
+                {
+                    "type": "button",
+                    "sub_type": "url",
+                    "index": 0,
+                    "parameters": [
+                        {
+                            "type": "text",
+                            "text": "insight/student/admission-form?id=1",
+                        }
+                    ],
+                },
+            ],
+        },
+    }
+
+    response = requests.post(url, headers=headers, json=data, timeout=15)
+
+    print(f"Status Code: {response.status_code}")
+    try:
+        print(f"Response: {response.json()}")
+    except ValueError:
+        print(f"Response: {response.text}")
+
+
+if __name__ == "__main__":
+    main()
