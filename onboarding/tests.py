@@ -1255,6 +1255,50 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
         self.assertEqual(float(admission_token.total_fees), 40000.0)
         self.assertEqual(float(admission_token.remaining_fees), 35000.0)  # 40000 - 5000 token
 
+        # 3. Module 1 and Module 2 specific total_fees and remaining_fees (for token and full_payment)
+        for payment_type, exp_rem_m1, exp_rem_m2, exp_rem_both in (
+            ('token', Decimal('15000'), Decimal('20000'), Decimal('35000')),
+            ('full_payment', Decimal('20000'), Decimal('25000'), Decimal('40000')),
+        ):
+            adm_m1 = _make_admission(
+                email=f'm1_{payment_type}@example.com',
+                phone_student='9876543219',
+                fee_structure=self.fee_structure,
+                group_module='module_1',
+                payment_type=payment_type,
+                payment_choice='online',
+                icsi_fees_payment='pay_yourself',
+                status='form_pending',
+            )
+            self.assertEqual(adm_m1.total_fees, Decimal('20000'))
+            self.assertEqual(adm_m1.remaining_fees, exp_rem_m1)
+
+            adm_m2 = _make_admission(
+                email=f'm2_{payment_type}@example.com',
+                phone_student='9876543229',
+                fee_structure=self.fee_structure,
+                group_module='module_2',
+                payment_type=payment_type,
+                payment_choice='online',
+                icsi_fees_payment='pay_yourself',
+                status='form_pending',
+            )
+            self.assertEqual(adm_m2.total_fees, Decimal('25000'))
+            self.assertEqual(adm_m2.remaining_fees, exp_rem_m2)
+
+            adm_both = _make_admission(
+                email=f'both_{payment_type}@example.com',
+                phone_student='9876543239',
+                fee_structure=self.fee_structure,
+                group_module='both',
+                payment_type=payment_type,
+                payment_choice='online',
+                icsi_fees_payment='pay_yourself',
+                status='form_pending',
+            )
+            self.assertEqual(adm_both.total_fees, Decimal('40000'))
+            self.assertEqual(adm_both.remaining_fees, exp_rem_both)
+
     def test_icsi_payment_choice_sets_razorpay_amount_and_fee_totals(self):
         from onboarding.views import _setup_payment_bank_and_notify
 
