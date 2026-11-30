@@ -303,7 +303,17 @@ def _setup_payment_bank_and_notify(admission):
     """
     from fees.utils import select_bank_accounts_for_payment
     from fees.models import BankAccount
-    from fees.razorpay_service import create_payment_link
+    from fees.razorpay_service import create_payment_link, sync_admission_razorpay_status
+
+    try:
+        if getattr(admission, 'razorpay_payment_link_id', None) and not admission.is_razorpay_paid:
+            sync_admission_razorpay_status(admission)
+    except Exception as rp_err:
+        logger.warning(f"Razorpay sync warning in _setup_payment_bank_and_notify for admission {admission.id}: {rp_err}")
+
+    if admission.is_razorpay_paid or admission.status in ('enrolled', 'approved'):
+        logger.info(f"Admission {admission.id} is already Razorpay-paid/enrolled — skipping payment link setup.")
+        return
 
     from decimal import Decimal
     fs = getattr(admission, 'fee_structure', None)
@@ -383,7 +393,7 @@ def _setup_payment_bank_and_notify(admission):
     existing_rp_link = admission.razorpay_payment_link or ''
     if existing_rp_link:
         existing_amount = None
-        for entry in (admission.payment_history or []):
+        for entry in reversed(admission.payment_history or []):
             if entry.get('event') == 'payment_link_created':
                 try:
                     existing_amount = Decimal(str(entry.get('amount', 0)))
@@ -1130,6 +1140,12 @@ class AdmissionDetailView(APIView):
                 {'success': False, 'message': 'Admission not found.'},
                 status=status.HTTP_404_NOT_FOUND,
             )
+        if getattr(admission, 'razorpay_payment_link_id', None) and not admission.is_razorpay_paid:
+            try:
+                from fees.razorpay_service import sync_admission_razorpay_status
+                sync_admission_razorpay_status(admission)
+            except Exception as exc:
+                logger.warning(f"AdmissionDetailView Razorpay status sync failed for {admission.id}: {exc}")
         return Response(
             {'success': True, 'data': AdmissionDetailSerializer(admission).data},
             status=status.HTTP_200_OK,
@@ -1720,6 +1736,36 @@ class AdmissionPaymentSubmitView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
+        # Sync live Razorpay link status first — if user already paid on Razorpay, auto-approve immediately
+        if getattr(admission, 'razorpay_payment_link_id', None) and not admission.is_razorpay_paid:
+            try:
+                from fees.razorpay_service import sync_admission_razorpay_status
+                sync_admission_razorpay_status(admission)
+            except Exception as exc:
+                logger.warning(f"AdmissionPaymentSubmitView Razorpay status sync failed for {admission.id}: {exc}")
+
+        if admission.is_razorpay_paid and admission.status == 'enrolled':
+            return Response(
+                {
+                    'success': True,
+                    'message': 'Payment already verified and approved automatically via Razorpay.',
+                    'data': {
+                        'admission_id':            admission.admission_code,
+                        'status':                  admission.status,
+                        'status_display':          admission.get_status_display(),
+                        'transaction_id':          admission.transaction_id,
+                        'payment_choice':          admission.payment_choice,
+                        'total_fees':              admission.total_fees,
+                        'remaining_fees':          admission.remaining_fees,
+                        'is_paid':                 admission.is_paid,
+                        'is_razorpay_paid':        admission.is_razorpay_paid,
+                        'razorpay_payment_status': admission.razorpay_payment_status,
+                        'payment_history':         admission.get_payment_history_list(),
+                    },
+                },
+                status=status.HTTP_200_OK,
+            )
+
         if admission.status not in ('payment_pending', 'form_pending', 'approval_pending'):
             return Response(
                 {
@@ -2039,8 +2085,16 @@ class AdmissionPaymentSetupView(APIView):
             except Exception:
                 pass
 
-        # If regenerate/force requested, reset existing link so a new one is created
-        if data.get('force_new') or data.get('regenerate_link') or data.get('force_new_link'):
+        # Sync live Razorpay status before potentially resetting or regenerating links
+        if getattr(admission, 'razorpay_payment_link_id', None) and not admission.is_razorpay_paid:
+            try:
+                from fees.razorpay_service import sync_admission_razorpay_status
+                sync_admission_razorpay_status(admission)
+            except Exception as exc:
+                logger.warning(f"AdmissionPaymentSetupView Razorpay status sync failed for {admission.id}: {exc}")
+
+        # If regenerate/force requested (and not already paid via Razorpay), reset existing link so a new one is created
+        if not admission.is_razorpay_paid and (data.get('force_new') or data.get('regenerate_link') or data.get('force_new_link')):
             admission.razorpay_payment_link = None
             admission.razorpay_payment_link_id = None
             update_fields.extend(['razorpay_payment_link', 'razorpay_payment_link_id'])
@@ -2136,7 +2190,7 @@ class RazorpayWebhookView(APIView):
                 )
 
             event = payload.get('event', '')
-            if event in ('payment_link.paid', 'payment_link.partially_paid'):
+            if event in ('payment_link.paid', 'payment_link.partially_paid', 'payment.captured', 'order.paid'):
                 result = process_payment_link_paid_event(payload)
             elif event == 'refund.processed':
                 result = process_refund_processed_event(payload)

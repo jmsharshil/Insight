@@ -55,18 +55,19 @@ def handle_admission_finance_hook(admission) -> Optional[FinanceApplication]:
     if str(getattr(admission, "payment_type", "")).lower() != "finance":
         return None
 
+    finance_app = FinanceApplication.objects.filter(admission=admission).order_by("-id").first()
+    if finance_app:
+        return finance_app
+
     external_student_ref = f"INSIGHT-STU-{admission.id}"
     external_app_ref = f"INSIGHT-LOAN-{admission.id}"
 
-    finance_app, _ = FinanceApplication.objects.get_or_create(
+    return FinanceApplication.objects.create(
         admission=admission,
-        defaults={
-            "external_student_ref": external_student_ref,
-            "external_application_ref": external_app_ref,
-            "status": FinanceApplicationStatus.INITIATED,
-        },
+        external_student_ref=external_student_ref,
+        external_application_ref=external_app_ref,
+        status=FinanceApplicationStatus.INITIATED,
     )
-    return finance_app
 
 
 def enroll_student_from_finance(finance_app: FinanceApplication) -> Any:
@@ -123,6 +124,89 @@ class FinancePipelineService:
     def __init__(self, client: Optional[SchoFeeClient] = None):
         self.client = client or SchoFeeClient()
 
+    def create_student_only(
+        self,
+        finance_app: FinanceApplication,
+        student_info: Dict[str, Any],
+        applicant_info: Dict[str, Any],
+        document_files: Dict[int, Tuple[bytes, str, str]],
+        co_applicant_info: Optional[Dict[str, Any]] = None,
+    ) -> FinanceApplication:
+        """
+        Step 1: Upload documents and create student in SchoFee without creating a loan.
+        Sets status to STUDENT_CREATED and saves schofee_student_id.
+        """
+        try:
+            # 1. Upload documents
+            self._upload_pending_documents(finance_app, document_files or {})
+            finance_app.status = FinanceApplicationStatus.DOCUMENTS_UPLOADED
+            finance_app.save(update_fields=["status", "updated_at"])
+
+            # 2. Create student & participants
+            if not finance_app.schofee_student_id:
+                self._create_schofee_student(
+                    finance_app,
+                    student_info=student_info,
+                    applicant_info=applicant_info,
+                    co_applicant_info=co_applicant_info,
+                )
+            finance_app.status = FinanceApplicationStatus.STUDENT_CREATED
+            finance_app.save(update_fields=["status", "schofee_student_id", "updated_at"])
+            return finance_app
+        except SchoFeeAPIError as exc:
+            finance_app.last_error_code = exc.error_code
+            finance_app.last_error_message = exc.message
+            finance_app.last_trace_id = exc.trace_id
+            finance_app.status = FinanceApplicationStatus.FAILED
+            finance_app.save(update_fields=["last_error_code", "last_error_message", "last_trace_id", "status", "updated_at"])
+            raise
+
+    def create_loan_for_student(
+        self,
+        finance_app: FinanceApplication,
+        loan_terms: Dict[str, Any],
+    ) -> FinanceApplication:
+        """
+        Step 2: Create a loan application for an already registered student in SchoFee.
+        Can be called multiple times for different courses or terms using the same studentId.
+        """
+        if not finance_app.schofee_student_id:
+            raise SchoFeeValidationError(
+                "Student is not created in SchoFee yet. Please create the student first.",
+                status_code=400,
+                error_code="STUDENT_REQUIRED",
+            )
+
+        try:
+            if not finance_app.schofee_loan_app_id:
+                self._create_schofee_loan_application(finance_app, loan_terms)
+            finance_app.status = FinanceApplicationStatus.LOAN_CREATED
+            finance_app.save(
+                update_fields=[
+                    "status",
+                    "schofee_loan_app_id",
+                    "schofee_customer_id",
+                    "schofee_course_id",
+                    "number_of_emis",
+                    "number_of_advance_emi",
+                    "downpayment_amount",
+                    "discount_amount",
+                    "discount_percentage",
+                    "updated_at",
+                ]
+            )
+
+            # Query Required Actions & Loan Structure
+            self._sync_required_actions_and_details(finance_app)
+            return finance_app
+        except SchoFeeAPIError as exc:
+            finance_app.last_error_code = exc.error_code
+            finance_app.last_error_message = exc.message
+            finance_app.last_trace_id = exc.trace_id
+            finance_app.status = FinanceApplicationStatus.FAILED
+            finance_app.save(update_fields=["last_error_code", "last_error_message", "last_trace_id", "status", "updated_at"])
+            raise
+
     def run_pipeline(
         self,
         finance_app: FinanceApplication,
@@ -133,63 +217,21 @@ class FinancePipelineService:
         co_applicant_info: Optional[Dict[str, Any]] = None,
     ) -> FinanceApplication:
         """
-        Executes or resumes the pipeline.
-        document_files: dict mapping documentFor (int) -> (file_bytes, filename, content_type)
+        Executes or resumes the full pipeline (Step 1 + Step 2).
         """
-        admission = finance_app.admission
+        if not finance_app.schofee_student_id:
+            self.create_student_only(
+                finance_app=finance_app,
+                student_info=student_info,
+                applicant_info=applicant_info,
+                document_files=document_files or {},
+                co_applicant_info=co_applicant_info,
+            )
 
-        try:
-            # ── STEP 1: Upload Documents ──────────────────────────────────────────
-            if finance_app.status in (FinanceApplicationStatus.INITIATED, FinanceApplicationStatus.FAILED):
-                self._upload_pending_documents(finance_app, document_files or {})
-                finance_app.status = FinanceApplicationStatus.DOCUMENTS_UPLOADED
-                finance_app.save(update_fields=["status", "updated_at"])
-
-            # ── STEP 2: Create Student & Participants ─────────────────────────────
-            if finance_app.status == FinanceApplicationStatus.DOCUMENTS_UPLOADED:
-                if not finance_app.schofee_student_id:
-                    self._create_schofee_student(
-                        finance_app,
-                        student_info=student_info,
-                        applicant_info=applicant_info,
-                        co_applicant_info=co_applicant_info,
-                    )
-                finance_app.status = FinanceApplicationStatus.STUDENT_CREATED
-                finance_app.save(update_fields=["status", "schofee_student_id", "updated_at"])
-
-            # ── STEP 3: Create Loan Application ───────────────────────────────────
-            if finance_app.status == FinanceApplicationStatus.STUDENT_CREATED:
-                if not finance_app.schofee_loan_app_id:
-                    self._create_schofee_loan_application(finance_app, loan_terms)
-                finance_app.status = FinanceApplicationStatus.LOAN_CREATED
-                finance_app.save(
-                    update_fields=[
-                        "status",
-                        "schofee_loan_app_id",
-                        "schofee_customer_id",
-                        "schofee_course_id",
-                        "number_of_emis",
-                        "number_of_advance_emi",
-                        "downpayment_amount",
-                        "discount_amount",
-                        "discount_percentage",
-                        "updated_at",
-                    ]
-                )
-
-            # ── STEP 4: Query Required Actions & Loan Structure ───────────────────
-            if finance_app.status == FinanceApplicationStatus.LOAN_CREATED:
-                self._sync_required_actions_and_details(finance_app)
-
-            return finance_app
-
-        except SchoFeeAPIError as exc:
-            finance_app.last_error_code = exc.error_code
-            finance_app.last_error_message = exc.message
-            finance_app.last_trace_id = exc.trace_id
-            finance_app.status = FinanceApplicationStatus.FAILED
-            finance_app.save(update_fields=["last_error_code", "last_error_message", "last_trace_id", "status", "updated_at"])
-            raise
+        return self.create_loan_for_student(
+            finance_app=finance_app,
+            loan_terms=loan_terms,
+        )
 
     def _upload_pending_documents(
         self,
@@ -371,7 +413,7 @@ class FinancePipelineService:
         finance_app.discount_percentage = Decimal(str(disc_pct)) if disc_pct is not None else None
 
         terms_sig = hashlib.md5(json.dumps(loan_terms, sort_keys=True, default=str).encode()).hexdigest()[:8]
-        idempotency_key = f"loan-{finance_app.admission_id}-{terms_sig}"
+        idempotency_key = f"loan-{finance_app.external_application_ref}-{terms_sig}"
 
         res = self.client.create_loan_application(
             external_application_ref=finance_app.external_application_ref,

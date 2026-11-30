@@ -225,6 +225,67 @@ class CreateFinanceApplicationSerializer(serializers.Serializer):
         return attrs
 
 
+class CreateFinanceStudentSerializer(serializers.Serializer):
+    """Serializer for registering/creating a student in SchoFee without creating a loan."""
+    admission_id = serializers.IntegerField(required=True)
+    student_info = StudentInfoSerializer(required=True)
+    applicant_info = ParticipantInfoSerializer(required=True)
+    co_applicant_info = ParticipantInfoSerializer(required=False, allow_null=True)
+
+    # Required files
+    file_student_aadhaar = serializers.FileField(required=False)
+    file_applicant_pan = serializers.FileField(required=False)
+    file_applicant_aadhaar = serializers.FileField(required=False)
+
+    # Optional files
+    file_student_photo = serializers.FileField(required=False, allow_null=True)
+    file_student_pan = serializers.FileField(required=False, allow_null=True)
+    file_applicant_photo = serializers.FileField(required=False, allow_null=True)
+    file_co_applicant_photo = serializers.FileField(required=False, allow_null=True)
+    file_co_applicant_pan = serializers.FileField(required=False, allow_null=True)
+    file_co_applicant_aadhaar = serializers.FileField(required=False, allow_null=True)
+
+    def validate(self, attrs):
+        photo_exts = [".jpg", ".jpeg", ".png"]
+        doc_exts = [".jpg", ".jpeg", ".png", ".pdf"]
+        for field, exts in [
+            ("file_student_photo", photo_exts),
+            ("file_student_pan", doc_exts),
+            ("file_student_aadhaar", doc_exts),
+            ("file_applicant_photo", photo_exts),
+            ("file_applicant_pan", doc_exts),
+            ("file_applicant_aadhaar", doc_exts),
+            ("file_co_applicant_photo", photo_exts),
+            ("file_co_applicant_pan", doc_exts),
+            ("file_co_applicant_aadhaar", doc_exts),
+        ]:
+            f = attrs.get(field)
+            if f:
+                validate_file(f, exts)
+        return attrs
+
+
+class CreateFinanceLoanSerializer(serializers.Serializer):
+    """Serializer for creating a loan application for an existing SchoFee student."""
+    admission_id = serializers.IntegerField(required=False, allow_null=True)
+    schofee_student_id = serializers.CharField(required=False, allow_blank=True, max_length=64)
+    course_id = serializers.CharField(required=False, allow_blank=True, max_length=64)
+    number_of_emis = serializers.IntegerField(required=False, default=12, min_value=1, max_value=60)
+    number_of_advance_emi = serializers.IntegerField(required=False, default=0, min_value=0)
+    downpayment_amount = serializers.DecimalField(required=False, default=Decimal("0"), max_digits=12, decimal_places=2, min_value=0)
+    discount_amount = serializers.DecimalField(required=False, allow_null=True, max_digits=12, decimal_places=2, min_value=0)
+    discount_percentage = serializers.DecimalField(required=False, allow_null=True, max_digits=5, decimal_places=2, min_value=0, max_value=100)
+
+    def validate(self, attrs):
+        if not attrs.get("admission_id") and not attrs.get("schofee_student_id"):
+            raise serializers.ValidationError("Either admission_id or schofee_student_id must be provided.")
+        disc_amt = attrs.get("discount_amount")
+        disc_pct = attrs.get("discount_percentage")
+        if disc_amt is not None and disc_pct is not None:
+            raise serializers.ValidationError("Provide either discount_amount OR discount_percentage, never both.")
+        return attrs
+
+
 # ── Output & Status Serializers ──────────────────────────────────────────────
 
 class FinanceParticipantSerializer(serializers.ModelSerializer):
@@ -242,6 +303,31 @@ class FinanceParticipantSerializer(serializers.ModelSerializer):
         ]
 
 
+class FinanceStudentDetailSerializer(serializers.ModelSerializer):
+    participants = FinanceParticipantSerializer(many=True, read_only=True)
+    admission_code = serializers.CharField(source="admission.admission_code", read_only=True)
+    admission_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = FinanceApplication
+        fields = [
+            "id",
+            "admission_id",
+            "admission_code",
+            "admission_name",
+            "external_student_ref",
+            "status",
+            "schofee_student_id",
+            "participants",
+            "created_at",
+            "updated_at",
+        ]
+
+    def get_admission_name(self, obj) -> str:
+        adm = obj.admission
+        return f"{adm.first_name} {adm.surname or ''}".strip()
+
+
 class FinanceApplicationDetailSerializer(serializers.ModelSerializer):
     participants = FinanceParticipantSerializer(many=True, read_only=True)
     admission_code = serializers.CharField(source="admission.admission_code", read_only=True)
@@ -257,6 +343,7 @@ class FinanceApplicationDetailSerializer(serializers.ModelSerializer):
             "external_student_ref",
             "external_application_ref",
             "status",
+            "schofee_student_id",
             "schofee_loan_app_id",
             "number_of_emis",
             "number_of_advance_emi",

@@ -20,7 +20,7 @@ import logging
 import random
 import re
 from decimal import Decimal
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from django.db.models import Q
 from rest_framework import status
@@ -41,7 +41,10 @@ from .models import (
 from .serializers import (
     CourseMappingSerializer,
     CreateFinanceApplicationSerializer,
+    CreateFinanceLoanSerializer,
+    CreateFinanceStudentSerializer,
     FinanceApplicationDetailSerializer,
+    FinanceStudentDetailSerializer,
     OTPVerifyRequestSerializer,
 )
 from .services.client import SchoFeeClient
@@ -566,106 +569,200 @@ class FinanceApplicationCreateView(APIView):
                 status=status.HTTP_200_OK,
             )
 
-        # Extract files from request (supporting file_student_aadhaar, student_aadhaar_file, etc.)
-        document_files: Dict[int, Tuple[bytes, str, str]] = {}
-        file_aliases = {
-            4: ["file_student_photo", "student_photo_file", "student_photo", "doc_photo"],
-            5: ["file_student_pan", "student_pan_file", "student_pan"],
-            6: [
-                "file_student_aadhaar",
-                "student_aadhaar_file",
-                "student_aadhaar",
-                "file_student_aadhar",
-                "student_aadhar_file",
-                "student_aadhar",
-            ],
-            7: ["file_applicant_photo", "applicant_photo_file", "applicant_photo"],
-            8: [
-                "file_applicant_pan",
-                "applicant_pan_file",
-                "applicant_pan",
-                "applicant_pan_doc",
-                "applicant_pan_document",
-            ],
-            9: [
-                "file_applicant_aadhaar",
-                "applicant_aadhaar_file",
-                "applicant_aadhaar",
-                "file_applicant_aadhar",
-                "applicant_aadhar_file",
-                "applicant_aadhar",
-            ],
-            10: ["file_co_applicant_photo", "co_applicant_photo_file", "co_applicant_photo"],
-            11: ["file_co_applicant_pan", "co_applicant_pan_file", "co_applicant_pan"],
-            12: [
-                "file_co_applicant_aadhaar",
-                "co_applicant_aadhaar_file",
-                "co_applicant_aadhaar",
-                "file_co_applicant_aadhar",
-                "co_applicant_aadhar_file",
-                "co_applicant_aadhar",
-            ],
-        }
 
-        for doc_for, keys in file_aliases.items():
-            for k in keys:
-                f = request.FILES.get(k)
-                if f:
-                    content = f.read()
-                    content_type = getattr(f, "content_type", "application/octet-stream")
-                    document_files[doc_for] = (content, f.name, content_type)
-                    break
+def _extract_document_files(
+    request,
+    admission: Admission,
+    finance_app: FinanceApplication,
+    validated_data: Dict[str, Any],
+) -> Tuple[Dict[int, Tuple[bytes, str, str]], List[str]]:
+    """
+    Extracts uploaded KYC documents from request, with fallbacks to admission docs.
+    Returns: (document_files, missing_docs_list)
+    """
+    document_files: Dict[int, Tuple[bytes, str, str]] = {}
+    file_aliases = {
+        4: ["file_student_photo", "student_photo_file", "student_photo", "doc_photo"],
+        5: ["file_student_pan", "student_pan_file", "student_pan"],
+        6: [
+            "file_student_aadhaar",
+            "student_aadhaar_file",
+            "student_aadhaar",
+            "file_student_aadhar",
+            "student_aadhar_file",
+            "student_aadhar",
+        ],
+        7: ["file_applicant_photo", "applicant_photo_file", "applicant_photo"],
+        8: [
+            "file_applicant_pan",
+            "applicant_pan_file",
+            "applicant_pan",
+            "applicant_pan_doc",
+            "applicant_pan_document",
+        ],
+        9: [
+            "file_applicant_aadhaar",
+            "applicant_aadhaar_file",
+            "applicant_aadhaar",
+            "file_applicant_aadhar",
+            "applicant_aadhar_file",
+            "applicant_aadhar",
+        ],
+        10: ["file_co_applicant_photo", "co_applicant_photo_file", "co_applicant_photo"],
+        11: ["file_co_applicant_pan", "co_applicant_pan_file", "co_applicant_pan"],
+        12: [
+            "file_co_applicant_aadhaar",
+            "co_applicant_aadhaar_file",
+            "co_applicant_aadhaar",
+            "file_co_applicant_aadhar",
+            "co_applicant_aadhar_file",
+            "co_applicant_aadhar",
+        ],
+    }
 
-        # Check existing uploaded documents in DB
-        existing_doc_fors = set(
-            FinanceDocument.objects.filter(finance_application=finance_app)
-            .exclude(schofee_path="")
-            .values_list("document_for", flat=True)
-        )
+    for doc_for, keys in file_aliases.items():
+        for k in keys:
+            f = request.FILES.get(k)
+            if f:
+                content = f.read()
+                content_type = getattr(f, "content_type", "application/octet-stream")
+                document_files[doc_for] = (content, f.name, content_type)
+                break
 
-        # Fallback to existing admission documents if not uploaded directly in this request
-        if 6 not in document_files and 6 not in existing_doc_fors and admission.doc_id_card:
+    # Check existing uploaded documents in DB
+    existing_doc_fors = set(
+        FinanceDocument.objects.filter(finance_application=finance_app)
+        .exclude(schofee_path="")
+        .values_list("document_for", flat=True)
+    )
+
+    # Fallback to existing admission documents if not uploaded directly in this request
+    if 6 not in document_files and 6 not in existing_doc_fors and admission.doc_id_card:
+        try:
+            document_files[6] = (admission.doc_id_card.read(), admission.doc_id_card.name, "application/pdf")
+        except Exception:
+            pass
+    if 4 not in document_files and 4 not in existing_doc_fors and admission.doc_photo:
+        try:
+            document_files[4] = (admission.doc_photo.read(), admission.doc_photo.name, "image/jpeg")
+        except Exception:
+            pass
+    if 8 not in document_files and 8 not in existing_doc_fors and admission.doc_pan_card:
+        try:
+            document_files[8] = (admission.doc_pan_card.read(), admission.doc_pan_card.name, "application/pdf")
+        except Exception:
+            pass
+
+    # Co-applicant doc fallback
+    has_co_app = bool(validated_data.get("co_applicant_info"))
+    if has_co_app:
+        if 11 not in document_files and 11 not in existing_doc_fors:
+            if 8 in document_files:
+                f_bytes, f_name, f_ct = document_files[8]
+                document_files[11] = (f_bytes, f"co_{f_name}", f_ct)
+        if 12 not in document_files and 12 not in existing_doc_fors:
+            if 9 in document_files:
+                f_bytes, f_name, f_ct = document_files[9]
+                document_files[12] = (f_bytes, f"co_{f_name}", f_ct)
+
+    available_docs = set(document_files.keys()) | existing_doc_fors
+    missing_docs = []
+    if 6 not in available_docs:
+        missing_docs.append("student_aadhaar_file (Student Aadhaar)")
+    if 8 not in available_docs:
+        missing_docs.append("applicant_pan_file (Applicant PAN)")
+    if 9 not in available_docs:
+        missing_docs.append("applicant_aadhaar_file (Applicant Aadhaar)")
+    if has_co_app:
+        if 11 not in available_docs:
+            missing_docs.append("co_applicant_pan_file (Co-Applicant PAN)")
+        if 12 not in available_docs:
+            missing_docs.append("co_applicant_aadhaar_file (Co-Applicant Aadhaar)")
+
+    return document_files, missing_docs
+
+
+# ── POST /api/v1/finance/applications/ (All-In-One Submission) ───────────────
+
+class FinanceApplicationCreateView(APIView):
+    """
+    All-in-one endpoint:
+    Creates or resumes a SchoFee loan application for an admission.
+    If the student is not yet created in SchoFee, uploads KYC docs and creates the student,
+    then creates the loan application, and returns required actions and EMI estimate.
+    If the student already exists in SchoFee, reuses their studentId and directly creates the loan.
+    """
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        parsed_payload = _parse_nested_form_data(request.data)
+        admission, resolved_data = _resolve_admission_and_auto_populate(parsed_payload)
+
+        serializer = CreateFinanceApplicationSerializer(data=resolved_data)
+        if not serializer.is_valid():
+            return Response(
+                {"success": False, "message": "Validation failed.", "errors": serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        validated_data = serializer.validated_data
+        admission_id = validated_data["admission_id"]
+
+        if not admission:
             try:
-                document_files[6] = (admission.doc_id_card.read(), admission.doc_id_card.name, "application/pdf")
-            except Exception:
-                pass
-        if 4 not in document_files and 4 not in existing_doc_fors and admission.doc_photo:
-            try:
-                document_files[4] = (admission.doc_photo.read(), admission.doc_photo.name, "image/jpeg")
-            except Exception:
-                pass
-        if 8 not in document_files and 8 not in existing_doc_fors and admission.doc_pan_card:
-            try:
-                document_files[8] = (admission.doc_pan_card.read(), admission.doc_pan_card.name, "application/pdf")
-            except Exception:
-                pass
+                admission = Admission.objects.get(id=admission_id)
+            except Admission.DoesNotExist:
+                return Response(
+                    {"success": False, "message": f"Admission #{admission_id} not found."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
 
-        # Validate that required documents are either uploaded in this request or exist in DB
-        has_co_app = bool(validated_data.get("co_applicant_info"))
-        if has_co_app:
-            if 11 not in document_files and 11 not in existing_doc_fors:
-                if 8 in document_files:
-                    f_bytes, f_name, f_ct = document_files[8]
-                    document_files[11] = (f_bytes, f"co_{f_name}", f_ct)
-            if 12 not in document_files and 12 not in existing_doc_fors:
-                if 9 in document_files:
-                    f_bytes, f_name, f_ct = document_files[9]
-                    document_files[12] = (f_bytes, f"co_{f_name}", f_ct)
+        check_application_ownership(request, admission)
 
-        available_docs = set(document_files.keys()) | existing_doc_fors
-        missing_docs = []
-        if 6 not in available_docs:
-            missing_docs.append("student_aadhaar_file (Student Aadhaar)")
-        if 8 not in available_docs:
-            missing_docs.append("applicant_pan_file (Applicant PAN)")
-        if 9 not in available_docs:
-            missing_docs.append("applicant_aadhaar_file (Applicant Aadhaar)")
-        if has_co_app:
-            if 11 not in available_docs:
-                missing_docs.append("co_applicant_pan_file (Co-Applicant PAN)")
-            if 12 not in available_docs:
-                missing_docs.append("co_applicant_aadhaar_file (Co-Applicant Aadhaar)")
+        if admission.payment_type != "finance":
+            admission.payment_type = "finance"
+            admission.save(update_fields=["payment_type", "updated_at"])
 
+        finance_app = handle_admission_finance_hook(admission)
+        if not finance_app:
+            return Response(
+                {"success": False, "message": "Failed to initialize finance application record."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        force_recreate = str(request.data.get("force_recreate", "")).lower() in ("true", "1", "yes")
+        if force_recreate:
+            finance_app.schofee_student_id = None
+            finance_app.schofee_loan_app_id = None
+            finance_app.status = FinanceApplicationStatus.INITIATED
+            finance_app.external_student_ref = f"INSIGHT-STU-{admission.id}-{random.randint(100, 999)}"
+            finance_app.external_application_ref = f"INSIGHT-LOAN-{admission.id}-{random.randint(100, 999)}"
+            finance_app.save(
+                update_fields=[
+                    "schofee_student_id",
+                    "schofee_loan_app_id",
+                    "status",
+                    "external_student_ref",
+                    "external_application_ref",
+                    "updated_at",
+                ]
+            )
+            FinanceParticipant.objects.filter(finance_application=finance_app).delete()
+        elif finance_app.status in (
+            FinanceApplicationStatus.LOAN_CREATED,
+            FinanceApplicationStatus.OTP_PENDING,
+            FinanceApplicationStatus.VERIFIED,
+        ):
+            return Response(
+                {
+                    "success": True,
+                    "message": "Finance application already exists for this admission.",
+                    "data": FinanceApplicationDetailSerializer(finance_app).data,
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        document_files, missing_docs = _extract_document_files(request, admission, finance_app, validated_data)
         if missing_docs:
             return Response(
                 {
@@ -700,6 +797,258 @@ class FinanceApplicationCreateView(APIView):
             logger.error("Unexpected error in FinanceApplicationCreateView: %s", e, exc_info=True)
             return Response(
                 {"success": False, "message": f"Unexpected error processing finance application: {str(e)}"},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+
+# ── POST /api/v1/finance/students/ (Step 1: Student Creation Only) ───────────
+
+class FinanceStudentCreateView(APIView):
+    """
+    Registers/creates a student (and participants) in SchoFee without creating a loan.
+    Uploads KYC documents, calls SchoFee POST /v1/students, and stores schofee_student_id.
+    Can be called once per student; subsequent loans are created via POST /api/v1/finance/loans/.
+    """
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        parsed_payload = _parse_nested_form_data(request.data)
+        admission, resolved_data = _resolve_admission_and_auto_populate(parsed_payload)
+
+        serializer = CreateFinanceStudentSerializer(data=resolved_data)
+        if not serializer.is_valid():
+            return Response(
+                {"success": False, "message": "Validation failed.", "errors": serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        validated_data = serializer.validated_data
+        admission_id = validated_data["admission_id"]
+
+        if not admission:
+            try:
+                admission = Admission.objects.get(id=admission_id)
+            except Admission.DoesNotExist:
+                return Response(
+                    {"success": False, "message": f"Admission #{admission_id} not found."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+        check_application_ownership(request, admission)
+
+        if admission.payment_type != "finance":
+            admission.payment_type = "finance"
+            admission.save(update_fields=["payment_type", "updated_at"])
+
+        finance_app = handle_admission_finance_hook(admission)
+        if not finance_app:
+            return Response(
+                {"success": False, "message": "Failed to initialize finance application record."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        force_recreate = str(request.data.get("force_recreate", "")).lower() in ("true", "1", "yes")
+        if force_recreate:
+            finance_app.schofee_student_id = None
+            finance_app.schofee_loan_app_id = None
+            finance_app.status = FinanceApplicationStatus.INITIATED
+            finance_app.external_student_ref = f"INSIGHT-STU-{admission.id}-{random.randint(100, 999)}"
+            finance_app.save(update_fields=["schofee_student_id", "schofee_loan_app_id", "status", "external_student_ref", "updated_at"])
+            FinanceParticipant.objects.filter(finance_application=finance_app).delete()
+        elif finance_app.schofee_student_id:
+            return Response(
+                {
+                    "success": True,
+                    "message": "Student is already registered in SchoFee.",
+                    "data": FinanceStudentDetailSerializer(finance_app).data,
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        document_files, missing_docs = _extract_document_files(request, admission, finance_app, validated_data)
+        if missing_docs:
+            return Response(
+                {
+                    "success": False,
+                    "message": f"Missing required KYC documents: {', '.join(missing_docs)}.",
+                    "error_code": "MISSING_DOCUMENTS",
+                    "required_files": ["student_aadhaar_file", "applicant_pan_file", "applicant_aadhaar_file"],
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            finance_app = pipeline_service.create_student_only(
+                finance_app=finance_app,
+                student_info=validated_data["student_info"],
+                applicant_info=validated_data["applicant_info"],
+                document_files=document_files,
+                co_applicant_info=validated_data.get("co_applicant_info"),
+            )
+            return Response(
+                {
+                    "success": True,
+                    "message": "Student created successfully in SchoFee.",
+                    "data": FinanceStudentDetailSerializer(finance_app).data,
+                },
+                status=status.HTTP_201_CREATED,
+            )
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            logger.error("Unexpected error in FinanceStudentCreateView: %s", e, exc_info=True)
+            return Response(
+                {"success": False, "message": f"Unexpected error registering student: {str(e)}"},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+
+# ── POST /api/v1/finance/loans/ (Step 2: Loan Creation Only) ─────────────────
+
+class FinanceLoanCreateView(APIView):
+    """
+    Creates a loan application in SchoFee for an existing student.
+    Can be called multiple times for different courses or new tenures using the same studentId.
+    Accepts:
+      - admission_id OR schofee_student_id
+      - course_id (optional, auto-resolved from CourseMapping if omitted)
+      - number_of_emis (default 12)
+      - number_of_advance_emi (default 0)
+      - downpayment_amount (default 0)
+      - discount_amount / discount_percentage
+    """
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        parsed_payload = _parse_nested_form_data(request.data)
+        serializer = CreateFinanceLoanSerializer(data=parsed_payload)
+        if not serializer.is_valid():
+            return Response(
+                {"success": False, "message": "Validation failed.", "errors": serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        validated_data = serializer.validated_data
+        admission_id = validated_data.get("admission_id")
+        schofee_student_id = validated_data.get("schofee_student_id")
+
+        admission = None
+        if admission_id:
+            admission = Admission.objects.filter(id=admission_id).first()
+            if not admission:
+                admission = Admission.objects.filter(admission_code__iexact=str(admission_id).strip()).first()
+
+        if schofee_student_id and not admission:
+            existing_fa = FinanceApplication.objects.filter(schofee_student_id=schofee_student_id).order_by("-id").first()
+            if existing_fa:
+                admission = existing_fa.admission
+
+        if not admission:
+            return Response(
+                {"success": False, "message": "Could not identify an admission record for this student/admission ID."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        check_application_ownership(request, admission)
+
+        existing_apps = FinanceApplication.objects.filter(admission=admission).order_by("id")
+        student_id_to_use = schofee_student_id
+        if not student_id_to_use:
+            for app in existing_apps:
+                if app.schofee_student_id:
+                    student_id_to_use = app.schofee_student_id
+                    break
+
+        if not student_id_to_use:
+            return Response(
+                {
+                    "success": False,
+                    "message": "Student is not registered in SchoFee yet. Please call POST /api/v1/finance/students/ first.",
+                    "error_code": "STUDENT_NOT_CREATED",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        target_course_id = validated_data.get("course_id")
+        if not target_course_id:
+            mapping = CourseMapping.objects.filter(local_course_slug=admission.course, is_active=True).first()
+            if mapping:
+                target_course_id = mapping.schofee_course_id
+            else:
+                default_map = CourseMapping.objects.filter(is_active=True).first()
+                if default_map:
+                    target_course_id = default_map.schofee_course_id
+
+        force_new = str(request.data.get("force_new", "")).lower() in ("true", "1", "yes")
+
+        # If not forcing a new loan, check if an active loan already exists for this student & course
+        if not force_new:
+            active_app = existing_apps.filter(
+                status__in=(
+                    FinanceApplicationStatus.LOAN_CREATED,
+                    FinanceApplicationStatus.OTP_PENDING,
+                    FinanceApplicationStatus.VERIFIED,
+                )
+            ).order_by("-id").first()
+            if active_app and (not target_course_id or active_app.schofee_course_id == target_course_id):
+                return Response(
+                    {
+                        "success": True,
+                        "message": "Loan application already exists for this student and course.",
+                        "data": FinanceApplicationDetailSerializer(active_app).data,
+                    },
+                    status=status.HTTP_200_OK,
+                )
+
+        # Check if an unused/pending FinanceApplication exists for this admission without loan_app_id
+        pending_app = existing_apps.filter(Q(schofee_loan_app_id__isnull=True) | Q(schofee_loan_app_id="")).first()
+
+        if pending_app:
+            finance_app = pending_app
+            if not finance_app.schofee_student_id:
+                finance_app.schofee_student_id = student_id_to_use
+                finance_app.save(update_fields=["schofee_student_id", "updated_at"])
+        else:
+            # Create a new FinanceApplication record for this subsequent loan
+            app_count = existing_apps.count() + 1
+            ext_app_ref = f"INSIGHT-LOAN-{admission.id}-{app_count}-{random.randint(100, 999)}"
+            ext_stu_ref = f"INSIGHT-STU-{admission.id}"
+            finance_app = FinanceApplication.objects.create(
+                admission=admission,
+                schofee_student_id=student_id_to_use,
+                external_student_ref=ext_stu_ref,
+                external_application_ref=ext_app_ref,
+                status=FinanceApplicationStatus.STUDENT_CREATED,
+            )
+
+        loan_terms = {
+            "course_id": target_course_id,
+            "number_of_emis": validated_data.get("number_of_emis", 12),
+            "number_of_advance_emi": validated_data.get("number_of_advance_emi", 0),
+            "downpayment_amount": validated_data.get("downpayment_amount", Decimal("0")),
+            "discount_amount": validated_data.get("discount_amount"),
+            "discount_percentage": validated_data.get("discount_percentage"),
+        }
+
+        try:
+            finance_app = pipeline_service.create_loan_for_student(
+                finance_app=finance_app,
+                loan_terms=loan_terms,
+            )
+            return Response(
+                {
+                    "success": True,
+                    "message": "Loan application created successfully in SchoFee.",
+                    "data": FinanceApplicationDetailSerializer(finance_app).data,
+                },
+                status=status.HTTP_201_CREATED,
+            )
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            logger.error("Unexpected error in FinanceLoanCreateView: %s", e, exc_info=True)
+            return Response(
+                {"success": False, "message": f"Unexpected error creating loan application: {str(e)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
