@@ -814,6 +814,21 @@ def sync_admission_payment(admission, request=None, force=False, new_payment=Fal
         admission.payment_amount = pay_amount
         admission.save(update_fields=['payment_amount', 'updated_at'])
 
+    # If this admission has a Razorpay link and online payment choice, sync live status from Razorpay first
+    if mapped_mode == 'online' and not getattr(admission, 'is_razorpay_paid', False):
+        try:
+            from fees.razorpay_service import sync_admission_razorpay_status
+            if sync_admission_razorpay_status(admission):
+                return Payment.objects.filter(admission=admission, status='verified').order_by('-created_at').first()
+        except Exception as rp_sync_err:
+            logger.warning(f"Razorpay status sync check in sync_admission_payment failed for admission {admission.id}: {rp_sync_err}")
+
+    # Never downgrade an already Razorpay-paid or verified admission back to approval_pending
+    if getattr(admission, 'is_razorpay_paid', False):
+        verified_payment = Payment.objects.filter(admission=admission, status='verified').order_by('-created_at').first()
+        if verified_payment:
+            return verified_payment
+
     # Has payment details?
     has_payment_data = bool(
         admission.payment_screenshot or admission.transaction_id or pc in ('cash', 'cheque')

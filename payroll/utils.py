@@ -5,6 +5,7 @@ from decimal import Decimal
 from datetime import date, datetime, timedelta
 from collections import defaultdict
 from django.utils import timezone
+from django.utils import timezone as dj_timezone
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +144,259 @@ def build_daily_extra_details(sessions, faculty_profile, chapter, allocated_minu
 
 def _fmt_currency(value):
     return format(value.quantize(Decimal('0.01')), '.2f')
+
+
+def get_duration_category(hours):
+    try:
+        h = float(hours)
+        if abs(h - 1.5) <= 0.25:
+            return '1.5'
+        elif abs(h - 2.0) <= 0.25:
+            return '2.0'
+        elif abs(h - 2.5) <= 0.25:
+            return '2.5'
+        elif abs(h - 3.0) <= 0.25:
+            return '3.0'
+        return str(round(h, 1))
+    except Exception:
+        return '1.5'
+
+
+def get_exam_supervisor_pay(user, hours, fallback_rate=Decimal(0)):
+    """
+    Get supervisor pay for an exam based on duration:
+    Checks user.exam_pay_1_5_hours, exam_pay_2_hours, exam_pay_2_5_hours, exam_pay_3_hours.
+    Falls back to hours * fallback_rate.
+    """
+    if user and hours is not None:
+        try:
+            cat = get_duration_category(hours)
+            if cat == '1.5' and getattr(user, 'exam_pay_1_5_hours', 0) and Decimal(str(user.exam_pay_1_5_hours)) > 0:
+                return Decimal(str(user.exam_pay_1_5_hours))
+            elif cat == '2.0' and getattr(user, 'exam_pay_2_hours', 0) and Decimal(str(user.exam_pay_2_hours)) > 0:
+                return Decimal(str(user.exam_pay_2_hours))
+            elif cat == '2.5' and getattr(user, 'exam_pay_2_5_hours', 0) and Decimal(str(user.exam_pay_2_5_hours)) > 0:
+                return Decimal(str(user.exam_pay_2_5_hours))
+            elif cat == '3.0' and getattr(user, 'exam_pay_3_hours', 0) and Decimal(str(user.exam_pay_3_hours)) > 0:
+                return Decimal(str(user.exam_pay_3_hours))
+        except Exception:
+            pass
+    return Decimal(str(hours or 0)) * fallback_rate
+
+
+def build_exam_supervisor_summary(user, month, year, fallback_rate=Decimal(0)):
+    """
+    Build exam-wise breakdown and statistics for an exam supervisor:
+    - Duration categories: 1.5, 2.0, 2.5, 3.0 hours
+    - Attendance: present / absent
+    - Punctuality: on_time / late
+    - Amounts & deductions calculated according to new hour-wise pay fields (exam_pay_*_hours)
+    """
+    if not user:
+        return None
+
+    from exams.models import Exam, SupervisorDutyLog
+    from datetime import datetime, timedelta
+
+    # 1. Fetch duty logs for this supervisor and month
+    duty_logs = list(SupervisorDutyLog.objects.filter(
+        supervisor=user,
+        exam__scheduled_date__year=year,
+        exam__scheduled_date__month=month,
+    ).select_related('exam', 'exam__batch', 'exam__subject'))
+
+    logged_exam_ids = {log.exam_id for log in duty_logs}
+
+    # 2. Fetch assigned exams that don't have duty logs
+    unlogged_assigned = list(Exam.objects.filter(
+        supervisors=user,
+        scheduled_date__year=year,
+        scheduled_date__month=month,
+        is_deleted=False
+    ).exclude(id__in=logged_exam_ids).select_related('batch', 'subject'))
+
+    # Check if user has exam_supervisor role
+    roles = []
+    if getattr(user, 'role', None):
+        roles.append(user.role)
+    if getattr(user, 'additional_roles', None):
+        roles.extend(user.additional_roles)
+    is_supervisor = ('exam_supervisor' in roles)
+
+    total_assigned = len(duty_logs) + len(unlogged_assigned)
+    if total_assigned == 0 and not is_supervisor:
+        return None
+
+    exams_list = []
+    duration_stats = {
+        '1.5': {'count': 0, 'rate': Decimal(str(getattr(user, 'exam_pay_1_5_hours', 0) or 0)), 'gross_pay': Decimal(0), 'deductions': Decimal(0), 'net_pay': Decimal(0)},
+        '2.0': {'count': 0, 'rate': Decimal(str(getattr(user, 'exam_pay_2_hours', 0) or 0)), 'gross_pay': Decimal(0), 'deductions': Decimal(0), 'net_pay': Decimal(0)},
+        '2.5': {'count': 0, 'rate': Decimal(str(getattr(user, 'exam_pay_2_5_hours', 0) or 0)), 'gross_pay': Decimal(0), 'deductions': Decimal(0), 'net_pay': Decimal(0)},
+        '3.0': {'count': 0, 'rate': Decimal(str(getattr(user, 'exam_pay_3_hours', 0) or 0)), 'gross_pay': Decimal(0), 'deductions': Decimal(0), 'net_pay': Decimal(0)},
+    }
+
+    total_present = 0
+    total_absent = 0
+    total_on_time = 0
+    total_late = 0
+    total_gross = Decimal(0)
+    total_deductions = Decimal(0)
+    total_hours = Decimal(0)
+
+    # Process duty logs
+    for log in duty_logs:
+        exam = log.exam
+        raw_hours = log.payable_hours
+        if not raw_hours or raw_hours <= 0:
+            if exam and exam.duration_minutes:
+                raw_hours = Decimal(str(round(exam.duration_minutes / 60.0, 1)))
+            else:
+                raw_hours = Decimal('1.5')
+
+        cat = get_duration_category(raw_hours)
+        if cat not in duration_stats:
+            duration_stats[cat] = {'count': 0, 'rate': Decimal(0), 'gross_pay': Decimal(0), 'deductions': Decimal(0), 'net_pay': Decimal(0)}
+
+        rate = get_exam_supervisor_pay(user, cat, fallback_rate=fallback_rate)
+        duration_stats[cat]['rate'] = rate
+
+        is_present = bool(log.start_submitted_at)
+        late_mins = log.late_minutes or 0
+
+        exp_reporting_str = None
+        if exam and exam.start_time and exam.scheduled_date:
+            exp_time = (datetime.combine(exam.scheduled_date, exam.start_time) - timedelta(minutes=15)).time()
+            exp_reporting_str = exp_time.strftime('%H:%M:%S')
+
+            if is_present and log.start_submitted_at:
+                try:
+                    exp_dt = timezone.make_aware(
+                        datetime.combine(exam.scheduled_date, exam.start_time) - timedelta(minutes=15),
+                        timezone.get_current_timezone()
+                    )
+                    if log.start_submitted_at > exp_dt:
+                        diff = int((log.start_submitted_at - exp_dt).total_seconds() // 60)
+                        if diff > late_mins:
+                            late_mins = diff
+                except Exception:
+                    pass
+
+        if is_present:
+            total_present += 1
+            punctuality = 'late' if late_mins > 0 else 'on_time'
+            if punctuality == 'late':
+                total_late += 1
+            else:
+                total_on_time += 1
+
+            gross = rate
+            dur_mins = int(Decimal(cat) * Decimal(60)) if cat in ('1.5', '2.0', '2.5', '3.0') else int(float(raw_hours) * 60)
+            if dur_mins <= 0 and exam:
+                dur_mins = exam.duration_minutes or 90
+            per_min = (gross / Decimal(dur_mins)) if dur_mins > 0 else Decimal(0)
+            deduction = min(gross, round(Decimal(late_mins) * per_min, 2)) if late_mins > 0 else Decimal(0)
+            net = max(Decimal(0), gross - deduction)
+
+            total_hours += Decimal(cat)
+            total_gross += gross
+            total_deductions += deduction
+
+            duration_stats[cat]['count'] += 1
+            duration_stats[cat]['gross_pay'] += gross
+            duration_stats[cat]['deductions'] += deduction
+            duration_stats[cat]['net_pay'] += net
+        else:
+            total_absent += 1
+            punctuality = 'absent'
+            gross = Decimal(0)
+            deduction = Decimal(0)
+            net = Decimal(0)
+
+        exams_list.append({
+            'duty_log_id': str(log.id),
+            'exam_id': str(exam.id) if exam else None,
+            'exam_title': exam.title if exam else 'Exam',
+            'scheduled_date': exam.scheduled_date.strftime('%Y-%m-%d') if exam and exam.scheduled_date else None,
+            'start_time': exam.start_time.strftime('%H:%M:%S') if exam and exam.start_time else None,
+            'end_time': exam.end_time.strftime('%H:%M:%S') if exam and exam.end_time else None,
+            'duration_minutes': (exam.duration_minutes if exam else None) or int(float(raw_hours) * 60),
+            'duration_hours': str(raw_hours),
+            'duration_category': cat,
+            'batch_id': str(exam.batch_id) if exam and exam.batch_id else None,
+            'batch_name': exam.batch.name if exam and exam.batch else '',
+            'subject_id': str(exam.subject_id) if exam and exam.subject_id else None,
+            'subject_name': exam.subject.name if exam and exam.subject else '',
+            'status': 'present' if is_present else 'absent',
+            'punctuality': punctuality,
+            'actual_start_time': timezone.localtime(log.start_submitted_at).strftime('%H:%M:%S') if log.start_submitted_at else None,
+            'expected_reporting_time': exp_reporting_str,
+            'late_minutes': late_mins,
+            'rate': str(rate.quantize(Decimal('0.01'))),
+            'gross_amount': str(gross.quantize(Decimal('0.01'))),
+            'deduction': str(deduction.quantize(Decimal('0.01'))),
+            'net_amount': str(net.quantize(Decimal('0.01'))),
+        })
+
+    # Process unlogged assigned exams (absent)
+    for exam in unlogged_assigned:
+        total_absent += 1
+        raw_hours = Decimal(str(round((exam.duration_minutes or 90) / 60.0, 1)))
+        cat = get_duration_category(raw_hours)
+        rate = get_exam_supervisor_pay(user, cat, fallback_rate=fallback_rate)
+
+        exp_reporting_str = None
+        if exam.start_time and exam.scheduled_date:
+            exp_time = (datetime.combine(exam.scheduled_date, exam.start_time) - timedelta(minutes=15)).time()
+            exp_reporting_str = exp_time.strftime('%H:%M:%S')
+
+        exams_list.append({
+            'duty_log_id': None,
+            'exam_id': str(exam.id),
+            'exam_title': exam.title,
+            'scheduled_date': exam.scheduled_date.strftime('%Y-%m-%d') if exam.scheduled_date else None,
+            'start_time': exam.start_time.strftime('%H:%M:%S') if exam.start_time else None,
+            'end_time': exam.end_time.strftime('%H:%M:%S') if exam.end_time else None,
+            'duration_minutes': exam.duration_minutes or 90,
+            'duration_hours': str(raw_hours),
+            'duration_category': cat,
+            'batch_id': str(exam.batch_id) if exam.batch_id else None,
+            'batch_name': exam.batch.name if exam.batch else '',
+            'subject_id': str(exam.subject_id) if exam.subject_id else None,
+            'subject_name': exam.subject.name if exam.subject else '',
+            'status': 'absent',
+            'punctuality': 'absent',
+            'actual_start_time': None,
+            'expected_reporting_time': exp_reporting_str,
+            'late_minutes': 0,
+            'rate': str(rate.quantize(Decimal('0.01'))),
+            'gross_amount': '0.00',
+            'deduction': '0.00',
+            'net_amount': '0.00',
+        })
+
+    formatted_duration_stats = {}
+    for k, v in duration_stats.items():
+        formatted_duration_stats[k] = {
+            'count': v['count'],
+            'rate': str(v['rate'].quantize(Decimal('0.01'))),
+            'gross_pay': str(v['gross_pay'].quantize(Decimal('0.01'))),
+            'deductions': str(v['deductions'].quantize(Decimal('0.01'))),
+            'net_pay': str(v['net_pay'].quantize(Decimal('0.01'))),
+        }
+
+    return {
+        'total_exams_assigned': total_assigned,
+        'total_exams_present': total_present,
+        'total_exams_absent': total_absent,
+        'total_exams_on_time': total_on_time,
+        'total_exams_late': total_late,
+        'total_hours': str(total_hours.quantize(Decimal('0.01'))),
+        'total_gross_pay': str(total_gross.quantize(Decimal('0.01'))),
+        'total_late_deduction': str(total_deductions.quantize(Decimal('0.01'))),
+        'total_net_pay': str((total_gross - total_deductions).quantize(Decimal('0.01'))),
+        'duration_breakdown': formatted_duration_stats,
+        'exams': exams_list
+    }
 
 
 def _get_reimbursements_for_user(user, payroll_run):
@@ -310,6 +564,10 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
     fac_hourly_rate = faculty_profile.hourly_rate if faculty_profile.hourly_rate > 0 else faculty_profile.user.hourly_rate
     fac_session_hours = faculty_profile.session_hours if faculty_profile.session_hours > 0 else faculty_profile.user.session_hours
     fac_salary = faculty_profile.salary if faculty_profile.salary > 0 else faculty_profile.user.salary
+    effective_fac_hourly_rate = fac_hourly_rate if fac_hourly_rate > 0 else Decimal(0)
+    if effective_fac_hourly_rate <= 0 and fac_salary and fac_salary > 0:
+        work_hrs = Decimal(getattr(faculty_profile, 'working_hours', 8) or 8)
+        effective_fac_hourly_rate = (fac_salary / Decimal(30)) / work_hrs
     """
     FRD §4.8.4 — Hour-Based Payroll Computation.
     Reconciles SessionReport hours with QR attendance hours.
@@ -322,9 +580,15 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
     except Exception as e:
         logger.error(f"Error checking late entry threshold for faculty {getattr(faculty_profile, 'id', None)}: {e}")
 
-    from .models import PaySlip, SessionLatePenaltyLog, LateEntryPolicy
+    from .models import PaySlip, SessionLatePenaltyLog
     from faculty.models import SessionReport, FacultyQRScanLog
     from leave.models import LeaveApplication
+
+    # Role check once (supports primary faculty + additional_roles=["exam_supervisor"]
+    # via RoleChecker.all_roles; consistent with exams/views.py and prior refactor)
+    role_checker = _user_role(faculty_profile.user)
+    all_roles = getattr(role_checker, 'all_roles', {str(role_checker)}) if role_checker else set()
+    has_exam_supervisor_role = 'exam_supervisor' in all_roles
 
     # 1. Fetch session reports
     sessions = SessionReport.objects.filter(
@@ -338,32 +602,100 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
     total_session_minutes = Decimal(0)
     
     chapter_monthly_minutes = defaultdict(Decimal)
-    daily_stats = defaultdict(lambda: {'total_hours': Decimal(0), 'gross_salary': Decimal(0), 'deduction': Decimal(0), 'late_minutes': 0, 'penalty_minutes': 0})
+    daily_stats = defaultdict(lambda: {
+        'total_hours': Decimal(0),
+        'gross_salary': Decimal(0),
+        'deduction': Decimal(0),
+        'late_minutes': 0,
+        'early_out_minutes': 0,
+        'penalty_minutes': 0,
+        'late_penalty': Decimal(0),
+        'absence_deduction': Decimal(0),
+        'sessions': [],
+    })
 
+    used_att_ids_for_sessions = set()
+    used_slot_ids_for_sessions = set()
     for s in sessions:
         session_dates.add(s.session_date)
         
-        # Calculate scheduled duration
+        # Calculate scheduled duration — closest-match slot, no duplicates
         from batches.models import TimetableSlot
         from django.db.models import Q
         dow = s.session_date.weekday()
-        slot = TimetableSlot.objects.filter(
+        s_dt = datetime.combine(s.session_date, s.start_time)
+        candidate_slots = TimetableSlot.objects.filter(
             Q(day_of_week=dow) | Q(session_date=s.session_date),
             batch_id=s.batch_id, subject_id=s.subject_id
-        ).first()
-        
-        scheduled_minutes = Decimal(s.duration_minutes)
+        )
+        slot = None
+        best_diff = 999999
+        for c_slot in candidate_slots:
+            if c_slot.id in used_slot_ids_for_sessions:
+                continue
+            if c_slot.start_time:
+                c_dt = datetime.combine(s.session_date, c_slot.start_time)
+                diff_sec = abs((c_dt - s_dt).total_seconds())
+                if diff_sec < best_diff:
+                    best_diff = diff_sec
+                    slot = c_slot
+        if not slot:
+            fac_slots = TimetableSlot.objects.filter(
+                Q(day_of_week=dow) | Q(session_date=s.session_date),
+                faculty=faculty_profile,
+            )
+            for c_slot in fac_slots:
+                if c_slot.id in used_slot_ids_for_sessions:
+                    continue
+                if c_slot.start_time:
+                    c_dt = datetime.combine(s.session_date, c_slot.start_time)
+                    diff_sec = abs((c_dt - s_dt).total_seconds())
+                    if diff_sec < best_diff and diff_sec <= 60 * 60:
+                        best_diff = diff_sec
+                        slot = c_slot
+        if slot:
+            used_slot_ids_for_sessions.add(slot.id)
+
+        from attendance.models import EmployeeAttendanceRecord
+        candidate_atts = EmployeeAttendanceRecord.objects.filter(
+            user=faculty_profile.user,
+            date=s.session_date,
+            checked_in_at__isnull=False,
+        )
+        matched_att = None
+        best_att_diff = 999999
+        for cand in candidate_atts:
+            if cand.id in used_att_ids_for_sessions:
+                continue
+            cand_in = dj_timezone.localtime(cand.checked_in_at).replace(tzinfo=None)
+            diff_sec = abs((cand_in - s_dt).total_seconds())
+            if diff_sec < best_att_diff and diff_sec <= 60 * 60:
+                best_att_diff = diff_sec
+                matched_att = cand
+
+        if matched_att:
+            used_att_ids_for_sessions.add(matched_att.id)
+
+        s_mins = Decimal(s.duration_minutes)
+        if matched_att and matched_att.checked_in_at and matched_att.checked_out_at and faculty_profile.employment_type in ('visiting', 'part_time'):
+            in_dt = dj_timezone.localtime(matched_att.checked_in_at).replace(tzinfo=None)
+            out_dt = dj_timezone.localtime(matched_att.checked_out_at).replace(tzinfo=None)
+            worked_mins = max(Decimal(0), Decimal((out_dt - in_dt).total_seconds()) / Decimal(60))
+            actual_minutes = min(s_mins, worked_mins)
+        else:
+            actual_minutes = s_mins
+
+        scheduled_minutes = Decimal(0)
         if slot and slot.start_time and slot.end_time:
-            s_dt = datetime.combine(s.session_date, slot.start_time)
-            e_dt = datetime.combine(s.session_date, slot.end_time)
-            if e_dt < s_dt:
-                e_dt += timedelta(days=1)
-            scheduled_minutes = Decimal((e_dt - s_dt).total_seconds()) / Decimal(60)
-            
-        actual_minutes = Decimal(s.duration_minutes)
+            slot_s_dt = datetime.combine(s.session_date, slot.start_time)
+            slot_e_dt = datetime.combine(s.session_date, slot.end_time)
+            if slot_e_dt < slot_s_dt:
+                slot_e_dt += timedelta(days=1)
+            scheduled_minutes = Decimal((slot_e_dt - slot_s_dt).total_seconds()) / Decimal(60)
+
         if scheduled_minutes > 0:
             actual_minutes = min(actual_minutes, scheduled_minutes)
-            
+
         chapters = list(s.chapters.all())
         if chapters:
             mins_per_chap = actual_minutes / len(chapters)
@@ -377,6 +709,8 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
         d_str = s.session_date.strftime('%Y-%m-%d')
         daily_stats[d_str]['total_hours'] += actual_minutes / Decimal(60)
         rate = get_subject_hourly_rate(faculty_profile, s.subject, month, year) if hasattr(s, 'subject') and s.subject else fac_hourly_rate
+        if rate <= 0:
+            rate = effective_fac_hourly_rate
         daily_stats[d_str]['gross_salary'] += (actual_minutes / Decimal(60)) * rate
 
     from payroll.models import ExtraHoursApproval
@@ -441,7 +775,7 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
     ).order_by('scanned_at')
 
     # Group QR logs by LOCAL date (not UTC) to avoid date crossing at midnight IST
-    from django.utils import timezone as dj_timezone
+    from django.utils import timezone
     qr_by_date = defaultdict(list)
     for log in qr_logs:
         local_scanned = dj_timezone.localtime(log.scanned_at)
@@ -548,40 +882,30 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
         if diff_minutes > 0:
             d_str = log_date.strftime('%Y-%m-%d')
             daily_stats[d_str]['total_hours'] += diff_minutes / Decimal(60)
-            daily_stats[d_str]['gross_salary'] += (diff_minutes / Decimal(60)) * fac_hourly_rate
+            qr_rate = fac_hourly_rate if fac_hourly_rate > 0 else effective_fac_hourly_rate
+            daily_stats[d_str]['gross_salary'] += (diff_minutes / Decimal(60)) * qr_rate
 
     # Supervisor duty integration for faculty (primary or additional 'exam_supervisor' role).
-    # This ensures gross_salary, total_hours in per_day_deduction_log, hour_based_amount,
-    # late penalties and net salary correctly include payable_hours from SupervisorDutyLog.
-    # Uses RoleChecker.all_roles (consistent with exams/views.py multi-role fix).
-    # Fixes the reported "gross amount / total_hours per-day reduction" bug for faculty.
+    # Uses build_exam_supervisor_summary for duration-based pay (1.5, 2.0, 2.5, 3.0) and late deductions.
     supervisor_duty_pay = Decimal(0)
     supervisor_hours = Decimal(0)
-    role_checker = _user_role(faculty_profile.user)
-    all_roles = getattr(role_checker, 'all_roles', {str(role_checker)}) if role_checker else set()
-    if 'exam_supervisor' in all_roles:
-        from exams.models import SupervisorDutyLog
-        duty_logs = SupervisorDutyLog.objects.filter(
-            supervisor=faculty_profile.user,
-            exam__scheduled_date__year=year,
-            exam__scheduled_date__month=month,
-            start_submitted_at__isnull=False,
-            payable_hours__gt=0,
-        ).select_related('exam')
-        for log in duty_logs:
-            h = Decimal(str(getattr(log, 'payable_hours', 0)))
-            supervisor_hours += h
-            rate = fac_hourly_rate
-            duty_gross = h * rate
-            supervisor_duty_pay += duty_gross
-            d_str = None
-            if getattr(log.exam, 'scheduled_date', None):
-                d_str = log.exam.scheduled_date.strftime('%Y-%m-%d')
+    duty_rate = fac_hourly_rate if fac_hourly_rate > 0 else effective_fac_hourly_rate
+    supervisor_summary = build_exam_supervisor_summary(
+        getattr(faculty_profile, 'user', None), month, year, fallback_rate=duty_rate
+    )
+    if supervisor_summary:
+        supervisor_duty_pay = Decimal(supervisor_summary['total_gross_pay'])
+        supervisor_hours = Decimal(supervisor_summary['total_hours'])
+        for ex in supervisor_summary['exams']:
+            d_str = ex.get('scheduled_date')
             if d_str:
-                daily_stats[d_str]['total_hours'] += h
-                daily_stats[d_str]['gross_salary'] += duty_gross
-                if getattr(log, 'late_minutes', 0) > 0:
-                    daily_stats[d_str]['late_minutes'] += log.late_minutes
+                daily_stats[d_str]['total_hours'] += Decimal(ex['duration_category'])
+                daily_stats[d_str]['gross_salary'] += Decimal(ex['gross_amount'])
+                if Decimal(ex['deduction']) > 0:
+                    daily_stats[d_str]['deduction'] += Decimal(ex['deduction'])
+                    daily_stats[d_str]['late_minutes'] += ex['late_minutes']
+                    daily_stats[d_str]['penalty_minutes'] += ex['late_minutes']
+                    daily_stats[d_str]['late_penalty'] = daily_stats[d_str].get('late_penalty', Decimal(0)) + Decimal(ex['deduction'])
 
     # total_hours: only actual hours worked (no guaranteed base session_hours inflation)
     total_hours = (total_session_minutes + qr_extra_minutes + (supervisor_hours * Decimal(60))) / Decimal(60)
@@ -608,11 +932,9 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
 
     # 5. Late penalty computation
     late_penalty = Decimal(0)
-    policy = LateEntryPolicy.objects.filter(branch=faculty_profile.branch, is_active=True).first()
     
-    # Calculate implicit deduction per minute based on salary/hourly_rate
+    # Calculate deduction per minute based directly on salary/hourly_rate (no late policy model)
     if faculty_profile.employment_type == 'full_time':
-        # Net salary after retention — deductions are calculated from this
         retention_pct = faculty_profile.salary_retention_percentage or Decimal(0)
         effective_salary = fac_salary * (1 - retention_pct / Decimal(100)) if fac_salary else Decimal(0)
         
@@ -623,19 +945,17 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
                 e_dt += timedelta(days=1)
             work_mins = Decimal((e_dt - s_dt).total_seconds()) / Decimal(60)
             if work_mins > 0:
-                implicit_deduction_per_minute = (effective_salary / Decimal(30)) / work_mins
+                deduction_rate = (effective_salary / Decimal(30)) / work_mins
             else:
-                implicit_deduction_per_minute = (effective_salary / Decimal(30)) / Decimal(8) / Decimal(60) if effective_salary else Decimal(0)
+                deduction_rate = (effective_salary / Decimal(30)) / Decimal(8) / Decimal(60) if effective_salary else Decimal(0)
         else:
-            implicit_deduction_per_minute = (effective_salary / Decimal(30)) / Decimal(8) / Decimal(60) if effective_salary else Decimal(0)
+            deduction_rate = (effective_salary / Decimal(30)) / Decimal(8) / Decimal(60) if effective_salary else Decimal(0)
     else:
         # Hourly rate is the effective take-home rate for part-time/visiting
-        implicit_deduction_per_minute = fac_hourly_rate / Decimal(60) if fac_hourly_rate else Decimal(0)
+        deduction_rate = fac_hourly_rate / Decimal(60) if fac_hourly_rate else Decimal(0)
         
-    deduction_rate = policy.deduction_per_minute if policy and policy.deduction_per_minute > 0 else implicit_deduction_per_minute
-        
-    grace = policy.grace_period_minutes if policy else 5
-    max_deduction = policy.max_deduction_per_session if policy and policy.max_deduction_per_session > 0 else Decimal('999999')
+    grace = 5
+    max_deduction = Decimal('999999')
     
     # 5. Build late penalty data
     #
@@ -650,74 +970,167 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
 
     session_late_details = []
     daily_delays = defaultdict(int)  # Used for full_time and log audit
+    used_att_ids_for_deviation = set()
+    used_slot_ids_for_deviation = set()
 
     for s in sessions:
         from batches.models import TimetableSlot
         from django.db.models import Q
-        scheduled_time = s.start_time
-        scheduled_end_time = s.end_time
         dow = s.session_date.weekday()
-        slot = TimetableSlot.objects.filter(
+        s_dt = datetime.combine(s.session_date, s.start_time)
+        candidate_slots = TimetableSlot.objects.filter(
             Q(day_of_week=dow) | Q(session_date=s.session_date),
             batch_id=s.batch_id, subject_id=s.subject_id
-        ).first()
-        if slot and slot.start_time:
-            scheduled_time = slot.start_time
-        if slot and slot.end_time:
-            scheduled_end_time = slot.end_time
+        )
+        slot = None
+        best_diff = 999999
+        for c_slot in candidate_slots:
+            if c_slot.id in used_slot_ids_for_deviation:
+                continue
+            if c_slot.start_time:
+                c_dt = datetime.combine(s.session_date, c_slot.start_time)
+                diff_sec = abs((c_dt - s_dt).total_seconds())
+                if diff_sec < best_diff:
+                    best_diff = diff_sec
+                    slot = c_slot
+        if not slot:
+            fac_slots = TimetableSlot.objects.filter(
+                Q(day_of_week=dow) | Q(session_date=s.session_date),
+                faculty=faculty_profile,
+            )
+            for c_slot in fac_slots:
+                if c_slot.id in used_slot_ids_for_deviation:
+                    continue
+                if c_slot.start_time:
+                    c_dt = datetime.combine(s.session_date, c_slot.start_time)
+                    diff_sec = abs((c_dt - s_dt).total_seconds())
+                    if diff_sec < best_diff and diff_sec <= 60 * 60:
+                        best_diff = diff_sec
+                        slot = c_slot
+        if slot:
+            used_slot_ids_for_deviation.add(slot.id)
 
-        # Use EmployeeAttendanceRecord for precise slot-based check-in/out time
-        actual_start = s.start_time
-        actual_end = s.end_time
-        d_str = s.session_date.strftime('%Y-%m-%d')
-        
+        scheduled_time = slot.start_time if (slot and slot.start_time) else None
+        scheduled_end_time = slot.end_time if (slot and slot.end_time) else None
+
         from attendance.models import EmployeeAttendanceRecord
-        att_record = EmployeeAttendanceRecord.objects.filter(
+        candidate_atts = EmployeeAttendanceRecord.objects.filter(
             user=faculty_profile.user,
             date=s.session_date,
-            timetable_slot__batch_id=s.batch_id,
-            timetable_slot__subject_id=s.subject_id
-        ).first()
-        
-        if att_record:
-            if att_record.checked_in_at:
-                actual_start = dj_timezone.localtime(att_record.checked_in_at).time()
-            if att_record.checked_out_at:
-                actual_end = dj_timezone.localtime(att_record.checked_out_at).time()
-        elif s.session_date in qr_by_date:
-            # Fallback for old records before EmployeeAttendanceRecord logic was fully enforced
-            day_logs = qr_by_date[s.session_date]
-            day_check_ins = [l for l in day_logs if l.scan_type == 'check_in']
-            day_check_outs = [l for l in day_logs if l.scan_type == 'check_out']
-            if day_check_ins:
-                actual_start = dj_timezone.localtime(min(l.scanned_at for l in day_check_ins)).time()
-            if day_check_outs:
-                actual_end = dj_timezone.localtime(max(l.scanned_at for l in day_check_outs)).time()
+            checked_in_at__isnull=False,
+        )
+        matched_att = None
+        best_att_diff = 999999
+        for cand in candidate_atts:
+            if cand.id in used_att_ids_for_deviation:
+                continue
+            cand_in = dj_timezone.localtime(cand.checked_in_at).replace(tzinfo=None)
+            diff_sec = abs((cand_in - s_dt).total_seconds())
+            if diff_sec < best_att_diff and diff_sec <= 60 * 60:
+                best_att_diff = diff_sec
+                matched_att = cand
 
-        sched_dt = datetime.combine(s.session_date, scheduled_time)
-        actual_dt = datetime.combine(s.session_date, actual_start)
-        diff = (actual_dt - sched_dt).total_seconds() / 60
+        if matched_att:
+            used_att_ids_for_deviation.add(matched_att.id)
 
-        sched_end_dt = datetime.combine(s.session_date, scheduled_end_time)
-        actual_end_dt = datetime.combine(s.session_date, actual_end)
-        if sched_end_dt < sched_dt:
-            sched_end_dt += timedelta(days=1)
-        if actual_end_dt < actual_dt:
-            actual_end_dt += timedelta(days=1)
-        diff_end = (sched_end_dt - actual_end_dt).total_seconds() / 60
+        actual_start = s.start_time
+        actual_end = s.end_time
+        if matched_att:
+            if matched_att.checked_in_at:
+                actual_start = dj_timezone.localtime(matched_att.checked_in_at).time()
+            if matched_att.checked_out_at:
+                actual_end = dj_timezone.localtime(matched_att.checked_out_at).time()
 
-        late_in_min = max(0, int(diff))
-        early_out_min = max(0, int(diff_end))
-        total_session_diff = late_in_min + early_out_min
+        s_mins = Decimal(s.duration_minutes)
+        if matched_att and matched_att.checked_in_at and matched_att.checked_out_at and faculty_profile.employment_type in ('visiting', 'part_time'):
+            in_dt = dj_timezone.localtime(matched_att.checked_in_at).replace(tzinfo=None)
+            out_dt = dj_timezone.localtime(matched_att.checked_out_at).replace(tzinfo=None)
+            worked_mins = max(Decimal(0), Decimal((out_dt - in_dt).total_seconds()) / Decimal(60))
+            session_actual_minutes = min(s_mins, worked_mins)
+        else:
+            session_actual_minutes = s_mins
 
-        if total_session_diff > 0:
-            daily_delays[s.session_date] += total_session_diff
+        if scheduled_time and scheduled_end_time:
+            slot_s_dt = datetime.combine(s.session_date, scheduled_time)
+            slot_e_dt = datetime.combine(s.session_date, scheduled_end_time)
+            if slot_e_dt < slot_s_dt:
+                slot_e_dt += timedelta(days=1)
+            scheduled_minutes = Decimal((slot_e_dt - slot_s_dt).total_seconds()) / Decimal(60)
+            if scheduled_minutes > 0:
+                session_actual_minutes = min(session_actual_minutes, scheduled_minutes)
+
+        rate = get_subject_hourly_rate(faculty_profile, s.subject, month, year) if hasattr(s, 'subject') and s.subject else fac_hourly_rate
+        if rate <= 0:
+            rate = effective_fac_hourly_rate
+        session_gross = (session_actual_minutes / Decimal(60)) * rate
+
+        late_in_min = 0
+        early_out_min = 0
+        pen_min = 0
+        pen_amt = Decimal(0)
+
+        if scheduled_time and scheduled_end_time:
+            sched_dt = datetime.combine(s.session_date, scheduled_time)
+            actual_dt = datetime.combine(s.session_date, actual_start)
+            diff_start = (actual_dt - sched_dt).total_seconds() / 60
+            late_in_min = max(0, int(diff_start))
+
+            sched_end_dt = datetime.combine(s.session_date, scheduled_end_time)
+            actual_end_dt = datetime.combine(s.session_date, actual_end)
+            if sched_end_dt < sched_dt:
+                sched_end_dt += timedelta(days=1)
+            if actual_end_dt < actual_dt:
+                actual_end_dt += timedelta(days=1)
+            diff_end = (sched_end_dt - actual_end_dt).total_seconds() / 60
+            early_out_min = max(0, int(diff_end))
+
+            total_dev = late_in_min + early_out_min
+            pen_min = max(0, total_dev - grace) if total_dev > grace else 0
+            pen_amt = min(Decimal(pen_min) * deduction_rate, max_deduction)
+
+        s_exact_mins = s.duration_minutes
+        if not s_exact_mins and s.start_time and s.end_time:
+            s_dt_tmp = datetime.combine(s.session_date, s.start_time)
+            e_dt_tmp = datetime.combine(s.session_date, s.end_time)
+            if e_dt_tmp < s_dt_tmp:
+                e_dt_tmp += timedelta(days=1)
+            s_exact_mins = int((e_dt_tmp - s_dt_tmp).total_seconds() / 60)
+
+        d_str = s.session_date.strftime('%Y-%m-%d')
+        session_obj = {
+            'id': str(s.id),
+            'batch_name': s.batch.name if getattr(s, 'batch', None) else '',
+            'subject_name': s.subject.name if getattr(s, 'subject', None) else '',
+            'chapter_covered': s.chapter_covered or '',
+            'scheduled_start': scheduled_time.strftime('%H:%M:%S') if scheduled_time else None,
+            'scheduled_end': scheduled_end_time.strftime('%H:%M:%S') if scheduled_end_time else None,
+            'actual_start': actual_start.strftime('%H:%M:%S') if actual_start else None,
+            'actual_end': actual_end.strftime('%H:%M:%S') if actual_end else None,
+            'duration_hours': str(round(session_actual_minutes / Decimal(60), 2)),
+            'duration_minutes': s_exact_mins,
+            'gross_salary': str(round(session_gross, 2)),
+            'late_minutes': late_in_min,
+            'early_out_minutes': early_out_min,
+            'penalty_minutes': pen_min,
+            'penalty_amount': str(round(pen_amt, 2)),
+            'status': s.status or 'completed',
+        }
+        daily_stats[d_str]['sessions'].append(session_obj)
+
+        if late_in_min > 0 or early_out_min > 0 or pen_min > 0:
+            daily_delays[s.session_date] += late_in_min + early_out_min
             session_late_details.append({
                 'session': s,
-                'scheduled_time': scheduled_time,
+                'scheduled_time': scheduled_time or s.start_time,
+                'scheduled_end': scheduled_end_time.strftime('%H:%M:%S') if scheduled_end_time else None,
                 'actual_start': actual_start,
-                'late_minutes': total_session_diff,
-                'grace_applied': (total_session_diff <= grace)
+                'actual_end': actual_end.strftime('%H:%M:%S') if actual_end else None,
+                'duration_minutes': s_exact_mins,
+                'late_minutes': late_in_min,
+                'early_out_minutes': early_out_min,
+                'penalty_minutes': pen_min,
+                'penalty_amount': pen_amt,
+                'grace_applied': (pen_min == 0),
             })
 
     # Compute total late penalty
@@ -727,95 +1140,117 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
     total_late_penalty_minutes = 0
 
     if faculty_profile.employment_type == 'visiting':
-        # ── Visiting faculty: 5-minute combined buffer per slot ───────────────────
+        # ── Visiting faculty: apply per-session deviations and penalties ─────────────
         processed_dates = set()
 
-        # QR-based deviation (prioritize actual check-ins/outs)
+        for d_str, st in daily_stats.items():
+            if st.get('sessions'):
+                d_date = datetime.strptime(d_str, '%Y-%m-%d').date()
+                processed_dates.add(d_date)
+                day_late_mins = sum(so['late_minutes'] for so in st['sessions'])
+                day_early_mins = sum(so['early_out_minutes'] for so in st['sessions'])
+                day_pen_mins = sum(so['penalty_minutes'] for so in st['sessions'])
+                day_pen_amt = sum(Decimal(so['penalty_amount']) for so in st['sessions'])
+
+                st['late_minutes'] = day_late_mins
+                st['early_out_minutes'] = day_early_mins
+                st['penalty_minutes'] = day_pen_mins
+
+                if day_pen_amt > st['gross_salary'] and st['gross_salary'] > 0:
+                    day_pen_amt = st['gross_salary']
+
+                late_penalty += day_pen_amt
+                total_late_penalty_minutes += day_pen_mins
+                if day_pen_mins > 0 or day_late_mins > 0 or day_early_mins > 0:
+                    if d_str not in late_dates:
+                        late_dates.append(d_str)
+                st['late_penalty'] = day_pen_amt
+                st['deduction'] += day_pen_amt
+
+        # QR-based deviation for dates WITHOUT session reports
         for d_str, deviation in qr_slot_deviation.items():
-            total_dev = deviation['late_in'] + deviation['early_out']
             d_date = datetime.strptime(d_str, '%Y-%m-%d').date()
+            if d_date in processed_dates:
+                continue
             processed_dates.add(d_date)
-            daily_stats[d_str]['late_minutes'] = int(total_dev)
-            if total_dev > Decimal(grace):
-                penalty_min = int(total_dev - Decimal(grace))
+            late_dev = deviation['late_in']
+            early_dev = deviation['early_out']
+            total_dev = late_dev + early_dev
+            penalty_min = max(0, int(total_dev - Decimal(grace))) if total_dev > Decimal(grace) else 0
+            daily_stats[d_str]['late_minutes'] += int(late_dev)
+            daily_stats[d_str]['early_out_minutes'] += int(early_dev)
+            if penalty_min > 0:
                 day_penalty = min(Decimal(penalty_min) * deduction_rate, max_deduction)
-                
-                if day_penalty > daily_stats[d_str]['gross_salary']:
+                if day_penalty > daily_stats[d_str]['gross_salary'] and daily_stats[d_str]['gross_salary'] > 0:
                     day_penalty = daily_stats[d_str]['gross_salary']
-                    
                 late_penalty += day_penalty
                 total_late_penalty_minutes += penalty_min
                 if d_str not in late_dates:
                     late_dates.append(d_str)
-                daily_stats[d_str]['penalty_minutes'] = penalty_min
+                daily_stats[d_str]['penalty_minutes'] += penalty_min
+                daily_stats[d_str]['late_penalty'] = daily_stats[d_str].get('late_penalty', Decimal(0)) + day_penalty
                 daily_stats[d_str]['deduction'] += day_penalty
+    else:
+        processed_dates = set()
+        for d_str, st in daily_stats.items():
+            if st.get('sessions'):
+                d_date = datetime.strptime(d_str, '%Y-%m-%d').date()
+                processed_dates.add(d_date)
+                day_late_mins = sum(so['late_minutes'] for so in st['sessions'])
+                day_early_mins = sum(so['early_out_minutes'] for so in st['sessions'])
+                day_pen_mins = sum(so['penalty_minutes'] for so in st['sessions'])
+                day_pen_amt = sum(Decimal(so['penalty_amount']) for so in st['sessions'])
 
-        # Session-based deviation (fallback if no QR scan)
+                st['late_minutes'] = day_late_mins
+                st['early_out_minutes'] = day_early_mins
+                st['penalty_minutes'] = day_pen_mins
+
+                gross = st['gross_salary']
+                if gross > 0:
+                    curr_ded = st.get('deduction', Decimal(0))
+                    if day_pen_amt > gross - curr_ded:
+                        day_pen_amt = max(Decimal(0), gross - curr_ded)
+
+                late_penalty += day_pen_amt
+                total_late_penalty_minutes += day_pen_mins
+                st['late_penalty'] = day_pen_amt
+                st['deduction'] += day_pen_amt
+                if day_pen_mins > 0 or day_late_mins > 0 or day_early_mins > 0:
+                    if d_str not in late_dates:
+                        late_dates.append(d_str)
+
         for d_date, d_delay in daily_delays.items():
             if d_date in processed_dates:
                 continue
             d_str = d_date.strftime('%Y-%m-%d')
-            daily_stats[d_str]['late_minutes'] = d_delay
-            # Apply 5-minute buffer: only penalize minutes BEYOND 5
+            daily_stats[d_str]['late_minutes'] += d_delay
             if d_delay > grace:
                 penalty_min = d_delay - grace
                 day_penalty = min(Decimal(penalty_min) * deduction_rate, max_deduction)
-                
-                if day_penalty > daily_stats[d_str]['gross_salary']:
-                    day_penalty = daily_stats[d_str]['gross_salary']
-                    
+                gross = daily_stats[d_str]['gross_salary']
+                if gross > 0:
+                    current_ded = daily_stats[d_str].get('deduction', Decimal(0))
+                    if day_penalty > gross - current_ded:
+                        day_penalty = max(Decimal(0), gross - current_ded)
                 late_penalty += day_penalty
                 total_late_penalty_minutes += penalty_min
-                late_dates.append(d_str)
-                daily_stats[d_str]['penalty_minutes'] = penalty_min
+                daily_stats[d_str]['penalty_minutes'] += penalty_min
+                daily_stats[d_str]['late_penalty'] = daily_stats[d_str].get('late_penalty', Decimal(0)) + day_penalty
                 daily_stats[d_str]['deduction'] += day_penalty
-    else:
-        # Keep late minutes visible in daily details without deducting them.
-        for d_date, d_delay in daily_delays.items():
-            d_str = d_date.strftime('%Y-%m-%d')
-            daily_stats[d_str]['late_minutes'] = d_delay
-
-    # Supervisor duty late penalty for faculty with exam_supervisor role (or additional_roles).
-    # This ensures per_day_deduction_log 'deduction' / 'penalty_amount', total_late_penalty_minutes,
-    # late_penalty, and net salary are correct for multi-role faculty. Uses same RoleChecker
-    # pattern as the exam visibility fix. This completes the per-day reduction calculation fix.
-    role_checker = _user_role(faculty_profile.user)
-    all_roles = getattr(role_checker, 'all_roles', {str(role_checker)}) if role_checker else set()
-    if 'exam_supervisor' in all_roles:
-        from exams.models import SupervisorDutyLog
-        duty_logs = SupervisorDutyLog.objects.filter(
-            supervisor=faculty_profile.user,
-            exam__scheduled_date__year=year,
-            exam__scheduled_date__month=month,
-            late_minutes__gt=0,
-        ).select_related('exam')
-        for log in duty_logs:
-            if policy and policy.deduction_per_minute > 0:
-                penalty = Decimal(log.late_minutes) * deduction_rate
-                if getattr(policy, 'max_deduction_per_session', 0) > 0:
-                    penalty = min(penalty, policy.max_deduction_per_session)
-                late_penalty += penalty
-                total_late_penalty_minutes += log.late_minutes
-                d_str = log.exam.scheduled_date.strftime('%Y-%m-%d') if getattr(log.exam, 'scheduled_date', None) else None
-                if d_str and d_str in daily_stats:
-                    daily_stats[d_str]['deduction'] = daily_stats[d_str].get('deduction', Decimal(0)) + penalty
-                    daily_stats[d_str]['penalty_minutes'] = daily_stats[d_str].get('penalty_minutes', 0) + log.late_minutes
-                if d_str and d_str not in late_dates:
+                if d_str not in late_dates:
                     late_dates.append(d_str)
 
-    per_day_deduction_log = []
-    for d_str, stat in sorted(daily_stats.items()):
-        net_salary = max(Decimal(0), stat['gross_salary'] - stat['deduction'])
-        per_day_deduction_log.append({
-            'date': d_str,
-            'total_hours': str(round(stat['total_hours'], 2)),
-            'gross_salary': str(round(stat['gross_salary'], 2)),
-            'deduction': str(round(stat['deduction'], 2)),
-            'net_salary': str(round(net_salary, 2)),
-            'late_minutes': stat.get('late_minutes', 0),
-            'penalty_minutes': stat.get('penalty_minutes', 0),
-            'penalty_amount': str(round(stat['deduction'], 2)),
-        })
+    # Dedicated supervisor late-penalty block (post session/QR logic, after main visiting/full-time).
+    if supervisor_summary:
+        late_penalty += Decimal(supervisor_summary['total_late_deduction'])
+        total_late_penalty_minutes += sum(ex['late_minutes'] for ex in supervisor_summary['exams'])
+        for ex in supervisor_summary['exams']:
+            d_str = ex.get('scheduled_date')
+            if d_str and Decimal(ex['deduction']) > 0 and d_str not in late_dates:
+                late_dates.append(d_str)
+
+    # per_day_deduction_log is built AFTER absence deductions (below) so it can include per-absent-day entries.
+    # Placeholder — will be populated after section 8.
 
     # 6. Leave deductions
     from datetime import date
@@ -957,11 +1392,52 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
         else:
             absent_days = Decimal(max(0, working_days_passed - reg_attended - valid_hd_count - full_day_leaves_count))
             absent_days += Decimal(attendance_half_days) * Decimal('0.5')
-            absence_deduction_rate = policy.absence_deduction_per_day if policy and policy.absence_deduction_per_day > 0 else daily_rate
+            absence_deduction_rate = daily_rate
             absence_deductions = min(fac_salary if fac_salary else Decimal(0), absent_days * absence_deduction_rate)
     else:
         absent_days = Decimal(0)
         absence_deductions = Decimal(0)
+
+    # ── Build per_day_deduction_log now that absence deductions are known ──────
+    # For full-time faculty: add basic-salary daily-rate to daily_stats gross for
+    # days they attended (session or QR), then add absent-day entries with their deduction.
+    per_day_deduction_log = []
+    if faculty_profile.employment_type == 'full_time' and fac_salary > Decimal(0):
+        daily_rate_for_log = fac_salary / Decimal(30)
+        # Add basic salary contribution to attended days in daily_stats
+        for d_str in list(daily_stats.keys()):
+            d_obj = datetime.strptime(d_str, '%Y-%m-%d').date()
+            if d_obj in attended_working_days:
+                daily_stats[d_str]['gross_salary'] += daily_rate_for_log
+        # Add absent-day entries
+        for d_str_raw in absent_dates:
+            d_str = d_str_raw.split(' ')[0]  # strip "(Half Day...)" suffix if present
+            if d_str not in daily_stats:
+                daily_stats[d_str]['gross_salary'] = Decimal(0)
+            ded = daily_rate_for_log if '(Half Day' not in d_str_raw else daily_rate_for_log / Decimal(2)
+            daily_stats[d_str]['deduction'] = daily_stats[d_str].get('deduction', Decimal(0)) + ded
+            daily_stats[d_str]['absence_deduction'] = ded
+
+    for d_str, stat in sorted(daily_stats.items()):
+        gross = stat['gross_salary']
+        late_pen = stat.get('late_penalty', Decimal(0))
+        abs_ded = stat.get('absence_deduction', Decimal(0))
+        total_ded = late_pen + abs_ded
+        net_d = max(Decimal(0), gross - total_ded)
+        per_day_deduction_log.append({
+            'date': d_str,
+            'total_hours': str(round(stat.get('total_hours', Decimal(0)), 2)),
+            'duration_minutes': int(round(stat.get('total_hours', Decimal(0)) * Decimal(60))),
+            'gross_salary': str(round(gross, 2)),
+            'deduction': str(round(total_ded, 2)),
+            'net_salary': str(round(net_d, 2)),
+            'late_minutes': stat.get('late_minutes', 0),
+            'early_out_minutes': stat.get('early_out_minutes', 0),
+            'penalty_minutes': stat.get('penalty_minutes', 0),
+            'penalty_amount': str(round(late_pen, 2)),
+            'absence_deduction': str(round(abs_ded, 2)),
+            'sessions': stat.get('sessions', []),
+        })
 
     # 8.5 Attendance Bonus & Salary Retention (30-day base payroll, no 31st day auto-bonus)
     attendance_bonus = Decimal(0)
@@ -1033,6 +1509,14 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
             manual_bonus = existing_ps.bonus
             manual_other_deductions = existing_ps.other_deductions
             was_manually_adjusted = True
+        # Null-out FK references before deleting to avoid IntegrityError on reimbursements/odometer
+        from reimbursements.models import Reimbursement
+        Reimbursement.objects.filter(payslip=existing_ps).update(payslip=None)
+        try:
+            from leads.models import OdometerReading
+            OdometerReading.objects.filter(payslip=existing_ps).update(payslip=None)
+        except Exception:
+            pass
         existing_ps.delete()
 
     if was_manually_adjusted:
@@ -1078,6 +1562,7 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
 
 
     # 11. Save Late penalty logs (per session)
+    SessionLatePenaltyLog.objects.filter(payslip=payslip).delete()
     for detail in session_late_details:
         SessionLatePenaltyLog.objects.create(
             payslip=payslip,
@@ -1085,10 +1570,11 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
             scheduled_time=detail['scheduled_time'],
             actual_start=detail['actual_start'],
             late_minutes=detail['late_minutes'],
-            penalty_amount=Decimal(0), # Aggregated penalty is on the payslip level now
+            penalty_amount=detail.get('penalty_amount', Decimal(0)),
             grace_applied=detail['grace_applied'],
         )
 
+    payslip._exam_supervisor_summary = supervisor_summary
     return payslip
 
 
@@ -1117,6 +1603,10 @@ def preview_payslip_for_faculty(faculty_profile, month, year):
     fac_hourly_rate = faculty_profile.hourly_rate if faculty_profile.hourly_rate > 0 else faculty_profile.user.hourly_rate
     fac_session_hours = faculty_profile.session_hours if faculty_profile.session_hours > 0 else faculty_profile.user.session_hours
     fac_salary = faculty_profile.salary if faculty_profile.salary > 0 else faculty_profile.user.salary
+    effective_fac_hourly_rate = fac_hourly_rate if fac_hourly_rate > 0 else Decimal(0)
+    if effective_fac_hourly_rate <= 0 and fac_salary and fac_salary > 0:
+        work_hrs = Decimal(getattr(faculty_profile, 'working_hours', 8) or 8)
+        effective_fac_hourly_rate = (fac_salary / Decimal(30)) / work_hrs
     """
     Computes and returns a preview of the payslip calculation for a given month/year
     without creating any database records.
@@ -1129,10 +1619,14 @@ def preview_payslip_for_faculty(faculty_profile, month, year):
     except Exception as e:
         logger.error(f"Error checking late entry threshold in preview for faculty {getattr(faculty_profile, 'id', None)}: {e}")
 
-    from .models import LateEntryPolicy
     from faculty.models import SessionReport, FacultyQRScanLog
     from attendance.models import EmployeeAttendanceRecord
     from leave.models import LeaveApplication
+
+    # Role check once for consistency with compute_payslip_for_faculty (supports additional_roles)
+    role_checker = _user_role(faculty_profile.user)
+    all_roles = getattr(role_checker, 'all_roles', {str(role_checker)}) if role_checker else set()
+    has_exam_supervisor_role = 'exam_supervisor' in all_roles
 
     sessions = SessionReport.objects.filter(
         faculty=faculty_profile,
@@ -1143,33 +1637,101 @@ def preview_payslip_for_faculty(faculty_profile, month, year):
     session_dates = set()
     subject_hours = defaultdict(Decimal)
     total_session_minutes = Decimal(0)
-    daily_stats = defaultdict(lambda: {'total_hours': Decimal(0), 'gross_salary': Decimal(0), 'deduction': Decimal(0), 'late_minutes': 0, 'penalty_minutes': 0})
+    daily_stats = defaultdict(lambda: {
+        'total_hours': Decimal(0),
+        'gross_salary': Decimal(0),
+        'deduction': Decimal(0),
+        'late_minutes': 0,
+        'early_out_minutes': 0,
+        'penalty_minutes': 0,
+        'late_penalty': Decimal(0),
+        'absence_deduction': Decimal(0),
+        'sessions': [],
+    })
 
+    used_att_ids_for_sessions = set()
+    used_slot_ids_for_sessions = set()
     chapter_monthly_minutes = defaultdict(Decimal)
     for s in sessions:
         session_dates.add(s.session_date)
         
-        # Calculate scheduled duration
+        # Calculate scheduled duration — closest-match slot, no duplicates
         from batches.models import TimetableSlot
         from django.db.models import Q
         dow = s.session_date.weekday()
-        slot = TimetableSlot.objects.filter(
+        s_dt = datetime.combine(s.session_date, s.start_time)
+        candidate_slots = TimetableSlot.objects.filter(
             Q(day_of_week=dow) | Q(session_date=s.session_date),
             batch_id=s.batch_id, subject_id=s.subject_id
-        ).first()
-        
-        scheduled_minutes = Decimal(s.duration_minutes)
+        )
+        slot = None
+        best_diff = 999999
+        for c_slot in candidate_slots:
+            if c_slot.id in used_slot_ids_for_sessions:
+                continue
+            if c_slot.start_time:
+                c_dt = datetime.combine(s.session_date, c_slot.start_time)
+                diff_sec = abs((c_dt - s_dt).total_seconds())
+                if diff_sec < best_diff:
+                    best_diff = diff_sec
+                    slot = c_slot
+        if not slot:
+            fac_slots = TimetableSlot.objects.filter(
+                Q(day_of_week=dow) | Q(session_date=s.session_date),
+                faculty=faculty_profile,
+            )
+            for c_slot in fac_slots:
+                if c_slot.id in used_slot_ids_for_sessions:
+                    continue
+                if c_slot.start_time:
+                    c_dt = datetime.combine(s.session_date, c_slot.start_time)
+                    diff_sec = abs((c_dt - s_dt).total_seconds())
+                    if diff_sec < best_diff and diff_sec <= 60 * 60:
+                        best_diff = diff_sec
+                        slot = c_slot
+        if slot:
+            used_slot_ids_for_sessions.add(slot.id)
+
+        from attendance.models import EmployeeAttendanceRecord
+        candidate_atts = EmployeeAttendanceRecord.objects.filter(
+            user=faculty_profile.user,
+            date=s.session_date,
+            checked_in_at__isnull=False,
+        )
+        matched_att = None
+        best_att_diff = 999999
+        for cand in candidate_atts:
+            if cand.id in used_att_ids_for_sessions:
+                continue
+            cand_in = dj_timezone.localtime(cand.checked_in_at).replace(tzinfo=None)
+            diff_sec = abs((cand_in - s_dt).total_seconds())
+            if diff_sec < best_att_diff and diff_sec <= 60 * 60:
+                best_att_diff = diff_sec
+                matched_att = cand
+
+        if matched_att:
+            used_att_ids_for_sessions.add(matched_att.id)
+
+        s_mins = Decimal(s.duration_minutes)
+        if matched_att and matched_att.checked_in_at and matched_att.checked_out_at and faculty_profile.employment_type in ('visiting', 'part_time'):
+            in_dt = dj_timezone.localtime(matched_att.checked_in_at).replace(tzinfo=None)
+            out_dt = dj_timezone.localtime(matched_att.checked_out_at).replace(tzinfo=None)
+            worked_mins = max(Decimal(0), Decimal((out_dt - in_dt).total_seconds()) / Decimal(60))
+            actual_minutes = min(s_mins, worked_mins)
+        else:
+            actual_minutes = s_mins
+
+        scheduled_minutes = Decimal(0)
         if slot and slot.start_time and slot.end_time:
-            s_dt = datetime.combine(s.session_date, slot.start_time)
-            e_dt = datetime.combine(s.session_date, slot.end_time)
-            if e_dt < s_dt:
-                e_dt += timedelta(days=1)
-            scheduled_minutes = Decimal((e_dt - s_dt).total_seconds()) / Decimal(60)
-            
-        actual_minutes = Decimal(s.duration_minutes)
+            slot_s_dt = datetime.combine(s.session_date, slot.start_time)
+            slot_e_dt = datetime.combine(s.session_date, slot.end_time)
+            if slot_e_dt < slot_s_dt:
+                slot_e_dt += timedelta(days=1)
+            scheduled_minutes = Decimal((slot_e_dt - slot_s_dt).total_seconds()) / Decimal(60)
+
         if scheduled_minutes > 0:
             actual_minutes = min(actual_minutes, scheduled_minutes)
-            
+
         chapters = list(s.chapters.all())
         if chapters:
             mins_per_chap = actual_minutes / len(chapters)
@@ -1183,6 +1745,8 @@ def preview_payslip_for_faculty(faculty_profile, month, year):
         d_str = s.session_date.strftime('%Y-%m-%d')
         daily_stats[d_str]['total_hours'] += actual_minutes / Decimal(60)
         rate = get_subject_hourly_rate(faculty_profile, s.subject, month, year) if hasattr(s, 'subject') and s.subject else fac_hourly_rate
+        if rate <= 0:
+            rate = effective_fac_hourly_rate
         daily_stats[d_str]['gross_salary'] += (actual_minutes / Decimal(60)) * rate
 
     from payroll.models import ExtraHoursApproval
@@ -1245,7 +1809,7 @@ def preview_payslip_for_faculty(faculty_profile, month, year):
     ).order_by('scanned_at')
 
     # Group QR logs by LOCAL date (not UTC) to avoid date crossing at midnight IST
-    from django.utils import timezone as dj_timezone
+    from django.utils import timezone
     qr_by_date = defaultdict(list)
     for log in qr_logs:
         local_scanned = dj_timezone.localtime(log.scanned_at)
@@ -1339,36 +1903,29 @@ def preview_payslip_for_faculty(faculty_profile, month, year):
         if diff_minutes > 0:
             d_str = log_date.strftime('%Y-%m-%d')
             daily_stats[d_str]['total_hours'] += diff_minutes / Decimal(60)
-            daily_stats[d_str]['gross_salary'] += (diff_minutes / Decimal(60)) * fac_hourly_rate
+            qr_rate = fac_hourly_rate if fac_hourly_rate > 0 else effective_fac_hourly_rate
+            daily_stats[d_str]['gross_salary'] += (diff_minutes / Decimal(60)) * qr_rate
 
-    # Supervisor duty for preview (to keep consistent with compute_payslip_for_faculty)
+    # Supervisor duty integration for preview (duration-based pay and deductions).
     supervisor_duty_pay = Decimal(0)
     supervisor_hours = Decimal(0)
-    role_checker = _user_role(faculty_profile.user)
-    all_roles = getattr(role_checker, 'all_roles', {str(role_checker)}) if role_checker else set()
-    if 'exam_supervisor' in all_roles:
-        from exams.models import SupervisorDutyLog
-        duty_logs = SupervisorDutyLog.objects.filter(
-            supervisor=faculty_profile.user,
-            exam__scheduled_date__year=year,
-            exam__scheduled_date__month=month,
-            start_submitted_at__isnull=False,
-            payable_hours__gt=0,
-        ).select_related('exam')
-        for log in duty_logs:
-            h = Decimal(str(getattr(log, 'payable_hours', 0)))
-            supervisor_hours += h
-            rate = fac_hourly_rate
-            duty_gross = h * rate
-            supervisor_duty_pay += duty_gross
-            d_str = None
-            if getattr(log.exam, 'scheduled_date', None):
-                d_str = log.exam.scheduled_date.strftime('%Y-%m-%d')
+    duty_rate = fac_hourly_rate if fac_hourly_rate > 0 else effective_fac_hourly_rate
+    supervisor_summary = build_exam_supervisor_summary(
+        getattr(faculty_profile, 'user', None), month, year, fallback_rate=duty_rate
+    )
+    if supervisor_summary:
+        supervisor_duty_pay = Decimal(supervisor_summary['total_gross_pay'])
+        supervisor_hours = Decimal(supervisor_summary['total_hours'])
+        for ex in supervisor_summary['exams']:
+            d_str = ex.get('scheduled_date')
             if d_str:
-                daily_stats[d_str]['total_hours'] += h
-                daily_stats[d_str]['gross_salary'] += duty_gross
-                if getattr(log, 'late_minutes', 0) > 0:
-                    daily_stats[d_str]['late_minutes'] += log.late_minutes
+                daily_stats[d_str]['total_hours'] += Decimal(ex['duration_category'])
+                daily_stats[d_str]['gross_salary'] += Decimal(ex['gross_amount'])
+                if Decimal(ex['deduction']) > 0:
+                    daily_stats[d_str]['deduction'] += Decimal(ex['deduction'])
+                    daily_stats[d_str]['late_minutes'] += ex['late_minutes']
+                    daily_stats[d_str]['penalty_minutes'] += ex['late_minutes']
+                    daily_stats[d_str]['late_penalty'] = daily_stats[d_str].get('late_penalty', Decimal(0)) + Decimal(ex['deduction'])
 
     # total_hours: only actual hours worked (no guaranteed base session_hours inflation)
     total_hours = (total_session_minutes + qr_extra_minutes + (supervisor_hours * Decimal(60))) / Decimal(60)
@@ -1392,7 +1949,6 @@ def preview_payslip_for_faculty(faculty_profile, month, year):
     sessions_count = sessions.count()
 
     late_penalty = Decimal(0)
-    policy = LateEntryPolicy.objects.filter(branch=faculty_profile.branch, is_active=True).first()
 
     from datetime import date
     month_start = date(year, month, 1)
@@ -1472,136 +2028,293 @@ def preview_payslip_for_faculty(faculty_profile, month, year):
     else:
         implicit_deduction_per_minute = fac_hourly_rate / Decimal(60) if fac_hourly_rate else Decimal(0)
 
-    deduction_rate = policy.deduction_per_minute if policy and policy.deduction_per_minute > 0 else implicit_deduction_per_minute
-    grace = policy.grace_period_minutes if policy else 5
-    max_deduction = policy.max_deduction_per_session if policy and policy.max_deduction_per_session > 0 else Decimal('999999')
+    deduction_rate = implicit_deduction_per_minute
+    grace = 5
+    max_deduction = Decimal('999999')
 
     late_penalty = Decimal(0)
     total_late_penalty_minutes = 0
 
-    # Compute session-based late/early deviations
+    session_late_details = []
     daily_delays = defaultdict(int)
+    used_att_ids_for_deviation = set()
+    used_slot_ids_for_deviation = set()
 
     for s in sessions:
         from batches.models import TimetableSlot
         from django.db.models import Q
-        scheduled_time = s.start_time
-        scheduled_end_time = s.end_time
         dow = s.session_date.weekday()
-        slot = TimetableSlot.objects.filter(
+        s_dt = datetime.combine(s.session_date, s.start_time)
+        candidate_slots = TimetableSlot.objects.filter(
             Q(day_of_week=dow) | Q(session_date=s.session_date),
             batch_id=s.batch_id, subject_id=s.subject_id
-        ).first()
-        if slot and slot.start_time:
-            scheduled_time = slot.start_time
-        if slot and slot.end_time:
-            scheduled_end_time = slot.end_time
+        )
+        slot = None
+        best_diff = 999999
+        for c_slot in candidate_slots:
+            if c_slot.id in used_slot_ids_for_deviation:
+                continue
+            if c_slot.start_time:
+                c_dt = datetime.combine(s.session_date, c_slot.start_time)
+                diff_sec = abs((c_dt - s_dt).total_seconds())
+                if diff_sec < best_diff:
+                    best_diff = diff_sec
+                    slot = c_slot
+        if not slot:
+            fac_slots = TimetableSlot.objects.filter(
+                Q(day_of_week=dow) | Q(session_date=s.session_date),
+                faculty=faculty_profile,
+            )
+            for c_slot in fac_slots:
+                if c_slot.id in used_slot_ids_for_deviation:
+                    continue
+                if c_slot.start_time:
+                    c_dt = datetime.combine(s.session_date, c_slot.start_time)
+                    diff_sec = abs((c_dt - s_dt).total_seconds())
+                    if diff_sec < best_diff and diff_sec <= 60 * 60:
+                        best_diff = diff_sec
+                        slot = c_slot
+        if slot:
+            used_slot_ids_for_deviation.add(slot.id)
 
-        # Use QR check-in time as actual arrival time (not session report time which is now the slot time)
+        scheduled_time = slot.start_time if (slot and slot.start_time) else None
+        scheduled_end_time = slot.end_time if (slot and slot.end_time) else None
+
+        from attendance.models import EmployeeAttendanceRecord
+        candidate_atts = EmployeeAttendanceRecord.objects.filter(
+            user=faculty_profile.user,
+            date=s.session_date,
+            checked_in_at__isnull=False,
+        )
+        matched_att = None
+        best_att_diff = 999999
+        for cand in candidate_atts:
+            if cand.id in used_att_ids_for_deviation:
+                continue
+            cand_in = dj_timezone.localtime(cand.checked_in_at).replace(tzinfo=None)
+            diff_sec = abs((cand_in - s_dt).total_seconds())
+            if diff_sec < best_att_diff and diff_sec <= 60 * 60:
+                best_att_diff = diff_sec
+                matched_att = cand
+
+        if matched_att:
+            used_att_ids_for_deviation.add(matched_att.id)
+
         actual_start = s.start_time
         actual_end = s.end_time
+        if matched_att:
+            if matched_att.checked_in_at:
+                actual_start = dj_timezone.localtime(matched_att.checked_in_at).time()
+            if matched_att.checked_out_at:
+                actual_end = dj_timezone.localtime(matched_att.checked_out_at).time()
+
+        s_mins = Decimal(s.duration_minutes)
+        if matched_att and matched_att.checked_in_at and matched_att.checked_out_at and faculty_profile.employment_type in ('visiting', 'part_time'):
+            in_dt = dj_timezone.localtime(matched_att.checked_in_at).replace(tzinfo=None)
+            out_dt = dj_timezone.localtime(matched_att.checked_out_at).replace(tzinfo=None)
+            worked_mins = max(Decimal(0), Decimal((out_dt - in_dt).total_seconds()) / Decimal(60))
+            session_actual_minutes = min(s_mins, worked_mins)
+        else:
+            session_actual_minutes = s_mins
+
+        if scheduled_time and scheduled_end_time:
+            slot_s_dt = datetime.combine(s.session_date, scheduled_time)
+            slot_e_dt = datetime.combine(s.session_date, scheduled_end_time)
+            if slot_e_dt < slot_s_dt:
+                slot_e_dt += timedelta(days=1)
+            scheduled_minutes = Decimal((slot_e_dt - slot_s_dt).total_seconds()) / Decimal(60)
+            if scheduled_minutes > 0:
+                session_actual_minutes = min(session_actual_minutes, scheduled_minutes)
+
+        rate = get_subject_hourly_rate(faculty_profile, s.subject, month, year) if hasattr(s, 'subject') and s.subject else fac_hourly_rate
+        if rate <= 0:
+            rate = effective_fac_hourly_rate
+        session_gross = (session_actual_minutes / Decimal(60)) * rate
+
+        late_in_min = 0
+        early_out_min = 0
+        pen_min = 0
+        pen_amt = Decimal(0)
+
+        if scheduled_time and scheduled_end_time:
+            sched_dt = datetime.combine(s.session_date, scheduled_time)
+            actual_dt = datetime.combine(s.session_date, actual_start)
+            diff_start = (actual_dt - sched_dt).total_seconds() / 60
+            late_in_min = max(0, int(diff_start))
+
+            sched_end_dt = datetime.combine(s.session_date, scheduled_end_time)
+            actual_end_dt = datetime.combine(s.session_date, actual_end)
+            if sched_end_dt < sched_dt:
+                sched_end_dt += timedelta(days=1)
+            if actual_end_dt < actual_dt:
+                actual_end_dt += timedelta(days=1)
+            diff_end = (sched_end_dt - actual_end_dt).total_seconds() / 60
+            early_out_min = max(0, int(diff_end))
+
+            total_dev = late_in_min + early_out_min
+            pen_min = max(0, total_dev - grace) if total_dev > grace else 0
+            pen_amt = min(Decimal(pen_min) * deduction_rate, max_deduction)
+
+        s_exact_mins = s.duration_minutes
+        if not s_exact_mins and s.start_time and s.end_time:
+            s_dt_tmp = datetime.combine(s.session_date, s.start_time)
+            e_dt_tmp = datetime.combine(s.session_date, s.end_time)
+            if e_dt_tmp < s_dt_tmp:
+                e_dt_tmp += timedelta(days=1)
+            s_exact_mins = int((e_dt_tmp - s_dt_tmp).total_seconds() / 60)
+
         d_str = s.session_date.strftime('%Y-%m-%d')
-        if s.session_date in qr_by_date:
-            day_logs = qr_by_date[s.session_date]
-            day_check_ins = [l for l in day_logs if l.scan_type == 'check_in']
-            day_check_outs = [l for l in day_logs if l.scan_type == 'check_out']
-            if day_check_ins:
-                actual_start = dj_timezone.localtime(min(l.scanned_at for l in day_check_ins)).time()
-            if day_check_outs:
-                actual_end = dj_timezone.localtime(max(l.scanned_at for l in day_check_outs)).time()
+        session_obj = {
+            'id': str(s.id),
+            'batch_name': s.batch.name if getattr(s, 'batch', None) else '',
+            'subject_name': s.subject.name if getattr(s, 'subject', None) else '',
+            'chapter_covered': s.chapter_covered or '',
+            'scheduled_start': scheduled_time.strftime('%H:%M:%S') if scheduled_time else None,
+            'scheduled_end': scheduled_end_time.strftime('%H:%M:%S') if scheduled_end_time else None,
+            'actual_start': actual_start.strftime('%H:%M:%S') if actual_start else None,
+            'actual_end': actual_end.strftime('%H:%M:%S') if actual_end else None,
+            'duration_hours': str(round(session_actual_minutes / Decimal(60), 2)),
+            'duration_minutes': s_exact_mins,
+            'gross_salary': str(round(session_gross, 2)),
+            'late_minutes': late_in_min,
+            'early_out_minutes': early_out_min,
+            'penalty_minutes': pen_min,
+            'penalty_amount': str(round(pen_amt, 2)),
+            'status': s.status or 'completed',
+        }
+        daily_stats[d_str]['sessions'].append(session_obj)
 
-        sched_dt = datetime.combine(s.session_date, scheduled_time)
-        actual_dt = datetime.combine(s.session_date, actual_start)
-        diff = (actual_dt - sched_dt).total_seconds() / 60
+        if late_in_min > 0 or early_out_min > 0 or pen_min > 0:
+            daily_delays[s.session_date] += late_in_min + early_out_min
+            session_late_details.append({
+                'session': s,
+                'scheduled_time': scheduled_time or s.start_time,
+                'scheduled_end': scheduled_end_time.strftime('%H:%M:%S') if scheduled_end_time else None,
+                'actual_start': actual_start,
+                'actual_end': actual_end.strftime('%H:%M:%S') if actual_end else None,
+                'duration_minutes': s_exact_mins,
+                'late_minutes': late_in_min,
+                'early_out_minutes': early_out_min,
+                'penalty_minutes': pen_min,
+                'penalty_amount': pen_amt,
+                'grace_applied': (pen_min == 0),
+            })
 
-        sched_end_dt = datetime.combine(s.session_date, scheduled_end_time)
-        actual_end_dt = datetime.combine(s.session_date, actual_end)
-        if sched_end_dt < sched_dt:
-            sched_end_dt += timedelta(days=1)
-        if actual_end_dt < actual_dt:
-            actual_end_dt += timedelta(days=1)
-        diff_end = (sched_end_dt - actual_end_dt).total_seconds() / 60
-
-        late_in_min = max(0, int(diff))
-        early_out_min = max(0, int(diff_end))
-        total_session_diff = late_in_min + early_out_min
-
-        if total_session_diff > 0:
-            daily_delays[s.session_date] += total_session_diff
+    # Compute total late penalty
+    late_penalty = Decimal(0)
+    attendance_half_days = 0
+    late_dates = []
+    total_late_penalty_minutes = 0
 
     if faculty_profile.employment_type == 'visiting':
-        # ── Visiting faculty: 5-minute combined buffer per slot ───────────────────
+        # ── Visiting faculty: apply per-session deviations and penalties ─────────────
         processed_dates = set()
 
-        # QR-based deviation (prioritize actual check-ins/outs)
+        for d_str, st in daily_stats.items():
+            if st.get('sessions'):
+                d_date = datetime.strptime(d_str, '%Y-%m-%d').date()
+                processed_dates.add(d_date)
+                day_late_mins = sum(so['late_minutes'] for so in st['sessions'])
+                day_early_mins = sum(so['early_out_minutes'] for so in st['sessions'])
+                day_pen_mins = sum(so['penalty_minutes'] for so in st['sessions'])
+                day_pen_amt = sum(Decimal(so['penalty_amount']) for so in st['sessions'])
+
+                st['late_minutes'] = day_late_mins
+                st['early_out_minutes'] = day_early_mins
+                st['penalty_minutes'] = day_pen_mins
+
+                if day_pen_amt > st['gross_salary'] and st['gross_salary'] > 0:
+                    day_pen_amt = st['gross_salary']
+
+                late_penalty += day_pen_amt
+                total_late_penalty_minutes += day_pen_mins
+                if day_pen_mins > 0 or day_late_mins > 0 or day_early_mins > 0:
+                    if d_str not in late_dates:
+                        late_dates.append(d_str)
+                st['late_penalty'] = day_pen_amt
+                st['deduction'] += day_pen_amt
+
+        # QR-based deviation for dates WITHOUT session reports
         for d_str, deviation in qr_slot_deviation.items():
-            total_dev = deviation['late_in'] + deviation['early_out']
             d_date = datetime.strptime(d_str, '%Y-%m-%d').date()
+            if d_date in processed_dates:
+                continue
             processed_dates.add(d_date)
-            daily_stats[d_str]['late_minutes'] = int(total_dev)
-            if total_dev > Decimal(grace):
-                penalty_min = int(total_dev - Decimal(grace))
+            late_dev = deviation['late_in']
+            early_dev = deviation['early_out']
+            total_dev = late_dev + early_dev
+            penalty_min = max(0, int(total_dev - Decimal(grace))) if total_dev > Decimal(grace) else 0
+            daily_stats[d_str]['late_minutes'] += int(late_dev)
+            daily_stats[d_str]['early_out_minutes'] += int(early_dev)
+            if penalty_min > 0:
                 day_penalty = min(Decimal(penalty_min) * deduction_rate, max_deduction)
+                if day_penalty > daily_stats[d_str]['gross_salary'] and daily_stats[d_str]['gross_salary'] > 0:
+                    day_penalty = daily_stats[d_str]['gross_salary']
                 late_penalty += day_penalty
                 total_late_penalty_minutes += penalty_min
-                daily_stats[d_str]['penalty_minutes'] = penalty_min
+                if d_str not in late_dates:
+                    late_dates.append(d_str)
+                daily_stats[d_str]['penalty_minutes'] += penalty_min
+                daily_stats[d_str]['late_penalty'] = daily_stats[d_str].get('late_penalty', Decimal(0)) + day_penalty
                 daily_stats[d_str]['deduction'] += day_penalty
+    else:
+        processed_dates = set()
+        for d_str, st in daily_stats.items():
+            if st.get('sessions'):
+                d_date = datetime.strptime(d_str, '%Y-%m-%d').date()
+                processed_dates.add(d_date)
+                day_late_mins = sum(so['late_minutes'] for so in st['sessions'])
+                day_early_mins = sum(so['early_out_minutes'] for so in st['sessions'])
+                day_pen_mins = sum(so['penalty_minutes'] for so in st['sessions'])
+                day_pen_amt = sum(Decimal(so['penalty_amount']) for so in st['sessions'])
 
-        # Session-based deviation (fallback if no QR scan)
+                st['late_minutes'] = day_late_mins
+                st['early_out_minutes'] = day_early_mins
+                st['penalty_minutes'] = day_pen_mins
+
+                gross = st['gross_salary']
+                if gross > 0:
+                    curr_ded = st.get('deduction', Decimal(0))
+                    if day_pen_amt > gross - curr_ded:
+                        day_pen_amt = max(Decimal(0), gross - curr_ded)
+
+                late_penalty += day_pen_amt
+                total_late_penalty_minutes += day_pen_mins
+                st['late_penalty'] = day_pen_amt
+                st['deduction'] += day_pen_amt
+                if day_pen_mins > 0 or day_late_mins > 0 or day_early_mins > 0:
+                    if d_str not in late_dates:
+                        late_dates.append(d_str)
+
         for d_date, d_delay in daily_delays.items():
             if d_date in processed_dates:
                 continue
             d_str = d_date.strftime('%Y-%m-%d')
-            daily_stats[d_str]['late_minutes'] = d_delay
+            daily_stats[d_str]['late_minutes'] += d_delay
             if d_delay > grace:
                 penalty_min = d_delay - grace
                 day_penalty = min(Decimal(penalty_min) * deduction_rate, max_deduction)
+                gross = daily_stats[d_str]['gross_salary']
+                if gross > 0:
+                    current_ded = daily_stats[d_str].get('deduction', Decimal(0))
+                    if day_penalty > gross - current_ded:
+                        day_penalty = max(Decimal(0), gross - current_ded)
                 late_penalty += day_penalty
                 total_late_penalty_minutes += penalty_min
-                daily_stats[d_str]['penalty_minutes'] = penalty_min
+                daily_stats[d_str]['penalty_minutes'] += penalty_min
+                daily_stats[d_str]['late_penalty'] = daily_stats[d_str].get('late_penalty', Decimal(0)) + day_penalty
                 daily_stats[d_str]['deduction'] += day_penalty
-    else:
-        # Keep late minutes visible in daily details without deducting them.
-        for d_date, d_delay in daily_delays.items():
-            d_str = d_date.strftime('%Y-%m-%d')
-            daily_stats[d_str]['late_minutes'] = d_delay
+                if d_str not in late_dates:
+                    late_dates.append(d_str)
 
-    # Supervisor duty late penalty (preview version)
-    role_checker = _user_role(faculty_profile.user)
-    all_roles = getattr(role_checker, 'all_roles', {str(role_checker)}) if role_checker else set()
-    if 'exam_supervisor' in all_roles:
-        from exams.models import SupervisorDutyLog
-        duty_logs = SupervisorDutyLog.objects.filter(
-            supervisor=faculty_profile.user,
-            exam__scheduled_date__year=year,
-            exam__scheduled_date__month=month,
-            late_minutes__gt=0,
-        ).select_related('exam')
-        for log in duty_logs:
-            if policy and policy.deduction_per_minute > 0:
-                penalty = Decimal(log.late_minutes) * deduction_rate
-                if getattr(policy, 'max_deduction_per_session', 0) > 0:
-                    penalty = min(penalty, policy.max_deduction_per_session)
-                late_penalty += penalty
-                total_late_penalty_minutes += log.late_minutes
-                d_str = log.exam.scheduled_date.strftime('%Y-%m-%d') if getattr(log.exam, 'scheduled_date', None) else None
-                if d_str and d_str in daily_stats:
-                    daily_stats[d_str]['deduction'] = daily_stats[d_str].get('deduction', Decimal(0)) + penalty
-                    daily_stats[d_str]['penalty_minutes'] = daily_stats[d_str].get('penalty_minutes', 0) + log.late_minutes
-
-    per_day_deduction_log = []
-    for d_str, stat in sorted(daily_stats.items()):
-        net_salary = max(Decimal(0), stat['gross_salary'] - stat['deduction'])
-        per_day_deduction_log.append({
-            'date': d_str,
-            'total_hours': str(round(stat['total_hours'], 2)),
-            'gross_salary': str(round(stat['gross_salary'], 2)),
-            'deduction': str(round(stat['deduction'], 2)),
-            'net_salary': str(round(net_salary, 2)),
-            'late_minutes': stat['late_minutes'],
-            'penalty_minutes': stat['penalty_minutes'],
-            'penalty_amount': str(round(stat['deduction'], 2)),
-        })
+    # Dedicated supervisor late-penalty block (post session/QR logic, after main visiting/full-time).
+    if supervisor_summary:
+        late_penalty += Decimal(supervisor_summary['total_late_deduction'])
+        total_late_penalty_minutes += sum(ex['late_minutes'] for ex in supervisor_summary['exams'])
+        for ex in supervisor_summary['exams']:
+            d_str = ex.get('scheduled_date')
+            if d_str and Decimal(ex['deduction']) > 0 and d_str not in late_dates:
+                late_dates.append(d_str)
 
     attended_dates = session_dates | set(qr_by_date.keys())
     if has_custom_sched:
@@ -1643,11 +2356,52 @@ def preview_payslip_for_faculty(faculty_profile, month, year):
             absence_deductions = fac_salary if fac_salary else Decimal(0)
         else:
             absent_days = Decimal(max(0, working_days_passed - reg_attended - valid_hd_count - full_day_leaves_count))
-            absence_deduction_rate = policy.absence_deduction_per_day if policy and policy.absence_deduction_per_day > 0 else daily_rate
+            absence_deduction_rate = daily_rate
             absence_deductions = min(fac_salary if fac_salary else Decimal(0), absent_days * absence_deduction_rate)
     else:
         absent_days = Decimal(0)
         absence_deductions = Decimal(0)
+
+    # ── Build per_day_deduction_log now that absence deductions are known ──────
+    # For full-time faculty: add basic-salary daily-rate to daily_stats gross for
+    # days they attended (session or QR), then add absent-day entries with their deduction.
+    per_day_deduction_log = []
+    if faculty_profile.employment_type == 'full_time' and fac_salary > Decimal(0):
+        daily_rate_for_log = fac_salary / Decimal(30)
+        # Add basic salary contribution to attended days in daily_stats
+        for d_str in list(daily_stats.keys()):
+            d_obj = datetime.strptime(d_str, '%Y-%m-%d').date()
+            if d_obj in attended_working_days:
+                daily_stats[d_str]['gross_salary'] += daily_rate_for_log
+        # Add absent-day entries
+        for d_str_raw in absent_dates:
+            d_str = d_str_raw.split(' ')[0]  # strip "(Half Day...)" suffix if present
+            if d_str not in daily_stats:
+                daily_stats[d_str]['gross_salary'] = Decimal(0)
+            ded = daily_rate_for_log if '(Half Day' not in d_str_raw else daily_rate_for_log / Decimal(2)
+            daily_stats[d_str]['deduction'] = daily_stats[d_str].get('deduction', Decimal(0)) + ded
+            daily_stats[d_str]['absence_deduction'] = ded
+
+    for d_str, stat in sorted(daily_stats.items()):
+        gross = stat['gross_salary']
+        late_pen = stat.get('late_penalty', Decimal(0))
+        abs_ded = stat.get('absence_deduction', Decimal(0))
+        total_ded = late_pen + abs_ded
+        net_d = max(Decimal(0), gross - total_ded)
+        per_day_deduction_log.append({
+            'date': d_str,
+            'total_hours': str(round(stat.get('total_hours', Decimal(0)), 2)),
+            'duration_minutes': int(round(stat.get('total_hours', Decimal(0)) * Decimal(60))),
+            'gross_salary': str(round(gross, 2)),
+            'deduction': str(round(total_ded, 2)),
+            'net_salary': str(round(net_d, 2)),
+            'late_minutes': stat.get('late_minutes', 0),
+            'early_out_minutes': stat.get('early_out_minutes', 0),
+            'penalty_minutes': stat.get('penalty_minutes', 0),
+            'penalty_amount': str(round(late_pen, 2)),
+            'absence_deduction': str(round(abs_ded, 2)),
+            'sessions': stat.get('sessions', []),
+        })
 
     # 30-day base payroll: no automatic 1-day bonus for >80% attendance
     attendance_bonus = Decimal(0)
@@ -1687,11 +2441,61 @@ def preview_payslip_for_faculty(faculty_profile, month, year):
 
     return {
         'basic_salary': str(basic_salary),
+        'total_hours': str(round(total_hours, 2)),
         'total_session_hours': str(round(total_hours, 2)),
+        'gross_salary': str(round(basic_salary + applied_hour_based_amount, 2)),
         'hour_based_amount': str(round(applied_hour_based_amount, 2)),
         'late_penalty': str(round(late_penalty, 2)),
         'late_penalty_minutes': total_late_penalty_minutes,
         'per_day_deduction_log': per_day_deduction_log,
+        'late_deduction_log': [
+            {
+                'date': item['date'],
+                'total_hours': item['total_hours'],
+                'duration_minutes': item.get('duration_minutes', int(round(float(item['total_hours']) * 60))),
+                'gross_salary': item['gross_salary'],
+                'late_minutes': item['late_minutes'],
+                'early_out_minutes': item.get('early_out_minutes', 0),
+                'penalty_minutes': item['penalty_minutes'],
+                'penalty_amount': item['penalty_amount'],
+                'deduction': item['penalty_amount'],
+                'net_salary': item['net_salary'],
+                'sessions': item.get('sessions', []),
+            }
+            for item in per_day_deduction_log
+            if item.get('late_minutes', 0) > 0 or item.get('early_out_minutes', 0) > 0 or item.get('penalty_minutes', 0) > 0 or Decimal(str(item.get('penalty_amount', '0') or 0)) > 0
+        ],
+        'absence_deduction_log': [
+            {
+                'date': item['date'],
+                'absence_deduction': item['absence_deduction'],
+                'deduction': item['absence_deduction'],
+                'total_hours': item['total_hours'],
+                'duration_minutes': item.get('duration_minutes', int(round(float(item['total_hours']) * 60))),
+                'gross_salary': item['gross_salary'],
+                'net_salary': item['net_salary'],
+                'sessions': item.get('sessions', []),
+            }
+            for item in per_day_deduction_log
+            if Decimal(str(item.get('absence_deduction', '0') or 0)) > 0
+        ],
+        'late_logs': [
+            {
+                'id': str(detail.get('id', detail['session'].id)),
+                'session_report': str(detail['session'].id),
+                'scheduled_time': detail['scheduled_time'].strftime('%H:%M:%S') if hasattr(detail['scheduled_time'], 'strftime') else str(detail['scheduled_time']),
+                'scheduled_end': detail.get('scheduled_end'),
+                'actual_start': detail['actual_start'].strftime('%H:%M:%S') if hasattr(detail['actual_start'], 'strftime') else str(detail['actual_start']),
+                'actual_end': detail.get('actual_end'),
+                'duration_minutes': detail.get('duration_minutes', getattr(detail['session'], 'duration_minutes', 0)),
+                'late_minutes': detail['late_minutes'],
+                'early_out_minutes': detail.get('early_out_minutes', 0),
+                'penalty_minutes': detail.get('penalty_minutes', 0),
+                'penalty_amount': str(round(detail.get('penalty_amount', Decimal(0)), 2)),
+                'grace_applied': detail['grace_applied'],
+            }
+            for detail in session_late_details
+        ],
         'absence_deductions': str(round(absence_deductions, 2)),
         'leave_deductions': str(round(applied_leave_deductions, 2)),
         'retention_deduction': str(round(retention_deduction, 2)),
@@ -1704,6 +2508,7 @@ def preview_payslip_for_faculty(faculty_profile, month, year):
         'leaves_taken': int(leave_days),
         'working_days': days_with_attendance if faculty_profile.employment_type != 'full_time' else working_days,
         'sessions_conducted': sessions_count,
+        'exam_supervisor_summary': supervisor_summary,
     }
 
 
@@ -1837,9 +2642,14 @@ def compute_payslip_for_user(user, month, year, payroll_run):
             reimbs.update(payslip=payslip, payroll_run=payroll_run)
         if odometer_readings:
             odometer_readings.update(payslip=payslip, payroll_run=payroll_run)
-        if odometer_readings:
-            odometer_readings.update(payslip=payslip, payroll_run=payroll_run)
         return payslip
+
+    # Role check once (supports primary role + additional_roles=["exam_supervisor"]
+    # via RoleChecker.all_roles; consistent with compute_payslip_for_faculty,
+    # preview_payslip_for_faculty and exams/views.py:1869)
+    role_checker = _user_role(user)
+    all_roles = getattr(role_checker, 'all_roles', {str(role_checker)}) if role_checker else set()
+    has_exam_supervisor_role = 'exam_supervisor' in all_roles
 
     has_custom_sched = bool(getattr(user, 'weekly_schedule', None))
     # 1. Working days in month (Mon-Fri for most; non-off days for users with weekly_schedule)
@@ -1955,53 +2765,56 @@ def compute_payslip_for_user(user, month, year, payroll_run):
     leave_days = len(leave_dates_in_month) + (Decimal(total_half_days) * Decimal('0.5'))
     leave_deductions = unpaid_leave_days * daily_rate if user.employment_type == 'full_time' else Decimal(0)
 
-    # Late-entry deductions do not apply to non-faculty staff.
+    # Supervisor duty integration (pay + late penalties) for users with exam_supervisor role
+    # (primary or via additional_roles). Uses RoleChecker.all_roles. Filters on
+    # start_submitted_at__isnull=False, payable_hours__gt=0 (authoritative per SupervisorDutyLog).
+    # Accumulates into daily_stats, hour_based_amount, total_hours, late_penalty (with
+    # implicit rate, gross-salary cap), per_day_deduction_log.
+    # Supervisor reporting deadline is 15 minutes before exam start; post-exam time excluded.
     late_penalty = Decimal(0)
     late_dates = []
-    total_shortfall_penalty_minutes = 0
+    total_late_penalty_minutes = 0
+    late_penalty_rate = Decimal('0')
     supervisor_duty_pay = Decimal(0)
+    supervisor_hours = Decimal(0)
+    daily_stats = defaultdict(lambda: {'total_hours': Decimal(0), 'gross_salary': Decimal(0), 'deduction': Decimal(0), 'late_minutes': 0, 'penalty_minutes': 0})
+    # Supervisor duty integration for staff/exam_supervisor:
+    # Uses build_exam_supervisor_summary for duration-based pay (1.5, 2.0, 2.5, 3.0) and late deductions.
+    supervisor_summary = None
+    user_hr_rate = Decimal(str(getattr(user, 'hourly_rate', 0) or 0))
+    if user_hr_rate <= 0 and getattr(user, 'salary', 0) > 0:
+        user_hr_rate = (Decimal(str(user.salary)) / Decimal(30)) / Decimal(getattr(user, 'working_hours', 8) or 8)
 
-    if getattr(user, 'role', '') == 'exam_supervisor' or 'exam_supervisor' in (user.additional_roles or []):
-        from exams.models import SupervisorDutyLog
-        from payroll.models import LateEntryPolicy
+    deduction_rate = Decimal(0)
+    if getattr(user, 'salary', 0) > 0:
+        work_minutes = Decimal(getattr(user, 'working_hours', 8) or 8) * Decimal(60)
+        deduction_rate = (Decimal(str(getattr(user, 'salary', 0))) / Decimal(30)) / work_minutes
+    elif user_hr_rate > 0:
+        deduction_rate = user_hr_rate / Decimal(60)
+    late_penalty_rate = deduction_rate
 
-        duty_logs = SupervisorDutyLog.objects.filter(
-            supervisor=user,
-            exam__scheduled_date__year=year,
-            exam__scheduled_date__month=month,
-            late_minutes__gt=0,
-        )
-        policy = LateEntryPolicy.objects.filter(branch=user.branch, is_active=True).first()
-        if policy and policy.deduction_per_minute > 0:
-            late_penalty = sum(
-                (Decimal(log.late_minutes) * policy.deduction_per_minute for log in duty_logs),
-                Decimal(0),
-            )
-            if policy.max_deduction_per_session > 0:
-                late_penalty = sum(
-                    (min(Decimal(log.late_minutes) * policy.deduction_per_minute, policy.max_deduction_per_session) for log in duty_logs),
-                    Decimal(0),
-                )
-            late_dates = [str(log.exam.scheduled_date) for log in duty_logs]
-        elif user.salary and user.salary > 0 and duty_logs.exists():
-            work_minutes = Decimal(user.working_hours or 8) * Decimal(60)
-            deduction_per_minute = (user.salary / Decimal(30)) / work_minutes
-            late_penalty = sum(
-                (Decimal(log.late_minutes) * deduction_per_minute for log in duty_logs),
-                Decimal(0),
-            )
-    if getattr(user, 'role', '') == 'exam_supervisor' and user.employment_type not in ('part_time', 'visiting'):
-        from exams.models import SupervisorDutyLog
-        duty_logs = SupervisorDutyLog.objects.filter(
-            supervisor=user,
-            exam__scheduled_date__year=year,
-            exam__scheduled_date__month=month,
-            start_submitted_at__isnull=False,
-        )
-        supervisor_duty_pay = sum(
-            (log.payable_hours * (user.hourly_rate or Decimal(0)) for log in duty_logs),
-            Decimal(0),
-        )
+    supervisor_summary = build_exam_supervisor_summary(user, month, year, fallback_rate=user_hr_rate)
+    if supervisor_summary:
+        supervisor_duty_pay = Decimal(supervisor_summary['total_gross_pay'])
+        supervisor_hours = Decimal(supervisor_summary['total_hours'])
+        late_penalty += Decimal(supervisor_summary['total_late_deduction'])
+        total_late_penalty_minutes += sum(ex['late_minutes'] for ex in supervisor_summary['exams'])
+        for ex in supervisor_summary['exams']:
+            d_str = ex.get('scheduled_date')
+            if d_str:
+                daily_stats[d_str]['total_hours'] += Decimal(ex['duration_category'])
+                daily_stats[d_str]['gross_salary'] += Decimal(ex['gross_amount'])
+                if Decimal(ex['deduction']) > 0:
+                    daily_stats[d_str]['deduction'] += Decimal(ex['deduction'])
+                    daily_stats[d_str]['late_minutes'] += ex['late_minutes']
+                    daily_stats[d_str]['penalty_minutes'] += ex['late_minutes']
+                    daily_stats[d_str]['late_penalty'] = daily_stats[d_str].get('late_penalty', Decimal(0)) + Decimal(ex['deduction'])
+                    if d_str not in late_dates:
+                        late_dates.append(d_str)
+
+    # Integrate supervisor duty into totals (align with compute_payslip_for_faculty).
+    hour_based_amount += supervisor_duty_pay
+    total_hours += supervisor_hours
 
     from datetime import date
     today = date.today()
@@ -2071,11 +2884,51 @@ def compute_payslip_for_user(user, month, year, payroll_run):
             absent_days = Decimal(max(0, working_days_passed - reg_attended - valid_hd_count - full_day_leaves_count))
             absent_days += Decimal(half_days_count) * Decimal('0.5')
             absence_deduction_rate = daily_rate
-            absence_deductions = min(basic_salary if basic_salary > 0 else Decimal('9999999'), absent_days * absence_deduction_rate)
+            absence_deductions = min(basic_salary if basic_salary > 0 else Decimal(0), absent_days * absence_deduction_rate)
     else:
         absent_days = Decimal(0)
         absence_deductions = Decimal(0)
-        
+
+    # ── Build per_day_deduction_log now that absence deductions are known ──────
+    # For salaried (non-exam-only) users spread daily_rate into daily_stats for
+    # attended days and add per-absent-day entries with their deduction amount.
+    per_day_deduction_log = []
+    is_salaried = basic_salary > Decimal(0)
+    if is_salaried:
+        daily_rate_for_log = basic_salary / Decimal(30)
+        for d_str in list(daily_stats.keys()):
+            d_obj = datetime.strptime(d_str, '%Y-%m-%d').date()
+            if d_obj in attended_working_days:
+                daily_stats[d_str]['gross_salary'] += daily_rate_for_log
+        for d_str_raw in absent_dates:
+            d_str = d_str_raw.split(' ')[0]
+            if d_str not in daily_stats:
+                daily_stats[d_str] = {'gross_salary': Decimal(0), 'deduction': Decimal(0), 'total_hours': Decimal(0), 'late_minutes': 0, 'penalty_minutes': 0}
+            ded = daily_rate_for_log if '(Half Day' not in d_str_raw else daily_rate_for_log / Decimal(2)
+            daily_stats[d_str]['deduction'] = daily_stats[d_str].get('deduction', Decimal(0)) + ded
+            daily_stats[d_str]['absence_deduction'] = ded
+
+    for d_str, stat in sorted(daily_stats.items()):
+        gross = stat['gross_salary']
+        late_pen = stat.get('late_penalty', Decimal(0))
+        abs_ded = stat.get('absence_deduction', Decimal(0))
+        total_ded = late_pen + abs_ded
+        net_d = max(Decimal(0), gross - total_ded)
+        per_day_deduction_log.append({
+            'date': d_str,
+            'total_hours': str(round(stat.get('total_hours', Decimal(0)), 2)),
+            'duration_minutes': int(round(stat.get('total_hours', Decimal(0)) * Decimal(60))),
+            'gross_salary': str(round(gross, 2)),
+            'deduction': str(round(total_ded, 2)),
+            'net_salary': str(round(net_d, 2)),
+            'late_minutes': stat.get('late_minutes', 0),
+            'early_out_minutes': stat.get('early_out_minutes', 0),
+            'penalty_minutes': stat.get('penalty_minutes', 0),
+            'penalty_amount': str(round(late_pen, 2)),
+            'absence_deduction': str(round(abs_ded, 2)),
+            'sessions': stat.get('sessions', []),
+        })
+
     absence_deductions += sunday_deduction  # include Sunday shortfall deduction for HK/security
 
     # 7. Extra shift allowance / Sunday bonus (30-day base payroll, no automatic 31st day bonus)
@@ -2093,12 +2946,12 @@ def compute_payslip_for_user(user, month, year, payroll_run):
                 bal.used_days += bal.remaining_days
                 bal.save(update_fields=['used_days'])
 
-    # 9. Net salary before retention
+    # 9. Net salary before retention (supervisor_duty_pay now included in hour_based_amount)
     if user.employment_type == 'full_time':
-        net_before_retention = (basic_salary + hour_based_amount + supervisor_duty_pay + attendance_bonus + leave_encashment
+        net_before_retention = (basic_salary + hour_based_amount + attendance_bonus + leave_encashment
                                - late_penalty - absence_deductions - leave_deductions)
     else:
-        net_before_retention = (hour_based_amount + supervisor_duty_pay + attendance_bonus + leave_encashment
+        net_before_retention = (hour_based_amount + attendance_bonus + leave_encashment
                                - late_penalty - absence_deductions)
 
     # 10. Retention deduction
@@ -2121,14 +2974,22 @@ def compute_payslip_for_user(user, month, year, payroll_run):
             manual_bonus = existing_ps.bonus
             manual_other_deductions = existing_ps.other_deductions
             was_manually_adjusted = True
+        # Null-out FK references before deleting to avoid IntegrityError on reimbursements/odometer
+        from reimbursements.models import Reimbursement
+        Reimbursement.objects.filter(payslip=existing_ps).update(payslip=None)
+        try:
+            from leads.models import OdometerReading
+            OdometerReading.objects.filter(payslip=existing_ps).update(payslip=None)
+        except Exception:
+            pass
         existing_ps.delete()
 
-    late_penalty_minutes = total_shortfall_penalty_minutes
+    late_penalty_minutes = total_late_penalty_minutes
 
     deduction_note_str = build_deduction_note(
         late_penalty=late_penalty,
         late_penalty_minutes=late_penalty_minutes,
-        late_penalty_rate=Decimal('0'),
+        late_penalty_rate=late_penalty_rate,
         late_dates=late_dates,
         absence_deductions=absence_deductions,
         absent_dates=absent_dates,
@@ -2164,6 +3025,8 @@ def compute_payslip_for_user(user, month, year, payroll_run):
         total_session_hours=total_hours,
         hour_based_amount=hour_based_amount,
         late_penalty=late_penalty,
+        late_penalty_minutes=late_penalty_minutes,
+        per_day_deduction_log=per_day_deduction_log,
         absence_deductions=absence_deductions,
         leave_deductions=leave_deductions,
         retention_deduction=retention_deduction,
@@ -2185,6 +3048,7 @@ def compute_payslip_for_user(user, month, year, payroll_run):
     if odometer_readings:
         odometer_readings.update(payslip=payslip, payroll_run=payroll_run)
 
+    payslip._exam_supervisor_summary = supervisor_summary
     return payslip
 
 
@@ -2223,7 +3087,6 @@ def sync_payslips_for_attendance_change(user=None, target_date=None, branch=None
         m = int(month)
         y = int(year)
     else:
-        from django.utils import timezone
         now = timezone.localtime(timezone.now()).date()
         m = now.month
         y = now.year

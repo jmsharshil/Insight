@@ -16,12 +16,26 @@ logger = logging.getLogger(__name__)
 @receiver(post_save, sender='fees.Payment')
 def payment_status_changed(sender, instance, created, **kwargs):
     """
-    Post-save handler limited to status recalculation. Receipt PDF + email is now
-    called explicitly from create_student_fee() and PaymentVerifyView (with
-    _receipt_generated guard on the instance to break recursion on
-    payment_document.save()).
+    Post-save handler for Payment:
+      1. If Payment is pending/level_1_approved on a CourseUpgrade fee, mark upgrade
+         as 'payment_submitted'.
+      2. If Payment is verified/approved, recalculate StudentFee status and
+         automatically complete any linked pending CourseUpgrade.
     """
-    if getattr(instance, 'status', None) not in ('verified', 'approved'):
+    payment_status = getattr(instance, 'status', None)
+
+    if payment_status in ('approval_pending', 'level_1_approved') and instance.student_fee_id:
+        try:
+            from students.models import CourseUpgrade
+            CourseUpgrade.objects.filter(
+                student_fee_id=instance.student_fee_id,
+                status='payment_pending',
+            ).update(status='payment_submitted')
+        except Exception as e:
+            logger.error(f"CourseUpgrade payment_submitted update error: {e}")
+        return
+
+    if payment_status not in ('verified', 'approved'):
         return
 
     try:
@@ -32,5 +46,19 @@ def payment_status_changed(sender, instance, created, **kwargs):
                 f"Payment {instance.receipt_number or instance.id} verified — "
                 f"updated StudentFee {updated_fee.id} to status '{updated_fee.status}'"
             )
+
+            # Complete any pending CSEET → CS Executive CourseUpgrade linked to this fee
+            from students.models import CourseUpgrade
+            from students.utils import StudentService
+
+            upgrade = CourseUpgrade.objects.filter(
+                student_fee_id=instance.student_fee_id,
+                status__in=('payment_pending', 'payment_submitted'),
+            ).first()
+            if upgrade and updated_fee and updated_fee.amount_paid > 0:
+                StudentService.complete_upgrade(
+                    upgrade=upgrade,
+                    acting_user=getattr(instance, 'verified_by', None),
+                )
     except Exception as e:
         logger.error(f"Fee payment signal error for payment {getattr(instance, 'id', 'N/A')}: {e}")

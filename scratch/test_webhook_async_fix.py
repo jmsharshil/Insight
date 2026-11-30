@@ -110,6 +110,66 @@ class TestRazorpayWebhookAsyncFix(unittest.TestCase):
             student_email='student@example.com'
         )
 
+    @patch('fees.models.Payment')
+    def test_early_idempotency_does_not_skip_approval_pending_payment(self, mock_payment_cls):
+        """An unverified approval_pending Payment must NOT be short-circuited as a duplicate."""
+        from fees.razorpay_service import process_payment_link_paid_event
+
+        pending_mock = MagicMock()
+        pending_mock.id = "payment-pending-uuid"
+        pending_mock.status = "approval_pending"
+        mock_payment_cls.objects.filter.return_value.first.return_value = pending_mock
+
+        payload = {
+            'event': 'payment_link.paid',
+            'payload': {
+                'payment_link': {
+                    'entity': {
+                        'id': 'plink_ADM_PEND',
+                        'reference_id': 'UNKNOWN_REF',
+                        'amount_paid': 500000,
+                    }
+                },
+                'payment': {
+                    'entity': {
+                        'id': 'pay_PEND_123',
+                        'amount': 500000,
+                    }
+                }
+            }
+        }
+
+        result = process_payment_link_paid_event(payload)
+        self.assertTrue(result.get('success'))
+        self.assertFalse(result.get('duplicate', False))
+
+    @patch('fees.razorpay_service.process_payment_link_paid_event')
+    @patch('fees.razorpay_service.fetch_payment_link')
+    def test_sync_payment_link_status_auto_approves_when_paid(self, mock_fetch, mock_process):
+        from fees.razorpay_service import sync_payment_link_status
+
+        mock_fetch.return_value = {
+            'success': True,
+            'data': {
+                'id': 'plink_SYNC_1',
+                'reference_id': 'ADM_42_1732948274',
+                'short_url': 'https://rzp.io/i/plink_SYNC_1',
+                'amount': 5000.0,
+                'amount_paid': 5000.0,
+                'status': 'paid',
+                'payments': [{'payment_id': 'pay_SYNC_99', 'amount': 500000, 'status': 'captured'}],
+            },
+        }
+        mock_process.return_value = {'success': True, 'processed': 'ADM', 'payment_id': 'pay-uuid-42'}
+
+        res = sync_payment_link_status('plink_SYNC_1', reference_id_fallback='ADM_42')
+        self.assertTrue(res.get('success'))
+        self.assertEqual(res.get('auto_processed', {}).get('processed'), 'ADM')
+        mock_process.assert_called_once()
+        called_payload = mock_process.call_args.args[0]
+        self.assertEqual(called_payload['event'], 'payment_link.paid')
+        self.assertEqual(called_payload['payload']['payment']['entity']['id'], 'pay_SYNC_99')
+
 
 if __name__ == '__main__':
     unittest.main()

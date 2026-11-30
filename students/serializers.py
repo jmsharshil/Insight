@@ -1,6 +1,6 @@
 from rest_framework import serializers
 
-from .models import (Student,ParentLink,BatchHistory,InventoryIssue,DigitalIDCard,StudentStatusHistory,STUDENT_STATUS_CHOICES,)
+from .models import (Student,ParentLink,BatchHistory,InventoryIssue,DigitalIDCard,StudentStatusHistory,STUDENT_STATUS_CHOICES,CourseUpgrade,)
 
 
 class IssuedInventoryItemSerializer(serializers.Serializer):
@@ -343,3 +343,79 @@ class QRIdentitySerializer(serializers.Serializer):
     card_image_url = serializers.CharField(allow_null=True)
     generated_at = serializers.DateTimeField(allow_null=True)
     is_active = serializers.BooleanField()
+
+
+
+# ── Course Upgrade Serializers ────────────────────────────────────────────────
+
+class CourseUpgradeInitiateSerializer(serializers.Serializer):
+    """Input for POST /students/{id}/upgrade-course/"""
+    group_module     = serializers.ChoiceField(choices=[
+        ('both', 'Both Modules'), ('full', 'Full Syllabus'), ('all', 'All Modules'),
+        ('module_1', 'Module 1'), ('module_2', 'Module 2'), ('module_3', 'Module 3'),
+    ])
+    batch_attempt    = serializers.ChoiceField(choices=[
+        ('june', 'June'), ('dec', 'December'),
+    ])
+    fee_structure_id = serializers.UUIDField(
+        required=False, allow_null=True,
+        help_text='Override auto-detected CS Executive fee structure',
+    )
+    batch_id         = serializers.UUIDField(
+        required=False, allow_null=True,
+        help_text='Optional preferred CS Executive batch (auto-created on payment if omitted)',
+    )
+    notes            = serializers.CharField(required=False, allow_blank=True, default='')
+
+
+class CourseUpgradeCompleteSerializer(serializers.Serializer):
+    """
+    Input for POST /students/{id}/upgrade-course/{upgrade_id}/complete/.
+    If the upgrade fee payment is not yet verified, inline payment confirmation
+    details (`payment_mode`) can be supplied to record & verify the payment atomically.
+    """
+    payment_mode    = serializers.ChoiceField(
+        choices=[('cash', 'Cash'), ('online', 'Online Transfer'), ('cheque', 'Cheque'), ('dd', 'Demand Draft'), ('upi', 'UPI')],
+        required=False,
+    )
+    amount          = serializers.DecimalField(max_digits=10, decimal_places=2, required=False)
+    transaction_ref = serializers.CharField(max_length=100, required=False, allow_blank=True, default='')
+    payment_date    = serializers.DateField(required=False)
+    note            = serializers.CharField(required=False, allow_blank=True, default='')
+
+
+class CourseUpgradeReadSerializer(serializers.ModelSerializer):
+    student_id        = serializers.UUIDField(source='student.id', read_only=True)
+    student_name      = serializers.CharField(source='student.full_name', read_only=True)
+    student_adm_no    = serializers.CharField(source='student.admission_number', read_only=True)
+    initiated_by_name = serializers.CharField(source='initiated_by.name', default=None)
+    completed_by_name = serializers.CharField(source='completed_by.name', default=None)
+    status_display    = serializers.CharField(source='get_status_display', read_only=True)
+    new_batch_id      = serializers.UUIDField(source='new_batch.id', default=None)
+    new_batch_name    = serializers.CharField(source='new_batch.name', default=None)
+    fee_total         = serializers.DecimalField(
+        source='student_fee.total_amount', max_digits=10, decimal_places=2,
+        default=None, allow_null=True,
+    )
+    fee_paid          = serializers.DecimalField(
+        source='student_fee.amount_paid', max_digits=10, decimal_places=2,
+        default=None, allow_null=True,
+    )
+    fee_status        = serializers.CharField(source='student_fee.status', default=None)
+    fee_id            = serializers.UUIDField(source='student_fee.id', default=None)
+
+    class Meta:
+        model  = CourseUpgrade
+        fields = [
+            'id', 'student_id', 'student_name', 'student_adm_no',
+            'from_course', 'to_course', 'group_module', 'batch_attempt', 'attempt_year',
+            'new_batch_id', 'new_batch_name', 'status', 'status_display',
+            'fee_id', 'fee_total', 'fee_paid', 'fee_status',
+            'initiated_by_name', 'completed_by_name',
+            'initiated_at', 'completed_at', 'notes',
+        ]
+
+
+class CourseUpgradeCancelSerializer(serializers.Serializer):
+    """Input for POST /students/{id}/upgrade-course/{upgrade_id}/cancel/"""
+    reason = serializers.CharField(required=False, allow_blank=True, default='')

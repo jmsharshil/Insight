@@ -591,8 +591,15 @@ class PaymentVerifyView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        admission = payment.admission or (
-            payment.student.admission if getattr(payment, 'student', None) and hasattr(payment.student, 'admission') else None
+        from students.models import CourseUpgrade
+        is_upgrade_fee = bool(
+            payment.student_fee_id
+            and CourseUpgrade.objects.filter(student_fee_id=payment.student_fee_id).exists()
+        )
+        admission = None if is_upgrade_fee else (
+            payment.admission or (
+                payment.student.admission if getattr(payment, 'student', None) and hasattr(payment.student, 'admission') else None
+            )
         )
         is_level1_role = (user_has_payment_role(request.user, level1_approver_roles) and not user_has_payment_role(request.user, {'super_admin'}))
 
@@ -2025,6 +2032,7 @@ from .razorpay_service import (
     create_payment_link,
     build_upi_link,
     fetch_payment_link,
+    sync_payment_link_status,
     cancel_payment_link,
     fetch_payment,
     create_refund,
@@ -2257,14 +2265,14 @@ class RazorpayDirectPaymentLinkView(APIView):
 class RazorpayFetchPaymentLinkView(APIView):
     """
     GET /api/v1/fees/razorpay/payment-link/<link_id>/
-    Fetch live status of a Razorpay payment link.
+    Fetch live status of a Razorpay payment link and auto-approve if paid.
     """
 
     def get(self, request, link_id):
-        result = fetch_payment_link(link_id)
+        result = sync_payment_link_status(link_id)
         if not result['success']:
             return Response({'success': False, 'message': result['error'], 'detail': result.get('detail')}, status=404)
-        return Response({'success': True, 'data': result['data']})
+        return Response({'success': True, 'data': result['data'], 'auto_processed': result.get('auto_processed')})
 
 
 class RazorpayCancelPaymentLinkView(APIView):
@@ -2387,7 +2395,7 @@ class RazorpayWebhookView(APIView):
         event = payload.get('event', '')
         logger.info(f"Razorpay webhook received: {event}")
 
-        if event in ('payment_link.paid', 'payment_link.partially_paid'):
+        if event in ('payment_link.paid', 'payment_link.partially_paid', 'payment.captured', 'order.paid'):
             result = process_payment_link_paid_event(payload)
 
         elif event == 'refund.processed':

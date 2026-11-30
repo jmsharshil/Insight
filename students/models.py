@@ -350,3 +350,66 @@ class StudentProfile(Student):
     class Meta:
         proxy = True
         # Keeps all Meta from Student except we suppress extra table creation.
+
+
+# ── Course Upgrade (CSEET → CS Executive) ────────────────────────────────────
+
+UPGRADE_STATUS_CHOICES = [
+    ('payment_pending',   'Payment Pending'),
+    ('payment_submitted', 'Payment Submitted'),
+    ('completed',         'Completed'),
+    ('cancelled',         'Cancelled'),
+]
+
+
+class CourseUpgrade(models.Model):
+    """
+    Tracks a student's upgrade from CSEET → CS Executive.
+    The actual transfer happens only after the upgrade fee payment is verified.
+    """
+    id           = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    student      = models.ForeignKey(
+        Student, on_delete=models.CASCADE, related_name='course_upgrades',
+    )
+    from_course  = models.CharField(max_length=20, default='cseet')
+    to_course    = models.CharField(max_length=20, default='cs_executive')
+    group_module = models.CharField(max_length=20, blank=True,
+                                    help_text='Target CS Executive group/module')
+    batch_attempt = models.CharField(max_length=10, blank=True,
+                                     help_text='Target CS Executive batch attempt (june/dec)')
+    attempt_year  = models.PositiveSmallIntegerField(null=True, blank=True,
+                                                     help_text='Target CS Executive exam year')
+    new_batch     = models.ForeignKey(
+        'batches.Batch', null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='upgrade_assignments',
+        help_text='CS Executive batch assigned on completion',
+    )
+    student_fee   = models.ForeignKey(
+        'fees.StudentFee', null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='course_upgrades',
+        help_text='Upgrade fee that must be paid before transfer',
+    )
+    status        = models.CharField(
+        max_length=20, choices=UPGRADE_STATUS_CHOICES, default='payment_pending', db_index=True,
+    )
+    initiated_by  = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL,
+        related_name='initiated_upgrades',
+    )
+    completed_by  = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='completed_upgrades',
+    )
+    initiated_at  = models.DateTimeField(auto_now_add=True)
+    completed_at  = models.DateTimeField(null=True, blank=True)
+    notes         = models.TextField(blank=True)
+
+    class Meta:
+        db_table = 'student_course_upgrades'
+        ordering = ['-initiated_at']
+
+    def __str__(self):
+        return (
+            f"{self.student.admission_number}: "
+            f"{self.from_course} → {self.to_course} [{self.status}]"
+        )
