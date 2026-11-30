@@ -1845,3 +1845,91 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
         with patch('onboarding.notifications.send_payment_verification_whatsapp') as mock_send_l1:
             sync_admission_payment(admission, force=True)
             mock_send_l1.assert_called_once_with(admission, level=1)
+
+    def test_razorpay_link_payment_auto_approves_and_prevents_downgrade(self):
+        """
+        When an admission fee is paid via Razorpay link (via webhook or live sync),
+        the payment is automatically verified, admission is enrolled, and subsequent
+        setup/sync calls do not regenerate a pending link or downgrade status.
+        """
+        from onboarding.views import _setup_payment_bank_and_notify
+        from onboarding.utils import sync_admission_payment
+        from fees.razorpay_service import sync_admission_razorpay_status
+        from fees.models import Payment
+
+        admission = _make_admission(
+            first_name='Aarav',
+            surname='Shah',
+            email='aarav_rp@example.com',
+            phone_student='9876543294',
+            fee_structure=self.fee_structure,
+            payment_type='full_payment',
+            payment_choice='online',
+            payment_amount=Decimal('40000'),
+            status='payment_pending',
+            razorpay_payment_link='https://rzp.io/i/plink_aarav123',
+            razorpay_payment_link_id='plink_aarav123',
+            payment_history=[{
+                'event': 'payment_link_created',
+                'payment_choice': 'online',
+                'amount': 40000.0,
+                'razorpay_payment_link': 'https://rzp.io/i/plink_aarav123',
+                'razorpay_payment_link_id': 'plink_aarav123',
+                'status': 'payment_pending',
+            }],
+        )
+
+        mock_rp_link_data = {
+            'success': True,
+            'data': {
+                'id': 'plink_aarav123',
+                'reference_id': f'ADM_{admission.id}_1732948274',
+                'short_url': 'https://rzp.io/i/plink_aarav123',
+                'amount': 40000.0,
+                'amount_paid': 40000.0,
+                'status': 'paid',
+                'payments': [
+                    {'payment_id': 'pay_AARAV999', 'amount': 4000000, 'status': 'captured'}
+                ],
+            },
+        }
+
+        with (
+            patch('fees.razorpay_service.fetch_payment_link', return_value=mock_rp_link_data),
+            patch('fees.razorpay_service.is_razorpay_enabled', return_value=True),
+            patch('fees.razorpay_service._dispatch_adm_post_payment_tasks') as mock_async_dispatch,
+            patch('onboarding.utils.send_student_login_credentials'),
+            patch('onboarding.utils.send_parent_login_credentials'),
+            patch('fees.services.send_payment_receipt'),
+            patch('onboarding.notifications.send_new_admission_completed_notification'),
+        ):
+            synced = sync_admission_razorpay_status(admission, async_dispatch=True)
+            self.assertTrue(synced)
+            mock_async_dispatch.assert_called_once()
+
+        admission.refresh_from_db()
+        self.assertEqual(admission.status, 'enrolled')
+        self.assertTrue(admission.is_razorpay_paid)
+        self.assertTrue(admission.is_paid)
+        self.assertEqual(admission.razorpay_payment_id, 'pay_AARAV999')
+        self.assertIsNone(admission.razorpay_payment_link)
+
+        payment = Payment.objects.filter(admission=admission).first()
+        self.assertIsNotNone(payment)
+        self.assertEqual(payment.status, 'verified')
+        self.assertEqual(payment.amount, Decimal('40000'))
+
+        history = admission.get_payment_history_list()
+        approved_entries = [e for e in history if e.get('event') == 'payment_approved' and e.get('status') == 'verified']
+        self.assertEqual(len(approved_entries), 1)
+
+        # Subsequent setup or sync calls must not create a new link or downgrade status to approval_pending
+        with patch('fees.razorpay_service.create_payment_link') as mock_create_link:
+            _setup_payment_bank_and_notify(admission)
+            mock_create_link.assert_not_called()
+
+        sync_admission_payment(admission)
+        admission.refresh_from_db()
+        self.assertEqual(admission.status, 'enrolled')
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, 'verified')

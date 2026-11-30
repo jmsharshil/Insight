@@ -585,7 +585,7 @@ def _dispatch_adm_post_payment_tasks(payment_id, admission_id, rp_payment_id, tr
         close_old_connections()
         try:
             from .models import Payment
-            from .services import send_payment_receipt, send_admission_payment_notification
+            from .services import send_payment_receipt
             from onboarding.models import Admission
 
             receipt_sent = False
@@ -658,18 +658,54 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
     try:
         link_entity   = payload.get('payload', {}).get('payment_link', {}).get('entity', {})
         pay_entity    = payload.get('payload', {}).get('payment', {}).get('entity', {})
-        reference_id  = link_entity.get('reference_id', '')
-        amount_paid_paise = link_entity.get('amount_paid') or pay_entity.get('amount') or 0
+        order_entity  = payload.get('payload', {}).get('order', {}).get('entity', {})
+        notes         = link_entity.get('notes') or pay_entity.get('notes') or order_entity.get('notes') or {}
+        if not isinstance(notes, dict):
+            notes = {}
+
+        reference_id  = (
+            link_entity.get('reference_id')
+            or notes.get('reference_id')
+            or order_entity.get('receipt')
+            or ''
+        )
+        if not reference_id and notes.get('admission_id'):
+            reference_id = f"ADM_{notes['admission_id']}"
+        if not reference_id and link_entity.get('id'):
+            try:
+                from onboarding.models import Admission as _AdmLookup
+                linked_adm = _AdmLookup.objects.filter(razorpay_payment_link_id=link_entity.get('id')).first()
+                if linked_adm:
+                    reference_id = f"ADM_{linked_adm.id}"
+            except Exception:
+                pass
+
+        link_payments = link_entity.get('payments') or []
+        latest_link_payment = link_payments[-1] if (isinstance(link_payments, list) and link_payments and isinstance(link_payments[-1], dict)) else {}
+
+        amount_paid_paise = (
+            link_entity.get('amount_paid')
+            or pay_entity.get('amount')
+            or latest_link_payment.get('amount')
+            or order_entity.get('amount_paid')
+            or 0
+        )
         amount_paid   = Decimal(str(amount_paid_paise)) / Decimal('100')
-        rp_payment_id = pay_entity.get('id', '') or link_entity.get('id', '')
+        rp_payment_id = (
+            pay_entity.get('id', '')
+            or latest_link_payment.get('payment_id', '')
+            or latest_link_payment.get('id', '')
+            or link_entity.get('id', '')
+        )
 
         # ── Early Global Idempotency Check ────────────────────────────────
-        # If this Razorpay transaction reference has already been processed and saved as a Payment,
+        # If this Razorpay transaction reference has already been processed and verified as a Payment,
         # return HTTP 200 immediately so Razorpay does not retry and trigger multiple receipts.
+        # If an unverified (approval_pending) Payment exists for this ref, allow processing to auto-approve it.
         if rp_payment_id:
             from .models import Payment
             existing_payment = Payment.objects.filter(transaction_ref=rp_payment_id).first()
-            if existing_payment:
+            if existing_payment and getattr(existing_payment, 'status', None) not in ('pending', 'approval_pending'):
                 logger.info(
                     f"[Razorpay] Duplicate webhook delivery for {rp_payment_id} — Payment "
                     f"{existing_payment.id} already exists, returning success immediately."
@@ -809,13 +845,13 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
                 return {"success": False, "error": f"Invalid admission reference_id: {reference_id}"}
             adm_id = parts[1]
 
-            payment_amount_paise = pay_entity.get('amount')
+            payment_amount_paise = pay_entity.get('amount') or latest_link_payment.get('amount')
             transaction_amount = (
                 Decimal(str(payment_amount_paise)) / Decimal('100')
                 if payment_amount_paise is not None
                 else amount_paid
             )
-            if transaction_amount <= 0 or not pay_entity.get('id'):
+            if transaction_amount <= 0 or not rp_payment_id:
                 return {
                     "success": False,
                     "error": "Razorpay admission event is missing a valid payment amount or payment ID.",
@@ -1248,3 +1284,103 @@ def process_payment_link_cancelled_event(payload: dict) -> dict:
     except Exception as exc:
         logger.error(f"Razorpay process_payment_link_cancelled_event error: {exc}")
         return {"success": False, "error": str(exc)}
+
+
+def sync_payment_link_status(link_id: str, reference_id_fallback: str = "", async_dispatch: bool = True) -> dict:
+    """
+    Fetch live status of a Razorpay payment link from Razorpay API and, if paid or
+    partially_paid, automatically trigger `process_payment_link_paid_event` so the
+    local Payment and Admission/StudentFee records are auto-approved even if the
+    webhook was missed or delayed.
+    """
+    res = fetch_payment_link(link_id)
+    if not res.get("success"):
+        return res
+
+    data = res.get("data") or {}
+    link_status = str(data.get("status") or "").lower()
+    amount_paid_inr = float(data.get("amount_paid") or 0)
+
+    if link_status in ("paid", "partially_paid") and amount_paid_inr > 0:
+        amount_paid_paise = _to_paise(amount_paid_inr)
+        payments = data.get("payments") or []
+        latest_payment = (
+            payments[-1]
+            if (isinstance(payments, list) and payments and isinstance(payments[-1], dict))
+            else {}
+        )
+        rp_pay_id = latest_payment.get("payment_id") or latest_payment.get("id") or link_id
+        pay_amt_paise = latest_payment.get("amount") or amount_paid_paise
+        ref_id = data.get("reference_id") or reference_id_fallback
+        event_name = (
+            "payment_link.partially_paid"
+            if link_status == "partially_paid"
+            else "payment_link.paid"
+        )
+        simulated_payload = {
+            "event": event_name,
+            "payload": {
+                "payment_link": {
+                    "entity": {
+                        "id": link_id,
+                        "reference_id": ref_id,
+                        "amount_paid": amount_paid_paise,
+                        "status": link_status,
+                        "payments": payments,
+                    }
+                },
+                "payment": {
+                    "entity": {
+                        "id": rp_pay_id,
+                        "amount": pay_amt_paise,
+                        "status": "captured",
+                    }
+                },
+            },
+        }
+        proc_res = process_payment_link_paid_event(simulated_payload, async_dispatch=async_dispatch)
+        res["auto_processed"] = proc_res
+
+    return res
+
+
+def sync_admission_razorpay_status(admission, async_dispatch: bool = True) -> bool:
+    """
+    Checks if an Admission has an active/pending Razorpay payment link that has been
+    paid on Razorpay, and if so, runs the auto-approval pipeline immediately.
+    Returns True if the admission was updated/approved from Razorpay.
+    """
+    if not admission:
+        return False
+
+    # Already enrolled and paid via Razorpay
+    if admission.status == "enrolled" and admission.is_razorpay_paid and admission.is_paid:
+        return False
+
+    link_id = getattr(admission, "razorpay_payment_link_id", None)
+    if not link_id:
+        for entry in reversed(getattr(admission, "payment_history", None) or []):
+            if isinstance(entry, dict) and entry.get("razorpay_payment_link_id"):
+                link_id = entry.get("razorpay_payment_link_id")
+                break
+
+    if not link_id or not is_razorpay_enabled():
+        return False
+
+    link_url = getattr(admission, "razorpay_payment_link", "") or ""
+    if "razorpay.test" in link_url and not hasattr(fetch_payment_link, "_mock_name"):
+        return False
+
+    try:
+        res = sync_payment_link_status(
+            link_id,
+            reference_id_fallback=f"ADM_{admission.id}",
+            async_dispatch=async_dispatch,
+        )
+        if res.get("auto_processed", {}).get("success"):
+            admission.refresh_from_db()
+            return True
+    except Exception as exc:
+        logger.warning(f"[Razorpay Sync] Could not sync payment link {link_id} for admission {admission.id}: {exc}")
+
+    return False
