@@ -724,15 +724,25 @@ def get_module_fee(fee_structure, group_module, icsi_fees_payment=None):
         inst_fee = Decimal(str(fee_structure.institute_fees_all_modules))
 
     total_amount = Decimal(str(getattr(fee_structure, 'total_amount', 0) or 0))
+    has_per_module_fees = any(
+        Decimal(str(getattr(fee_structure, attr, 0) or 0)) > Decimal('0')
+        for attr in (
+            'institute_fees_module_1',
+            'institute_fees_module_2',
+            'institute_fees_module_3',
+            'institute_fees_module_4',
+            'institute_fees_module_5',
+        )
+    )
 
     if inst_fee is not None:
         base_fee = inst_fee
         if through_inst:
-            if total_amount > 0 and base_fee >= total_amount:
+            if not has_per_module_fees and total_amount > 0 and base_fee >= total_amount:
                 return base_fee
             return base_fee + icsi_fee
         elif by_self:
-            if total_amount > 0 and base_fee >= total_amount and icsi_fee > 0:
+            if not has_per_module_fees and total_amount > 0 and base_fee >= total_amount and icsi_fee > 0:
                 return max(Decimal('0'), base_fee - icsi_fee)
             return base_fee
         else:
@@ -740,7 +750,7 @@ def get_module_fee(fee_structure, group_module, icsi_fees_payment=None):
                 return total_amount
             return base_fee
 
-    if by_self and icsi_fee > 0:
+    if by_self and icsi_fee > 0 and not has_per_module_fees:
         return max(Decimal('0'), total_amount - icsi_fee)
     return total_amount
 
@@ -774,11 +784,15 @@ def sync_admission_payment(admission, request=None, force=False, new_payment=Fal
                 "fee structure is missing."
             )
             return None
-        configured_amount = (
-            fee_structure.token_amount
-            if admission.payment_type == 'token'
-            else fee_structure.total_amount
-        )
+        if admission.payment_type == 'token':
+            configured_amount = fee_structure.token_amount
+        else:
+            module_fee = get_module_fee(
+                fee_structure,
+                admission.group_module,
+                icsi_fees_payment=getattr(admission, 'icsi_fees_payment', None),
+            )
+            configured_amount = module_fee if module_fee > Decimal('0') else fee_structure.total_amount
         pay_amount = Decimal(str(configured_amount or 0))
         if pay_amount <= 0:
             logger.error(

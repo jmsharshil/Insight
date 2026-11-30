@@ -259,11 +259,15 @@ def _configured_payment_amount_error(admission):
     if not fee_structure:
         return 'An active fee structure is required for token or full payment.'
 
-    amount = (
-        fee_structure.token_amount
-        if admission.payment_type == 'token'
-        else fee_structure.total_amount
-    )
+    if admission.payment_type == 'token':
+        amount = fee_structure.token_amount
+    else:
+        module_fee = _get_module_fee(
+            fee_structure,
+            admission.group_module,
+            icsi_fees_payment=getattr(admission, 'icsi_fees_payment', None),
+        )
+        amount = module_fee if module_fee > Decimal('0') else fee_structure.total_amount
     if not amount or Decimal(str(amount)) <= 0:
         field = 'token_amount' if admission.payment_type == 'token' else 'total_amount'
         return f'The selected fee structure must have a positive {field}.'
@@ -343,7 +347,7 @@ def _setup_payment_bank_and_notify(admission):
         if admission.payment_type == 'token':
             amount_to_pay = token_val
         elif admission.payment_type == 'full_payment':
-            amount_to_pay = Decimal(str(fs.total_amount or 0))
+            amount_to_pay = total_module_fee if total_module_fee > Decimal('0') else Decimal(str(fs.total_amount or 0))
         elif admission.payment_type == 'finance':
             if curr_pmt_amt > 0 and (total_module_fee <= 0 or curr_pmt_amt < total_module_fee):
                 amount_to_pay = curr_pmt_amt
@@ -515,6 +519,8 @@ def _setup_payment_bank_and_notify(admission):
                     'total_fees': float(admission.total_fees or 0),
                     'token_amount': float(getattr(admission.fee_structure, 'token_amount', 0) or 0),
                     'remaining_fees': float(admission.remaining_fees or 0),
+                    'terms_note': admission.token_payment_terms_note,
+                    'fee_terms_note': admission.token_payment_terms_note,
                     'razorpay_payment_link': razorpay_link_url,
                     'razorpay_payment_link_id': rp_link_id,
                 }
@@ -1360,7 +1366,8 @@ class AdmissionUpdateView(APIView):
                 if admission.payment_type == 'token':
                     new_amount = _Dec(str(fs.token_amount or 0))
                 elif admission.payment_type == 'full_payment':
-                    new_amount = _Dec(str(fs.total_amount or 0))
+                    module_fee = _get_module_fee(fs, admission.group_module, icsi_fees_payment=admission.icsi_fees_payment)
+                    new_amount = module_fee if module_fee > _Dec('0') else _Dec(str(fs.total_amount or 0))
                 else:
                     new_amount = _get_module_fee(fs, admission.group_module, icsi_fees_payment=admission.icsi_fees_payment)
                 if (
@@ -1799,7 +1806,12 @@ class AdmissionPaymentSubmitView(APIView):
         if admission.fee_structure and admission.payment_type == 'token':
             submitted_amount = admission.fee_structure.token_amount
         elif admission.fee_structure and admission.payment_type == 'full_payment':
-            submitted_amount = admission.fee_structure.total_amount
+            module_fee = _get_module_fee(
+                admission.fee_structure,
+                admission.group_module,
+                icsi_fees_payment=admission.icsi_fees_payment,
+            )
+            submitted_amount = module_fee if module_fee > Decimal('0') else admission.fee_structure.total_amount
         elif submitted_amount is None or Decimal(str(submitted_amount)) <= 0:
             if admission.payment_type == 'token' and getattr(admission, 'fee_structure', None):
                 token_val = admission.fee_structure.token_amount or 0
@@ -2154,7 +2166,7 @@ class AdmissionPaymentSetupView(APIView):
                     'payment_choice':          admission.payment_choice,
                     'payment_choice_display':  admission.get_payment_choice_display(),
                     'total_fees':              admission.total_fees,
-                    'remaining_fees':          admission.total_fees - admission.payment_amount,
+                    'remaining_fees':          admission.remaining_fees,
                     'is_paid':                 admission.is_paid,
                     'is_razorpay_paid':        admission.is_razorpay_paid,
                     'razorpay_payment_status': admission.razorpay_payment_status,
