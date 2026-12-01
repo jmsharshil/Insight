@@ -20,6 +20,7 @@ import json
 import logging
 import requests
 from datetime import datetime
+from core.whatsapp_auth import appsecret_proof_params
 
 # Optional Django path (for full sender test)
 try:
@@ -37,7 +38,7 @@ logger = logging.getLogger(__name__)
 TARGET_NUMBER = "918401611072"  # real test target
 
 
-def test_raw_api(phone_id: str, access_token: str):
+def test_raw_api(phone_id: str, access_token: str, app_secret: str = ""):
     """Standalone raw requests test (no dependencies)."""
     print("\n=== Raw Meta Graph API Test (Standalone) ===")
     print("Target:", TARGET_NUMBER)
@@ -63,7 +64,13 @@ def test_raw_api(phone_id: str, access_token: str):
     print("Sending plain-text test message...")
     try:
         response = requests.post(
-            url, json=payload, headers=headers, timeout=15
+            url, json=payload, headers=headers,
+            params=appsecret_proof_params(
+                access_token,
+                app_secret,
+                getattr(settings, "WHATSAPP_APPSECRET_PROOF", ""),
+            ),
+            timeout=15,
         )
         print("HTTP Status:", response.status_code)
         data = {}
@@ -120,6 +127,8 @@ def test_sender():
     config = WhatsAppConfig(
         phone_number_id=phone_id,
         access_token=access_token,
+        app_secret=getattr(settings, "WHATSAPP_APP_SECRET", ""),
+        appsecret_proof=getattr(settings, "WHATSAPP_APPSECRET_PROOF", ""),
     )
     print("✅ Config initialized.")
 
@@ -169,6 +178,9 @@ if __name__ == "__main__":
     if DJANGO_AVAILABLE and hasattr(settings, "WHATSAPP_PHONE_NUMBER_ID"):
         phone_id = settings.WHATSAPP_PHONE_NUMBER_ID or phone_id
         access_token = settings.WHATSAPP_ACCESS_TOKEN or access_token
+    app_secret = os.getenv("WHATSAPP_APP_SECRET", "").strip()
+    if DJANGO_AVAILABLE:
+        app_secret = getattr(settings, "WHATSAPP_APP_SECRET", "").strip() or app_secret
 
     if not phone_id or not access_token:
         print("❌ No WhatsApp credentials found in .env or Django settings!")
@@ -177,7 +189,7 @@ if __name__ == "__main__":
         print("  WHATSAPP_ACCESS_TOKEN=...")
         sys.exit(1)
 
-    success_raw = test_raw_api(phone_id, access_token)
+    success_raw = test_raw_api(phone_id, access_token, app_secret)
     success_sender = test_sender()
 
     print("\n" + "=" * 50)

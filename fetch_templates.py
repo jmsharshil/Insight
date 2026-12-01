@@ -3,6 +3,7 @@ import sys
 import json
 import requests
 from urllib.parse import urlencode
+from core.whatsapp_auth import appsecret_proof_params
 
 try:
     import django
@@ -18,7 +19,16 @@ def fetch_templates():
     
     # We need the WABA ID, we can get it from the phone number details
     waba_url = f"https://graph.facebook.com/v19.0/{phone_id}"
-    resp = requests.get(waba_url, headers={"Authorization": f"Bearer {access_token}"})
+    params = appsecret_proof_params(
+        access_token,
+        getattr(settings, "WHATSAPP_APP_SECRET", ""),
+        getattr(settings, "WHATSAPP_APPSECRET_PROOF", ""),
+    )
+    resp = requests.get(
+        waba_url,
+        headers={"Authorization": f"Bearer {access_token}"},
+        params=params,
+    )
     print("Phone info:", resp.json())
     waba_id = resp.json().get('error', {}).get('message', 'missing')
     
