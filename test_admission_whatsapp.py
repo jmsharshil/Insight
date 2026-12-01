@@ -3,6 +3,8 @@ import sys
 
 import requests
 
+from core.whatsapp_auth import appsecret_proof_params
+
 
 # Replace with the actual recipient's WhatsApp number (with country code, e.g., 918401611072)
 RECIPIENT_NUMBER = os.getenv("WHATSAPP_TEST_RECIPIENT", "918401611072")
@@ -44,6 +46,11 @@ def main():
         sys.exit(1)
 
     url = f"https://graph.facebook.com/v19.0/{phone_number_id}/messages"
+    params = appsecret_proof_params(
+        access_token,
+        os.getenv("WHATSAPP_APP_SECRET", ""),
+        os.getenv("WHATSAPP_APPSECRET_PROOF", ""),
+    )
     headers = {
         "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json",
@@ -86,7 +93,7 @@ def main():
         },
     }
 
-    response = requests.post(url, headers=headers, json=data, timeout=15)
+    response = requests.post(url, headers=headers, json=data, params=params, timeout=15)
 
     print(f"Status Code: {response.status_code}")
     try:

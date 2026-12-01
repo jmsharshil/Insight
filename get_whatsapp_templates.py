@@ -2,6 +2,7 @@ import os
 import sys
 import requests
 import django
+from core.whatsapp_auth import appsecret_proof_params
 
 # Setup Django environment
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'insight.settings')
@@ -30,10 +31,16 @@ def main():
     url = f"https://graph.facebook.com/v20.0/{waba_id}/message_templates"
     
     print("\nFetching templates from Meta API...")
+    params = {"limit": 100}
+    params.update(appsecret_proof_params(
+        token,
+        getattr(settings, "WHATSAPP_APP_SECRET", ""),
+        getattr(settings, "WHATSAPP_APPSECRET_PROOF", ""),
+    ))
     response = requests.get(
         url,
         headers={"Authorization": f"Bearer {token}"},
-        params={"limit": 100}
+        params=params,
     )
     
     if response.status_code != 200:
