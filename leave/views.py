@@ -1070,11 +1070,12 @@ class PublicHolidayListCreateView(APIView):
         today = timezone.localtime(timezone.now()).date()
         current_year = today.year
 
-        # If date is in the past (date is gone), allow declaration for current year only
-        if d['date'] < today and d['date'].year < current_year:
+        # If date is in the past, allow current year OR previous December during January rollover
+        from attendance.utils import is_retroactive_holiday_date_allowed
+        if d['date'] < today and not is_retroactive_holiday_date_allowed(d['date'], today=today):
             return Response({
                 'success': False,
-                'message': f"Cannot declare past holidays for previous years ({d['date'].year}). Past holidays are allowed for the current year ({current_year}) only."
+                'message': f"Cannot declare past holidays for previous years ({d['date'].year}). Past holidays are allowed for the current year ({current_year}) or previous December during January only."
             }, status=status.HTTP_400_BAD_REQUEST)
 
         if PublicHoliday.objects.filter(organization=organization, date=d['date']).exists():
@@ -1088,13 +1089,8 @@ class PublicHolidayListCreateView(APIView):
                 year=d['date'].year,
                 created_by=request.user
             )
-
-            # Fix any existing absent attendance records on this holiday date
-            try:
-                from attendance.utils import fix_attendance_for_holiday
-                fix_attendance_for_holiday(holiday)
-            except Exception as fix_err:
-                logger.error(f"Failed to fix attendance on holiday creation: {fix_err}")
+            # Attendance & non-disbursed payslip sync is handled automatically
+            # by the post_save signal (fix_attendance_on_holiday_save).
 
             # Notify all active users in the organization
             from django.contrib.auth import get_user_model
@@ -1290,12 +1286,13 @@ class PublicHolidayExcelUploadView(APIView):
                 })
                 continue
 
-            # Current year restriction for past dates
-            if parsed_date < today and parsed_date.year < current_year:
+            # Allow current year or previous December during January rollover for past dates
+            from attendance.utils import is_retroactive_holiday_date_allowed
+            if parsed_date < today and not is_retroactive_holiday_date_allowed(parsed_date, today=today):
                 row_errors.append({
                     'row': row_num,
                     'date': str(parsed_date),
-                    'error': f"Cannot declare past holidays for previous years ({parsed_date.year}). Past holidays are allowed for current year ({current_year}) only."
+                    'error': f"Cannot declare past holidays for previous years ({parsed_date.year}). Past holidays are allowed for current year ({current_year}) or previous December during January only."
                 })
                 continue
 
@@ -1332,11 +1329,6 @@ class PublicHolidayExcelUploadView(APIView):
                         'name': existing.name,
                         'status': 'updated'
                     })
-                    try:
-                        from attendance.utils import fix_attendance_for_holiday
-                        fix_attendance_for_holiday(existing)
-                    except Exception as e:
-                        logger.error(f"Failed to fix attendance on holiday update: {e}")
                 else:
                     skipped_holidays.append({
                         'id': str(existing.id),
@@ -1359,11 +1351,6 @@ class PublicHolidayExcelUploadView(APIView):
                     'name': new_holiday.name,
                     'status': 'created'
                 })
-                try:
-                    from attendance.utils import fix_attendance_for_holiday
-                    fix_attendance_for_holiday(new_holiday)
-                except Exception as e:
-                    logger.error(f"Failed to fix attendance on holiday create: {e}")
 
         # Send notifications if any holidays created
         if created_holidays:
@@ -1491,6 +1478,7 @@ class PublicHolidayDetailView(APIView):
         except PublicHoliday.DoesNotExist:
             return Response({'success': False, 'message': 'Not found.'}, status=status.HTTP_404_NOT_FOUND)
 
+        old_date = holiday.date
         if 'name' in request.data:
             holiday.name = request.data['name']
         if 'date' in request.data:
@@ -1503,23 +1491,30 @@ class PublicHolidayDetailView(APIView):
             today = timezone.localtime(timezone.now()).date()
             current_year = today.year
 
-            # If date is in the past (date is gone), allow declaration for current year only
-            if new_date < today and new_date.year < current_year:
+            # Allow current year or previous December during January rollover for past dates
+            from attendance.utils import is_retroactive_holiday_date_allowed
+            if new_date < today and not is_retroactive_holiday_date_allowed(new_date, today=today):
                 return Response({
                     'success': False,
-                    'message': f"Cannot update past holidays to previous years ({new_date.year}). Past holidays are allowed for the current year ({current_year}) only."
+                    'message': f"Cannot update past holidays to previous years ({new_date.year}). Past holidays are allowed for the current year ({current_year}) or previous December during January only."
                 }, status=status.HTTP_400_BAD_REQUEST)
 
             holiday.date = new_date
             holiday.year = new_date.year
         holiday.save()
 
-        # Fix any existing absent attendance records on the updated holiday date
-        try:
-            from attendance.utils import fix_attendance_for_holiday
-            fix_attendance_for_holiday(holiday)
-        except Exception as fix_err:
-            logger.error(f"Failed to fix attendance on holiday update: {fix_err}")
+        # If the holiday moved to a different month/year, also resync the old month's payslips
+        if old_date != holiday.date and (old_date.month != holiday.date.month or old_date.year != holiday.date.year):
+            try:
+                from payroll.utils import sync_payslips_for_attendance_change
+                sync_payslips_for_attendance_change(
+                    target_date=old_date,
+                    branch=getattr(holiday, 'branch', None),
+                    organization=getattr(holiday, 'organization', None),
+                    include_approved=True,
+                )
+            except Exception as sync_err:
+                logger.error(f"Failed to resync old month payslips on holiday date change: {sync_err}")
 
         return Response({'success': True, 'message': 'Holiday updated.', 'data': PublicHolidaySerializer(holiday).data})
 

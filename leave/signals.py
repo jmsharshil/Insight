@@ -139,7 +139,9 @@ def sync_payslips_on_holiday_delete(sender, instance, **kwargs):
         from payroll.utils import sync_payslips_for_attendance_change
         sync_payslips_for_attendance_change(
             target_date=instance.date,
-            branch=getattr(instance, 'branch', None)
+            branch=getattr(instance, 'branch', None),
+            organization=getattr(instance, 'organization', None),
+            include_approved=True,
         )
     except Exception as e:
         logger.error(f"[LEAVE SIGNAL] Error syncing payslips on holiday delete: {e}")

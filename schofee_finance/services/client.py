@@ -308,14 +308,15 @@ class SchoFeeClient:
 
             envelope, trace_id, error_code = self._parse_response(response)
 
-            # Success
-            if response.status_code == 200:
+            # Success (200 OK, 201 Created, 202 Accepted)
+            if response.status_code in (200, 201, 202):
                 logger.info(
-                    "SchoFee API success | endpoint=%s status=200 traceId=%s",
+                    "SchoFee API success | endpoint=%s status=%d traceId=%s",
                     endpoint,
+                    response.status_code,
                     trace_id,
                 )
-                return envelope.get("data", envelope)
+                return envelope.get("data") if envelope.get("data") is not None else envelope
 
             # Handle 401 UNAUTHENTICATED: refresh token once and retry
             if response.status_code == 401 and not token_refreshed:
@@ -557,3 +558,312 @@ class SchoFeeClient:
             f"loan-applications/{loan_application_id}/participants/{participant_id}/otp-verifications",
             json_data=payload,
         )
+
+    # ── Extended Flow Endpoints (SchoFee v4.0 Specification) ───────────────────
+
+    def request_credit_report(
+        self,
+        student_id: str,
+        participant_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        POST /v1/students/{studentId}/credit-report-requests
+        Scope: credit-reports:request
+        Payload: {"participantId": participant_id} (optional if exactly 1 applicant)
+        Returns: {requestId, status: 'OTP_REQUIRED'|'PROCESSING', otpRequired: bool}
+        """
+        payload = {}
+        if participant_id:
+            payload["participantId"] = participant_id
+
+        key = idempotency_key or f"credit-{student_id}-{participant_id or 'default'}-{int(time.time())}"
+        return self._request(
+            "POST",
+            f"students/{student_id}/credit-report-requests",
+            json_data=payload,
+            idempotency_key=key,
+        )
+
+    def resend_credit_otp(
+        self,
+        student_id: str,
+        request_id: str,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        POST /v1/students/{studentId}/credit-otp-resends
+        Scope: credit-reports:request
+        Payload: {"requestId": request_id}
+        Returns: {requestId, status: 'OTP_REQUIRED', otpRequired: True}
+        """
+        payload = {
+            "requestId": request_id,
+            "RequestId": request_id,
+        }
+        key = idempotency_key or f"credit-resend-{request_id}-{int(time.time())}"
+        return self._request(
+            "POST",
+            f"students/{student_id}/credit-otp-resends",
+            json_data=payload,
+            idempotency_key=key,
+        )
+
+    def verify_credit_otp(
+        self,
+        student_id: str,
+        request_id: str,
+        otp: str,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        POST /v1/students/{studentId}/credit-otp-verifications
+        Scope: credit-reports:request
+        Payload: {"requestId": request_id, "otp": otp}
+        Returns: {requestId, status: 'PROCESSING', otpRequired: False}
+        """
+        payload = {
+            "requestId": request_id,
+            "RequestId": request_id,
+            "otp": str(otp),
+        }
+        key = idempotency_key or f"credit-verify-{request_id}-{int(time.time())}"
+        return self._request(
+            "POST",
+            f"students/{student_id}/credit-otp-verifications",
+            json_data=payload,
+            idempotency_key=key,
+        )
+
+    def upload_bank_statements(
+        self,
+        student_id: str,
+        bank_id: int,
+        files: List[Tuple[str, bytes, str]],
+        password: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        POST /v1/students/{studentId}/bank-statements
+        Scope: banking:documents:write
+        Multipart form data: bankId, files (list of files), optional password
+        Returns: {documentIds: [...], status: 'UPLOADED'}
+        """
+        files_payload = []
+        for fname, fbytes, ftype in files:
+            files_payload.append(("files", (fname, fbytes, ftype)))
+
+        data_payload = {"bankId": str(bank_id)}
+        if password:
+            data_payload["password"] = password
+
+        key = idempotency_key or f"bank-stmt-{student_id}-{bank_id}-{int(time.time())}"
+        return self._request(
+            "POST",
+            f"students/{student_id}/bank-statements",
+            files=files_payload,
+            data=data_payload,
+            idempotency_key=key,
+        )
+
+    def validate_bank_statements(
+        self,
+        student_id: str,
+        bank_id: int,
+        document_ids: List[str],
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        POST /v1/students/{studentId}/bank-statements/validations
+        Scope: banking:documents:write
+        Payload: {"bankId": bank_id, "documentIds": document_ids}
+        Returns: {validationId, status: 'VALID'|'INVALID'}
+        """
+        payload = {
+            "bankId": int(bank_id),
+            "documentIds": document_ids,
+        }
+        key = idempotency_key or f"bank-val-{student_id}-{int(time.time())}"
+        return self._request(
+            "POST",
+            f"students/{student_id}/bank-statements/validations",
+            json_data=payload,
+            idempotency_key=key,
+        )
+
+    def request_banking_report(
+        self,
+        student_id: str,
+        bank_id: int,
+        document_ids: List[str],
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        POST /v1/students/{studentId}/banking-report-requests
+        Scope: banking:reports:request
+        Payload: {"bankId": bank_id, "documentIds": document_ids}
+        Returns: {requestId, status: 'PROCESSING'}
+        """
+        payload = {
+            "bankId": int(bank_id),
+            "BankId": int(bank_id),
+            "documentIds": document_ids,
+            "DocumentIds": document_ids,
+        }
+        key = idempotency_key or f"bank-rep-{student_id}-{int(time.time())}"
+        return self._request(
+            "POST",
+            f"students/{student_id}/banking-report-requests",
+            json_data=payload,
+            idempotency_key=key,
+        )
+
+    def delete_bank_statement(
+        self,
+        student_id: str,
+        document_id: str,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        POST /v1/students/{studentId}/bank-statements/{documentId}/delete
+        Scope: banking:documents:write
+        Returns: {documentId, status: 'DELETED'}
+        """
+        key = idempotency_key or f"bank-del-{student_id}-{document_id}-{int(time.time())}"
+        return self._request(
+            "POST",
+            f"students/{student_id}/bank-statements/{document_id}/delete",
+            idempotency_key=key,
+        )
+
+    def replace_bank_statement(
+        self,
+        student_id: str,
+        document_id: str,
+        file_tuple: Tuple[str, bytes, str],
+        password: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        POST /v1/students/{studentId}/bank-statements/{documentId}/reupload
+        Scope: banking:documents:write
+        Multipart: file, optional password
+        Returns: {documentId, status: 'UPLOADED'}
+        """
+        fname, fbytes, ftype = file_tuple
+        files = {"file": (fname, fbytes, ftype)}
+        data = {}
+        if password:
+            data["password"] = password
+
+        key = idempotency_key or f"bank-rep-{student_id}-{document_id}-{int(time.time())}"
+        return self._request(
+            "POST",
+            f"students/{student_id}/bank-statements/{document_id}/reupload",
+            files=files,
+            data=data,
+            idempotency_key=key,
+        )
+
+    def list_student_reports(self, student_id: str) -> Dict[str, Any]:
+        """
+        GET /v1/students/{studentId}/reports
+        Scope: reports:read
+        Returns: {items: [{reportType, documentId, status, url, ...}]}
+        """
+        return self._request("GET", f"students/{student_id}/reports")
+
+    def get_loan_360_detail(self, loan_application_id: str) -> Dict[str, Any]:
+        """
+        GET /v1/loan-applications/{loanApplicationId}/loan360detail
+        Scope: loan-applications:read
+        Returns: Comprehensive loan 360 overview.
+        """
+        return self._request("GET", f"loan-applications/{loan_application_id}/loan360detail")
+
+    def check_cam_readiness(self, loan_application_id: str, student_id: str) -> Dict[str, Any]:
+        """
+        GET /v1/loan-applications/{loanApplicationId}/{studentId}/camreadycheck
+        Scope: cam:read
+        Returns: {isCamReady, missingRequirements, ...}
+        """
+        return self._request("GET", f"loan-applications/{loan_application_id}/{student_id}/camreadycheck")
+
+    def start_offer_evaluation(
+        self,
+        loan_application_id: str,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        POST /v1/loan-applications/{loanApplicationId}/offer-evaluations
+        Scope: offers:evaluate
+        Returns: {evaluationId, status: 'PROCESSING'|'ACCEPTED'}
+        """
+        key = idempotency_key or f"offer-eval-{loan_application_id}-{int(time.time())}"
+        return self._request(
+            "POST",
+            f"loan-applications/{loan_application_id}/offer-evaluations",
+            idempotency_key=key,
+        )
+
+    def get_loan_offers(self, loan_application_id: str) -> Dict[str, Any]:
+        """
+        GET /v1/loan-applications/{loanApplicationId}/offers
+        Scope: offers:read
+        Returns: {evaluationId, evaluationStatus, policyEvaluationStatus, items: [{offerId, nbfcId, lenderName, emiAmount, tenureInMonths, ...}]}
+        """
+        return self._request("GET", f"loan-applications/{loan_application_id}/offers")
+
+    def pay_processing_fee(
+        self,
+        loan_application_id: str,
+        nbfc_id: str,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        POST /v1/loan-applications/{loanApplicationId}/{nbfcId}/payprocessingfees
+        Scope: payments:write
+        Returns: {loanApplicationId, nbfcId, amount, currency, status: 'PAYMENT_REQUIRED'|'PAID'|'NOT_REQUIRED', linkId, shortUrl, expiresAt}
+        """
+        key = idempotency_key or f"proc-fee-{loan_application_id}-{nbfc_id}-{int(time.time())}"
+        return self._request(
+            "POST",
+            f"loan-applications/{loan_application_id}/{nbfc_id}/payprocessingfees",
+            idempotency_key=key,
+        )
+
+    def submit_loan_application(
+        self,
+        loan_application_id: str,
+        offer_id: str,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        POST /v1/loan-applications/{loanApplicationId}/submissions
+        Scope: loan-applications:submit
+        Payload: {"offerId": offer_id}
+        Returns: {submissionId, status: 'ACCEPTED'}
+        """
+        payload = {
+            "offerId": offer_id,
+            "OfferId": offer_id,
+        }
+        key = idempotency_key or f"submit-{loan_application_id}-{offer_id}-{int(time.time())}"
+        return self._request(
+            "POST",
+            f"loan-applications/{loan_application_id}/submissions",
+            json_data=payload,
+            idempotency_key=key,
+        )
+
+    def get_submission_status(
+        self,
+        loan_application_id: str,
+        submission_id: str,
+    ) -> Dict[str, Any]:
+        """
+        GET /v1/loan-applications/{loanApplicationId}/submissions/{submissionId}
+        Scope: loan-applications:read
+        Returns: {submissionId, status: 'PROCESSING'|'SUBMITTED'|'FAILED', errorCode, updatedAt}
+        """
+        return self._request("GET", f"loan-applications/{loan_application_id}/submissions/{submission_id}")

@@ -1264,13 +1264,32 @@ def build_attendance_location_details(record):
 
 
 
-def fix_attendance_for_holiday(holiday):
+def is_retroactive_holiday_date_allowed(target_date, today=None):
+    """
+    Returns True if `target_date` is allowed for past holiday declaration and
+    retrospective attendance/payslip fixing:
+      - Any date in the current calendar year, OR
+      - December of the previous year when today is in January
+        (so a missed December holiday can still be added and regenerated in early January).
+    """
+    from django.utils import timezone
+    if today is None:
+        today = timezone.localtime(timezone.now()).date()
+
+    if target_date.year == today.year:
+        return True
+    if today.month == 1 and target_date.year == today.year - 1 and target_date.month == 12:
+        return True
+    return False
+
+
+def fix_attendance_for_holiday(holiday, sync_payslips=True):
     """
     Fixes attendance records when a PublicHoliday is created or updated:
     Works for past dates ("date is gone") that were declared afterwards,
-    RESTRICTED TO THE CURRENT YEAR ONLY.
+    for the current year OR previous year's December during January.
 
-    1. Checks if holiday.date is in the current year. If from a previous year, skips.
+    1. Checks if holiday.date is in the current year (or prev Dec when in Jan). Otherwise skips.
     2. Updates EmployeeAttendanceRecord with status='absent' on holiday.date to 'public_holiday'.
     3. For staff who had no record at all on this date (past date), creates an EmployeeAttendanceRecord with status='public_holiday'.
     4. Updates AttendanceRecord (student attendance) with status='absent' on holiday.date to 'public_holiday'.
@@ -1285,13 +1304,14 @@ def fix_attendance_for_holiday(holiday):
     logger = logging.getLogger(__name__)
 
     target_date = holiday.date
-    current_year = timezone.localtime(timezone.now()).year
+    today = timezone.localtime(timezone.now()).date()
+    current_year = today.year
 
-    # Current year restriction: only fix attendance for the current year
-    if target_date.year != current_year:
+    # Allow current year, plus previous year's December during January rollover
+    if not is_retroactive_holiday_date_allowed(target_date, today=today):
         logger.info(
             f"[HOLIDAY FIX] Holiday on {target_date} ({holiday.name}) is in year {target_date.year}, "
-            f"which is not the current year ({current_year}). Retrospective fix skipped."
+            f"which is outside the allowed window for {today}. Retrospective fix skipped."
         )
         return {
             'employee_updated': 0,
@@ -1394,11 +1414,17 @@ def fix_attendance_for_holiday(holiday):
         f"{std_updated} student records, removed {v_deleted} automatic violations."
     )
 
-    try:
-        from payroll.utils import sync_payslips_for_attendance_change
-        sync_payslips_for_attendance_change(target_date=target_date, branch=getattr(holiday, 'branch', None))
-    except Exception as ps_err:
-        logger.error(f"[HOLIDAY FIX] Failed to sync payslips after holiday fix: {ps_err}")
+    if sync_payslips:
+        try:
+            from payroll.utils import sync_payslips_for_attendance_change
+            sync_payslips_for_attendance_change(
+                target_date=target_date,
+                branch=getattr(holiday, 'branch', None),
+                organization=getattr(holiday, 'organization', None),
+                include_approved=True,
+            )
+        except Exception as ps_err:
+            logger.error(f"[HOLIDAY FIX] Failed to sync payslips after holiday fix: {ps_err}")
 
     return {
         'employee_updated': emp_updated,
