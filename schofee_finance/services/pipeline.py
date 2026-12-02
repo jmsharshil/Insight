@@ -454,9 +454,8 @@ class FinancePipelineService:
             req_actions = self.client.get_required_actions(loan_app_id)
             items = req_actions.get("items", [])
             if not items:
-                finance_app.status = FinanceApplicationStatus.VERIFIED
+                finance_app.status = FinanceApplicationStatus.OTP_VERIFIED
                 finance_app.save(update_fields=["status", "estimated_emi_amount", "updated_at"])
-                enroll_student_from_finance(finance_app)
                 return
 
             finance_app.status = FinanceApplicationStatus.OTP_PENDING
@@ -534,15 +533,156 @@ class FinancePipelineService:
         items = req_actions.get("items", [])
 
         if not items:
-            finance_app.status = FinanceApplicationStatus.VERIFIED
+            finance_app.status = FinanceApplicationStatus.OTP_VERIFIED
             finance_app.save(update_fields=["status", "updated_at"])
-            enroll_student_from_finance(finance_app)
 
         return {
             "verified": True,
             "required_actions_remaining": len(items),
             "application_status": finance_app.status,
         }
+
+    def check_and_update_submission_status(
+        self,
+        finance_app: FinanceApplication,
+        submission_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Polls and updates loan submission status from SchoFee.
+        If status is 'SUBMITTED', marks application SUBMITTED and executes student enrollment.
+        """
+        sub_id = submission_id or finance_app.submission_id
+        if not sub_id:
+            raise SchoFeeValidationError(
+                "No submissionId available for this finance application.",
+                status_code=400,
+                error_code="SUBMISSION_ID_REQUIRED",
+            )
+
+        res = self.client.get_submission_status(
+            loan_application_id=finance_app.schofee_loan_app_id,
+            submission_id=sub_id,
+        )
+
+        sub_status = res.get("status") or "PROCESSING"
+        err_code = res.get("errorCode")
+
+        finance_app.submission_id = sub_id
+        finance_app.submission_status = sub_status
+        if err_code:
+            finance_app.last_error_code = err_code
+
+        if sub_status == "SUBMITTED":
+            finance_app.status = FinanceApplicationStatus.SUBMITTED
+            finance_app.submitted_at = timezone.now()
+            finance_app.save(update_fields=[
+                "submission_id",
+                "submission_status",
+                "status",
+                "submitted_at",
+                "last_error_code",
+                "updated_at",
+            ])
+            # Auto-enroll student upon verified submission
+            logger.info("Submission confirmed for finance app #%s; triggering auto-enrollment.", finance_app.id)
+            try:
+                enroll_student_from_finance(finance_app)
+                finance_app.status = FinanceApplicationStatus.ENROLLED
+                finance_app.enrolled_at = timezone.now()
+                finance_app.save(update_fields=["status", "enrolled_at", "updated_at"])
+            except Exception as e:
+                logger.error("Failed auto-enrollment for finance app #%s after submission: %s", finance_app.id, e, exc_info=True)
+        elif sub_status == "FAILED":
+            finance_app.status = FinanceApplicationStatus.FAILED
+            finance_app.save(update_fields=[
+                "submission_id",
+                "submission_status",
+                "status",
+                "last_error_code",
+                "updated_at",
+            ])
+        else:
+            finance_app.save(update_fields=[
+                "submission_id",
+                "submission_status",
+                "last_error_code",
+                "updated_at",
+            ])
+
+        return res
+
+    def process_webhook_event(
+        self,
+        event_id: str,
+        event_type: str,
+        event_version: int,
+        payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """
+        Durable, idempotent webhook processor for SchoFee events.
+        """
+        from ..models import FinanceWebhookEvent
+
+        event_record, created = FinanceWebhookEvent.objects.get_or_create(
+            event_id=event_id,
+            defaults={
+                "event_type": event_type,
+                "event_version": event_version,
+                "student_id": payload.get("studentId"),
+                "loan_application_id": payload.get("loanApplicationId"),
+                "payload": payload,
+            },
+        )
+        if not created and event_record.processed:
+            logger.info("Webhook event %s already processed. Acknowledging replay.", event_id)
+            return {"status": "already_processed", "eventId": event_id}
+
+        data = payload.get("data") or {}
+        loan_app_id = payload.get("loanApplicationId") or data.get("loanApplicationId")
+        student_id = payload.get("studentId") or data.get("studentId")
+
+        finance_app = None
+        if loan_app_id:
+            finance_app = FinanceApplication.objects.filter(schofee_loan_app_id=loan_app_id).order_by("-id").first()
+        if not finance_app and student_id:
+            finance_app = FinanceApplication.objects.filter(schofee_student_id=student_id).order_by("-id").first()
+
+        if finance_app:
+            if event_type == "credit-report.ready":
+                finance_app.credit_status = data.get("status") or "READY"
+                finance_app.status = FinanceApplicationStatus.CREDIT_READY
+                finance_app.save(update_fields=["credit_status", "status", "updated_at"])
+            elif event_type == "credit-report.failed":
+                finance_app.credit_status = "FAILED"
+                finance_app.last_error_code = data.get("errorCode")
+                finance_app.save(update_fields=["credit_status", "last_error_code", "updated_at"])
+            elif event_type == "banking-report.ready":
+                finance_app.banking_status = "READY"
+                finance_app.status = FinanceApplicationStatus.BANKING_READY
+                finance_app.save(update_fields=["banking_status", "status", "updated_at"])
+            elif event_type == "banking-report.failed":
+                finance_app.banking_status = "FAILED"
+                finance_app.last_error_code = data.get("errorCode")
+                finance_app.save(update_fields=["banking_status", "last_error_code", "updated_at"])
+            elif event_type == "cam.ready":
+                finance_app.evaluation_status = "READY"
+                finance_app.status = FinanceApplicationStatus.OFFERS_READY
+                finance_app.save(update_fields=["evaluation_status", "status", "updated_at"])
+            elif event_type == "cam.rejected":
+                finance_app.evaluation_status = "REJECTED"
+                finance_app.save(update_fields=["evaluation_status", "updated_at"])
+            elif event_type == "payment.paid":
+                finance_app.processing_fee_status = "PAID"
+                finance_app.status = FinanceApplicationStatus.PAYMENT_PAID
+                finance_app.save(update_fields=["processing_fee_status", "status", "updated_at"])
+            elif event_type.startswith("payment."):
+                p_status = data.get("status") or "FAILED"
+                finance_app.processing_fee_status = p_status
+                finance_app.save(update_fields=["processing_fee_status", "updated_at"])
+
+        event_record.processed = True
+        event_record.save(update_fields=["processed"])
+        return {"status": "processed", "eventId": event_id}
 
 
 # Global singleton pipeline instance

@@ -1,7 +1,8 @@
 from django.urls import path
 from .views import (
     PayrollListCreateView, PayrollDetailView, PayrollPayslipsView,
-    PayrollApproveView, PayrollDisburseView, FacultyPayslipsView,
+    PayrollApproveView, PayrollDisburseView, PayrollRegenerateView,
+    FacultyPayslipsView,
     LatePolicyView, LatePolicyDetailView, PayslipAdjustView, FacultySalaryPreviewView,
     ExtraHoursApprovalListView, ExtraHoursApprovalUpdateView,
     MyPayrollView, PayslipDetailView,
@@ -16,6 +17,7 @@ urlpatterns = [
     path('payroll/<uuid:payroll_id>/payslips/<uuid:slip_id>/', PayslipAdjustView.as_view(), name='payslip-adjust'),
     path('payroll/<uuid:payroll_id>/approve/', PayrollApproveView.as_view(), name='payroll-approve'),
     path('payroll/<uuid:payroll_id>/disburse/', PayrollDisburseView.as_view(), name='payroll-disburse'),
+    path('payroll/<uuid:payroll_id>/regenerate/', PayrollRegenerateView.as_view(), name='payroll-regenerate'),
     path('payroll/late-policy/', LatePolicyView.as_view(), name='payroll-late-policy'),
     path('payroll/late-policy/<uuid:policy_id>/', LatePolicyDetailView.as_view(), name='payroll-late-policy-detail'),
     path('payroll/extra-hours/', ExtraHoursApprovalListView.as_view(), name='payroll-extra-hours-list'),

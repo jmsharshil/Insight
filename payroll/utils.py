@@ -399,9 +399,50 @@ def build_exam_supervisor_summary(user, month, year, fallback_rate=Decimal(0)):
     }
 
 
+def get_public_holiday_dates_for_month(user, month, year, branch=None):
+    """
+    Return the set of PublicHoliday dates in (year, month) that apply to the
+    given user / branch / organization.
+    - Matches branch-specific holidays for the resolved branch,
+      org-wide holidays (branch is NULL) for the resolved organization,
+      or global holidays (branch is NULL and organization is NULL).
+    - Returns an empty set if no matching PublicHoliday exists (zero impact on
+      months without declared holidays).
+    """
+    try:
+        from django.db.models import Q
+        from leave.models import PublicHoliday
+
+        resolved_branch = branch or getattr(user, 'branch', None)
+        resolved_org = (
+            getattr(resolved_branch, 'organization', None)
+            or getattr(user, 'organization', None)
+        )
+
+        scope_q = Q(branch__isnull=True, organization__isnull=True)
+        if resolved_branch is not None:
+            scope_q |= Q(branch=resolved_branch)
+        if resolved_org is not None:
+            scope_q |= Q(branch__isnull=True, organization=resolved_org)
+
+        return set(
+            PublicHoliday.objects.filter(
+                date__year=year,
+                date__month=month,
+            )
+            .filter(scope_q)
+            .values_list('date', flat=True)
+        )
+    except Exception as e:
+        logger.error(f"Error fetching public holidays for {month}/{year}: {e}")
+        return set()
+
+
 def _get_reimbursements_for_user(user, payroll_run):
     """
-    Look up approved, unpaid reimbursements for a user to be credited in this payroll run.
+    Look up approved reimbursements for a user to be credited in this payroll run:
+    either unpaid & unlinked, or already linked to this exact payroll_run
+    (so regenerating a run preserves its linked reimbursements).
     Returns (reimbursements_qs, total_amount).
     """
     if not user:
@@ -412,10 +453,11 @@ def _get_reimbursements_for_user(user, payroll_run):
         reimbs = Reimbursement.objects.filter(
             user=user,
             status='approved',
-            is_paid=False,
             expense_date__year=payroll_run.year,
             expense_date__month=payroll_run.month,
-        ).filter(Q(payslip__isnull=True) | Q(payroll_run=payroll_run))
+        ).filter(
+            Q(is_paid=False, payslip__isnull=True) | Q(payroll_run=payroll_run)
+        )
         total = sum((r.amount for r in reimbs), Decimal('0'))
         return reimbs, total
     except Exception as e:
@@ -425,7 +467,9 @@ def _get_reimbursements_for_user(user, payroll_run):
 
 def _get_odometer_expenses_for_user(user, payroll_run):
     """
-    Look up approved, unpaid odometer travel expenses for a user to be credited in this payroll run.
+    Look up approved odometer travel expenses for a user to be credited in this payroll run:
+    either unpaid & unlinked, or already linked to this exact payroll_run
+    (so regenerating a run preserves its linked odometer expenses).
     Returns (odometer_qs, total_amount).
     """
     if not user:
@@ -436,10 +480,11 @@ def _get_odometer_expenses_for_user(user, payroll_run):
         readings = OdometerReading.objects.filter(
             user=user,
             status='approved',
-            is_paid=False,
             activity__activity_date__year=payroll_run.year,
             activity__activity_date__month=payroll_run.month,
-        ).filter(Q(payslip__isnull=True) | Q(payroll_run=payroll_run))
+        ).filter(
+            Q(is_paid=False, payslip__isnull=True) | Q(payroll_run=payroll_run)
+        )
         total = sum((r.total_expense for r in readings), Decimal('0'))
         return readings, total
     except Exception as e:
@@ -1280,13 +1325,24 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
     
     fac_user = faculty_profile.user
     has_custom_sched = bool(getattr(fac_user, 'weekly_schedule', None))
+    public_holiday_dates = get_public_holiday_dates_for_month(
+        fac_user,
+        month,
+        year,
+        branch=getattr(payroll_run, 'branch', None) or getattr(faculty_profile, 'branch', None),
+    )
+
+    def _is_non_working_day(target_dt):
+        if target_dt in public_holiday_dates:
+            return True
+        return fac_user.is_day_off(target_dt) if has_custom_sched else (target_dt.weekday() >= 5)
 
     for l in approved_leaves:
         overlap_start = max(l.from_date, month_start)
         overlap_end = min(l.to_date, month_end)
         curr = overlap_start
         while curr <= overlap_end:
-            is_off_day = fac_user.is_day_off(curr) if has_custom_sched else (curr.weekday() >= 5)
+            is_off_day = _is_non_working_day(curr)
             if not is_off_day or getattr(l, 'is_auto_generated', False):  # Scheduled working days + auto-generated penalty
                 if l.is_half_day:
                     half_day_leave_dates.add(curr)
@@ -1305,20 +1361,15 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
     daily_rate = fac_salary / Decimal(30) if fac_salary else Decimal(0)
     leave_deductions = unpaid_leave_days * daily_rate
 
-    # 7. Working days
-    if has_custom_sched:
-        working_days = sum(1 for d in range(1, last_day_of_month + 1)
-                           if not fac_user.is_day_off(date(year, month, d)))
-    else:
-        working_days = sum(1 for d in range(1, last_day_of_month + 1)
-                           if calendar.weekday(year, month, d) < 5)
+    # 7. Working days (excluding scheduled off days and public holidays)
+    working_days = sum(
+        1 for d in range(1, last_day_of_month + 1)
+        if not _is_non_working_day(date(year, month, d))
+    )
 
     # 8. Absence deductions
     attended_dates = session_dates | set(qr_by_date.keys())
-    if has_custom_sched:
-        attended_working_days = {d for d in attended_dates if not fac_user.is_day_off(d)}
-    else:
-        attended_working_days = {d for d in attended_dates if d.weekday() < 5}
+    attended_working_days = {d for d in attended_dates if not _is_non_working_day(d)}
     days_with_attendance = len(attended_working_days)
     
     absent_dates = []
@@ -1342,10 +1393,10 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
         last_day = last_day_of_month
     elif year == today.year and month == today.month:
         last_day = min(today.day, last_day_of_month)
-        if has_custom_sched:
-            working_days_passed = sum(1 for d in range(1, last_day + 1) if not fac_user.is_day_off(date(year, month, d)))
-        else:
-            working_days_passed = sum(1 for d in range(1, last_day + 1) if calendar.weekday(year, month, d) < 5)
+        working_days_passed = sum(
+            1 for d in range(1, last_day + 1)
+            if not _is_non_working_day(date(year, month, d))
+        )
     else:
         working_days_passed = 0
         last_day = 0
@@ -1354,9 +1405,8 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
     if faculty_profile.employment_type == 'full_time':
         for d in range(1, last_day + 1):
             curr_date = date(year, month, d)
-            is_off_day = fac_user.is_day_off(curr_date) if has_custom_sched else (calendar.weekday(year, month, d) >= 5)
-            if is_off_day:
-                continue  # Scheduled off day: no absence, no salary deduction!
+            if _is_non_working_day(curr_date):
+                continue  # Scheduled off day or public holiday: no absence, no salary deduction!
 
             if curr_date in half_day_leave_dates:
                 if curr_date not in attended_dates or curr_date in all_absent_records:
@@ -1370,15 +1420,12 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
 
         # Add late half days and missing checkout half days (excluding authorized half day leaves)
         unauthorized_half_days = {d for d in half_day_dates if d not in half_day_leave_dates}
-        if has_custom_sched:
-            half_days_count = len({d for d in unauthorized_half_days if not fac_user.is_day_off(d)})
-        else:
-            half_days_count = len({d for d in unauthorized_half_days if d.weekday() < 5})
+        half_days_count = len({d for d in unauthorized_half_days if not _is_non_working_day(d)})
         attendance_half_days += half_days_count
 
-        valid_hd_count = len({d for d in half_day_leave_dates if d in attended_dates and d not in all_absent_records and (not fac_user.is_day_off(d) if has_custom_sched else d.weekday() < 5)})
+        valid_hd_count = len({d for d in half_day_leave_dates if d in attended_dates and d not in all_absent_records and not _is_non_working_day(d)})
         reg_attended = len({d for d in attended_working_days if d not in half_day_leave_dates})
-        full_day_leaves_count = len({d for d in leave_dates_in_month if (not fac_user.is_day_off(d) if has_custom_sched else d.weekday() < 5)})
+        full_day_leaves_count = len({d for d in leave_dates_in_month if not _is_non_working_day(d)})
 
         is_month_completed = (
             year == today.year
@@ -1504,7 +1551,9 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
     manual_bonus = Decimal(0)
     manual_other_deductions = Decimal(0)
     was_manually_adjusted = False
+    was_disbursed = payroll_run.status == 'disbursed'
     if existing_ps:
+        was_disbursed = bool(existing_ps.is_disbursed) or was_disbursed
         if existing_ps.is_manually_adjusted:
             manual_bonus = existing_ps.bonus
             manual_other_deductions = existing_ps.other_deductions
@@ -1546,6 +1595,7 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
         other_deductions=other_deductions,
         bonus=bonus,
         is_manually_adjusted=is_manually_adjusted,
+        is_disbursed=was_disbursed,
         attendance_bonus=attendance_bonus,
         leave_encashment=leave_encashment,
         reimbursements_amount=reimbursements_total,
@@ -1977,13 +2027,24 @@ def preview_payslip_for_faculty(faculty_profile, month, year):
     
     fac_user = faculty_profile.user
     has_custom_sched = bool(getattr(fac_user, 'weekly_schedule', None))
+    public_holiday_dates = get_public_holiday_dates_for_month(
+        fac_user,
+        month,
+        year,
+        branch=getattr(faculty_profile, 'branch', None),
+    )
+
+    def _is_non_working_day(target_dt):
+        if target_dt in public_holiday_dates:
+            return True
+        return fac_user.is_day_off(target_dt) if has_custom_sched else (target_dt.weekday() >= 5)
 
     for l in approved_leaves:
         overlap_start = max(l.from_date, month_start)
         overlap_end = min(l.to_date, month_end)
         curr = overlap_start
         while curr <= overlap_end:
-            is_off_day = fac_user.is_day_off(curr) if has_custom_sched else (curr.weekday() >= 5)
+            is_off_day = _is_non_working_day(curr)
             if not is_off_day or getattr(l, 'is_auto_generated', False):  # Scheduled working days + auto-generated penalty
                 if l.is_half_day:
                     half_day_leave_dates.add(curr)
@@ -2002,12 +2063,10 @@ def preview_payslip_for_faculty(faculty_profile, month, year):
     daily_rate = fac_salary / Decimal(30) if fac_salary else Decimal(0)
     leave_deductions = unpaid_leave_days * daily_rate
 
-    if has_custom_sched:
-        working_days = sum(1 for d in range(1, last_day_of_month + 1)
-                           if not fac_user.is_day_off(date(year, month, d)))
-    else:
-        working_days = sum(1 for d in range(1, last_day_of_month + 1)
-                           if calendar.weekday(year, month, d) < 5)
+    working_days = sum(
+        1 for d in range(1, last_day_of_month + 1)
+        if not _is_non_working_day(date(year, month, d))
+    )
 
     # 5. Compute deduction rates and late penalty
     if faculty_profile.employment_type == 'full_time':
@@ -2317,34 +2376,50 @@ def preview_payslip_for_faculty(faculty_profile, month, year):
                 late_dates.append(d_str)
 
     attended_dates = session_dates | set(qr_by_date.keys())
-    if has_custom_sched:
-        attended_working_days = {d for d in attended_dates if not fac_user.is_day_off(d)}
-    else:
-        attended_working_days = {d for d in attended_dates if d.weekday() < 5}
+    attended_working_days = {d for d in attended_dates if not _is_non_working_day(d)}
     days_with_attendance = len(attended_working_days)
     
     from datetime import date
     today = date.today()
+    last_day_of_month = calendar.monthrange(year, month)[1]
     if year < today.year or (year == today.year and month < today.month):
         working_days_passed = working_days
+        last_day = last_day_of_month
     elif year == today.year and month == today.month:
-        last_day = min(today.day, calendar.monthrange(year, month)[1])
-        if has_custom_sched:
-            working_days_passed = sum(1 for d in range(1, last_day + 1) if not fac_user.is_day_off(date(year, month, d)))
-        else:
-            working_days_passed = sum(1 for d in range(1, last_day + 1) if calendar.weekday(year, month, d) < 5)
+        last_day = min(today.day, last_day_of_month)
+        working_days_passed = sum(
+            1 for d in range(1, last_day + 1)
+            if not _is_non_working_day(date(year, month, d))
+        )
     else:
         working_days_passed = 0
-        
+        last_day = 0
+
+    absent_dates = []
     if faculty_profile.employment_type == 'full_time':
+        half_day_dates = set(EmployeeAttendanceRecord.objects.filter(
+            user=faculty_profile.user, date__year=year, date__month=month, status='half_day'
+        ).values_list('date', flat=True))
         all_absent_records = set(EmployeeAttendanceRecord.objects.filter(
             user=faculty_profile.user, date__year=year, date__month=month, status='absent'
         ).values_list('date', flat=True))
-        valid_hd_count = len({d for d in half_day_leave_dates if d in attended_dates and d not in all_absent_records and (not fac_user.is_day_off(d) if has_custom_sched else d.weekday() < 5)})
-        reg_attended = len({d for d in attended_working_days if d not in half_day_leave_dates})
-        full_day_leaves_count = len({d for d in leave_dates_in_month if (not fac_user.is_day_off(d) if has_custom_sched else d.weekday() < 5)})
+        for d in range(1, last_day + 1):
+            curr_date = date(year, month, d)
+            if _is_non_working_day(curr_date):
+                continue
+            if curr_date in half_day_leave_dates:
+                if curr_date not in attended_dates or curr_date in all_absent_records:
+                    absent_dates.append(curr_date.strftime('%Y-%m-%d') + " (Half Day Leave - Worked < 5h / Absent)")
+                continue
+            if curr_date not in attended_dates and curr_date not in leave_dates_in_month:
+                absent_dates.append(curr_date.strftime('%Y-%m-%d'))
+            elif curr_date in half_day_dates:
+                absent_dates.append(curr_date.strftime('%Y-%m-%d') + " (Half Day - Missing Checkout)")
 
-        last_day_of_month = calendar.monthrange(year, month)[1]
+        valid_hd_count = len({d for d in half_day_leave_dates if d in attended_dates and d not in all_absent_records and not _is_non_working_day(d)})
+        reg_attended = len({d for d in attended_working_days if d not in half_day_leave_dates})
+        full_day_leaves_count = len({d for d in leave_dates_in_month if not _is_non_working_day(d)})
+
         is_month_completed = (
             year == today.year
             and month == today.month
@@ -2615,8 +2690,30 @@ def compute_payslip_for_user(user, month, year, payroll_run):
         total_reimbursements = reimbursements_total + odometer_total
         net = max(Decimal(0), net + total_reimbursements)
 
-        # Delete existing for regeneration
-        PaySlip.objects.filter(payroll_run=payroll_run, user=user, faculty__isnull=True, is_manually_adjusted=False).delete()
+        # Preserve manual adjustments and disbursement flag on regeneration
+        existing_ps = PaySlip.objects.filter(payroll_run=payroll_run, user=user, faculty__isnull=True).first()
+        manual_bonus = Decimal(0)
+        manual_other_deductions = Decimal(0)
+        was_manually_adjusted = False
+        was_disbursed = payroll_run.status == 'disbursed'
+        if existing_ps:
+            was_disbursed = bool(existing_ps.is_disbursed) or was_disbursed
+            if existing_ps.is_manually_adjusted:
+                manual_bonus = existing_ps.bonus
+                manual_other_deductions = existing_ps.other_deductions
+                was_manually_adjusted = True
+            from reimbursements.models import Reimbursement
+            Reimbursement.objects.filter(payslip=existing_ps).update(payslip=None)
+            try:
+                from leads.models import OdometerReading
+                OdometerReading.objects.filter(payslip=existing_ps).update(payslip=None)
+            except Exception:
+                pass
+            existing_ps.delete()
+
+        if was_manually_adjusted:
+            net = max(Decimal(0), net + manual_bonus - manual_other_deductions)
+
         payslip = PaySlip.objects.create(
             payroll_run=payroll_run,
             faculty=None,
@@ -2629,6 +2726,10 @@ def compute_payslip_for_user(user, month, year, payroll_run):
             leave_deductions=leave_deductions,
             retention_deduction=retention_deduction,
             retention_refund_amount=retention_refund,
+            other_deductions=manual_other_deductions,
+            bonus=manual_bonus,
+            is_manually_adjusted=was_manually_adjusted,
+            is_disbursed=was_disbursed,
             attendance_bonus=attendance_bonus,
             leave_encashment=leave_encashment,
             reimbursements_amount=reimbursements_total,
@@ -2652,15 +2753,23 @@ def compute_payslip_for_user(user, month, year, payroll_run):
     has_exam_supervisor_role = 'exam_supervisor' in all_roles
 
     has_custom_sched = bool(getattr(user, 'weekly_schedule', None))
-    # 1. Working days in month (Mon-Fri for most; non-off days for users with weekly_schedule)
-    if has_custom_sched:
-        working_days = sum(
-            1 for d in range(1, calendar.monthrange(year, month)[1] + 1)
-            if not user.is_day_off(date(year, month, d))
-        )
-    else:
-        working_days = sum(1 for d in range(1, calendar.monthrange(year, month)[1] + 1)
-                           if calendar.weekday(year, month, d) < 5)
+    public_holiday_dates = get_public_holiday_dates_for_month(
+        user,
+        month,
+        year,
+        branch=getattr(payroll_run, 'branch', None) or getattr(user, 'branch', None),
+    )
+
+    def _is_non_working_day(target_dt):
+        if target_dt in public_holiday_dates:
+            return True
+        return user.is_day_off(target_dt) if has_custom_sched else (target_dt.weekday() >= 5)
+
+    # 1. Working days in month (excluding scheduled off days and public holidays)
+    working_days = sum(
+        1 for d in range(1, calendar.monthrange(year, month)[1] + 1)
+        if not _is_non_working_day(date(year, month, d))
+    )
 
     # 2. Daily rate
     if user.salary and user.salary > 0:
@@ -2748,7 +2857,7 @@ def compute_payslip_for_user(user, month, year, payroll_run):
         overlap_end = min(l.to_date, month_end)
         curr = overlap_start
         while curr <= overlap_end:
-            is_off_day = user.is_day_off(curr) if has_custom_sched else (curr.weekday() >= 5)
+            is_off_day = _is_non_working_day(curr)
             if not is_off_day or getattr(l, 'is_auto_generated', False):  # Scheduled working days + auto-generated penalty
                 if l.is_half_day:
                     half_day_leave_dates.add(curr)
@@ -2823,19 +2932,16 @@ def compute_payslip_for_user(user, month, year, payroll_run):
         working_days_passed = working_days
     elif year == today.year and month == today.month:
         last_day = min(today.day, calendar.monthrange(year, month)[1])
-        if has_custom_sched:
-            working_days_passed = sum(1 for d in range(1, last_day + 1) if not user.is_day_off(date(year, month, d)))
-        else:
-            working_days_passed = sum(1 for d in range(1, last_day + 1) if calendar.weekday(year, month, d) < 5)
+        working_days_passed = sum(
+            1 for d in range(1, last_day + 1)
+            if not _is_non_working_day(date(year, month, d))
+        )
     else:
         working_days_passed = 0
         last_day = 0
 
     attended_dates = set(attendance_records.values_list('date', flat=True))
-    if has_custom_sched:
-        attended_working_days = {d for d in attended_dates if not user.is_day_off(d)}
-    else:
-        attended_working_days = {d for d in attended_dates if d.weekday() < 5}
+    attended_working_days = {d for d in attended_dates if not _is_non_working_day(d)}
     days_attended_working = len(attended_working_days)
     
     absent_dates = []
@@ -2846,9 +2952,8 @@ def compute_payslip_for_user(user, month, year, payroll_run):
     
     for d in range(1, last_day + 1):
         curr_date = date(year, month, d)
-        is_off_day = user.is_day_off(curr_date) if has_custom_sched else (calendar.weekday(year, month, d) >= 5)
-        if is_off_day:
-            continue  # Scheduled off day: NOT counted as absent, NO salary deduction!
+        if _is_non_working_day(curr_date):
+            continue  # Scheduled off day or public holiday: NOT counted as absent, NO salary deduction!
 
         if curr_date in half_day_leave_dates:
             if curr_date not in attended_dates or curr_date in all_absent_records:
@@ -2862,14 +2967,11 @@ def compute_payslip_for_user(user, month, year, payroll_run):
 
     if user.employment_type == 'full_time':
         unauthorized_half_days = {d for d in half_day_dates if d not in half_day_leave_dates}
-        if has_custom_sched:
-            half_days_count = len({d for d in unauthorized_half_days if not user.is_day_off(d)})
-        else:
-            half_days_count = len({d for d in unauthorized_half_days if d.weekday() < 5})
+        half_days_count = len({d for d in unauthorized_half_days if not _is_non_working_day(d)})
 
-        valid_hd_count = len({d for d in half_day_leave_dates if d in attended_dates and d not in all_absent_records and (not user.is_day_off(d) if has_custom_sched else d.weekday() < 5)})
+        valid_hd_count = len({d for d in half_day_leave_dates if d in attended_dates and d not in all_absent_records and not _is_non_working_day(d)})
         reg_attended = len({d for d in attended_working_days if d not in half_day_leave_dates})
-        full_day_leaves_count = len({d for d in leave_dates_in_month if (not user.is_day_off(d) if has_custom_sched else d.weekday() < 5)})
+        full_day_leaves_count = len({d for d in leave_dates_in_month if not _is_non_working_day(d)})
 
         is_month_completed = (
             year == today.year
@@ -2969,7 +3071,9 @@ def compute_payslip_for_user(user, month, year, payroll_run):
     manual_bonus = Decimal(0)
     manual_other_deductions = Decimal(0)
     was_manually_adjusted = False
+    was_disbursed = payroll_run.status == 'disbursed'
     if existing_ps:
+        was_disbursed = bool(existing_ps.is_disbursed) or was_disbursed
         if existing_ps.is_manually_adjusted:
             manual_bonus = existing_ps.bonus
             manual_other_deductions = existing_ps.other_deductions
@@ -3034,6 +3138,7 @@ def compute_payslip_for_user(user, month, year, payroll_run):
         other_deductions=other_deductions,
         bonus=bonus,
         is_manually_adjusted=is_manually_adjusted,
+        is_disbursed=was_disbursed,
         attendance_bonus=attendance_bonus,
         leave_encashment=leave_encashment,
         reimbursements_amount=reimbursements_total,
@@ -3052,18 +3157,28 @@ def compute_payslip_for_user(user, month, year, payroll_run):
     return payslip
 
 
-def sync_payslips_for_attendance_change(user=None, target_date=None, branch=None, month=None, year=None):
+def sync_payslips_for_attendance_change(
+    user=None,
+    target_date=None,
+    branch=None,
+    organization=None,
+    month=None,
+    year=None,
+    include_approved=False,
+):
     """
-    Automatically recomputes and updates payslips whenever any change related
-    to attendance occurs (attendance check-in/out, status change, public holiday,
-    leave approval, late entry, etc.).
+    Automatically recomputes and updates existing payslips whenever a change
+    related to attendance or public holidays occurs.
 
-    Args:
-        user: Optional User instance, user ID, or FacultyProfile.
-        target_date: Optional date/datetime indicating when attendance changed.
-        branch: Optional Branch instance or branch ID.
-        month: Optional integer month (1-12).
-        year: Optional integer year (e.g. 2026).
+    Safety guarantees (zero unintended impact on existing payroll):
+      - Only touches PayrollRuns for the exact (month, year) of the change.
+      - Never modifies disbursed PayrollRuns (status='disbursed').
+      - For routine attendance/leave/late-entry changes (include_approved=False),
+        only updates 'draft' runs; for public holiday changes (include_approved=True),
+        updates non-disbursed runs ('draft', 'pending_approval', 'approved').
+      - Only recalculates payslips that ALREADY exist in the matching run (never
+        silently adds brand-new employees or creates new PayrollRuns).
+      - Scopes strictly to branch or organization when provided.
     """
     from datetime import date, datetime
     from django.db import models
@@ -3104,15 +3219,21 @@ def sync_payslips_for_attendance_change(user=None, target_date=None, branch=None
             except Exception:
                 user_obj = None
 
-    if user_obj and getattr(user_obj, 'role', '') in ['student', 'parent']:
+    if user_obj and getattr(user_obj, 'role', '') in ['student', 'parent', 'parents']:
         return
 
-    # Find non-disbursed payroll runs
-    runs_qs = PayrollRun.objects.filter(month=m, year=y, is_disbursed=False)
+    # Find eligible payroll runs for this exact month/year (PayrollRun uses `status`, not `is_disbursed`)
+    if include_approved:
+        runs_qs = PayrollRun.objects.filter(month=m, year=y).exclude(status='disbursed')
+    else:
+        runs_qs = PayrollRun.objects.filter(month=m, year=y, status='draft')
 
     if branch:
         branch_id = getattr(branch, 'id', branch)
         runs_qs = runs_qs.filter(branch_id=branch_id)
+    elif organization:
+        org_id = getattr(organization, 'id', organization)
+        runs_qs = runs_qs.filter(branch__organization_id=org_id)
     elif user_obj and getattr(user_obj, 'branch_id', None):
         user_branch_id = user_obj.branch_id
         runs_qs = runs_qs.filter(
@@ -3129,6 +3250,13 @@ def sync_payslips_for_attendance_change(user=None, target_date=None, branch=None
     for run in runs:
         try:
             if user_obj:
+                # Only update if this user already has a payslip in this run
+                has_existing_ps = PaySlip.objects.filter(payroll_run=run).filter(
+                    models.Q(user=user_obj) | models.Q(faculty__user=user_obj)
+                ).exists()
+                if not has_existing_ps:
+                    continue
+
                 fp = None
                 try:
                     fp = FacultyProfile.objects.filter(user=user_obj, is_active=True).first()
@@ -3141,23 +3269,144 @@ def sync_payslips_for_attendance_change(user=None, target_date=None, branch=None
 
                 if fp:
                     compute_payslip_for_faculty(fp, m, y, run)
-                elif user_obj.role in EMPLOYEE_ROLES or getattr(user_obj, 'role', '') not in ['student', 'parent']:
+                elif user_obj.role in EMPLOYEE_ROLES or getattr(user_obj, 'role', '') not in ['student', 'parent', 'parents']:
                     compute_payslip_for_user(user_obj, m, y, run)
             else:
-                # Update all employees in this run (e.g. for holiday or branch-wide attendance change)
-                faculty_list = FacultyProfile.objects.filter(branch=run.branch, is_active=True)
-                for fp in faculty_list:
+                # Update only employees who already have a payslip in this run
+                existing_faculty_ids = list(
+                    run.payslips.filter(faculty__isnull=False)
+                    .values_list('faculty_id', flat=True)
+                    .distinct()
+                )
+                existing_staff_user_ids = list(
+                    run.payslips.filter(faculty__isnull=True, user__isnull=False)
+                    .values_list('user_id', flat=True)
+                    .distinct()
+                )
+                if not existing_faculty_ids and not existing_staff_user_ids:
+                    continue
+
+                for fp in FacultyProfile.objects.filter(id__in=existing_faculty_ids).select_related('user', 'branch'):
                     compute_payslip_for_faculty(fp, m, y, run)
 
-                staff_users = User.objects.filter(
-                    branch=run.branch, role__in=EMPLOYEE_ROLES, is_active=True
-                ).exclude(id__in=faculty_list.values_list('user_id', flat=True))
-                for u in staff_users:
+                for u in User.objects.filter(id__in=existing_staff_user_ids).select_related('branch'):
                     compute_payslip_for_user(u, m, y, run)
 
-            total = sum(s.net_salary for s in run.payslips.all())
+            total = sum((s.net_salary for s in run.payslips.all()), Decimal('0'))
             run.total_amount = total
             run.save(update_fields=['total_amount'])
-            logger.info(f"[PAYSLIP SYNC] Updated payroll run {run.id} ({m}/{y}) on attendance change.")
+            logger.info(f"[PAYSLIP SYNC] Updated payroll run {run.id} ({m}/{y}) on attendance/holiday change.")
         except Exception as err:
             logger.error(f"[PAYSLIP SYNC] Failed updating payroll run {run.id}: {err}", exc_info=True)
+
+
+def regenerate_payroll_run(payroll_run, user_id=None, force=False, sync_holidays=True):
+    """
+    Explicitly regenerate payslips for an already-generated PayrollRun (e.g. after
+    adding a retroactive public holiday for a past month such as November).
+
+    - Protects disbursed runs unless force=True.
+    - Fixes any stale 'absent' attendance records on PublicHoliday dates in that
+      month before recomputing payslips (without recursive sync).
+    - Preserves manual adjustments (bonus, other_deductions, is_manually_adjusted),
+      is_disbursed status, and linked reimbursements/odometer readings.
+    - Never touches any other month's PayrollRun.
+    """
+    from django.db.models import Q
+    from django.contrib.auth import get_user_model
+    from faculty.models import FacultyProfile
+
+    if payroll_run.status == 'disbursed' and not force:
+        raise ValueError(
+            "Payroll run is already disbursed. Pass force=True to regenerate a disbursed payroll run."
+        )
+
+    User = get_user_model()
+    month = payroll_run.month
+    year = payroll_run.year
+    branch = payroll_run.branch
+
+    # Ensure any stale 'absent' attendance rows on public holidays in this month are marked 'public_holiday'
+    if sync_holidays:
+        try:
+            from leave.models import PublicHoliday
+            from attendance.utils import fix_attendance_for_holiday
+
+            org = getattr(branch, 'organization', None)
+            scope_q = Q(branch__isnull=True, organization__isnull=True)
+            if branch is not None:
+                scope_q |= Q(branch=branch)
+            if org is not None:
+                scope_q |= Q(branch__isnull=True, organization=org)
+
+            month_holidays = PublicHoliday.objects.filter(
+                date__year=year,
+                date__month=month,
+            ).filter(scope_q)
+            for holiday in month_holidays:
+                fix_attendance_for_holiday(holiday, sync_payslips=False)
+        except Exception as e:
+            logger.error(f"[PAYROLL REGENERATE] Failed syncing holiday attendance for run {payroll_run.id}: {e}")
+
+    regenerated_count = 0
+
+    if user_id:
+        target_user = User.objects.filter(id=user_id).first()
+        if not target_user:
+            raise ValueError("Target user not found.")
+
+        fp = FacultyProfile.objects.filter(user=target_user, branch=branch).first()
+        if not fp:
+            existing_fac_ps = payroll_run.payslips.filter(
+                Q(user=target_user) | Q(faculty__user=target_user),
+                faculty__isnull=False,
+            ).select_related('faculty').first()
+            if existing_fac_ps:
+                fp = existing_fac_ps.faculty
+
+        if fp:
+            compute_payslip_for_faculty(fp, month, year, payroll_run)
+            regenerated_count = 1
+        else:
+            compute_payslip_for_user(target_user, month, year, payroll_run)
+            regenerated_count = 1
+    else:
+        # Regenerate all active branch faculty + any faculty who already have a payslip in this run
+        existing_faculty_ids = set(
+            payroll_run.payslips.filter(faculty__isnull=False).values_list('faculty_id', flat=True)
+        )
+        faculty_qs = FacultyProfile.objects.filter(
+            Q(branch=branch, is_active=True) | Q(id__in=existing_faculty_ids)
+        ).select_related('user', 'branch').distinct()
+        faculty_list = list(faculty_qs)
+        faculty_user_ids = {fp.user_id for fp in faculty_list}
+
+        for fp in faculty_list:
+            compute_payslip_for_faculty(fp, month, year, payroll_run)
+            regenerated_count += 1
+
+        # Regenerate all active branch staff + any non-faculty staff who already have a payslip in this run
+        existing_staff_ids = set(
+            payroll_run.payslips.filter(faculty__isnull=True, user__isnull=False).values_list('user_id', flat=True)
+        )
+        staff_qs = User.objects.filter(
+            Q(branch=branch, role__in=EMPLOYEE_ROLES, is_active=True) | Q(id__in=existing_staff_ids)
+        ).exclude(id__in=faculty_user_ids).select_related('branch').distinct()
+
+        for u in staff_qs:
+            compute_payslip_for_user(u, month, year, payroll_run)
+            regenerated_count += 1
+
+    total = sum((s.net_salary for s in payroll_run.payslips.all()), Decimal('0'))
+    payroll_run.total_amount = total
+    payroll_run.save(update_fields=['total_amount'])
+
+    return {
+        'payroll_run_id': str(payroll_run.id),
+        'month': month,
+        'year': year,
+        'status': payroll_run.status,
+        'regenerated_count': regenerated_count,
+        'employee_count': payroll_run.payslips.count(),
+        'total_amount': str(payroll_run.total_amount),
+    }

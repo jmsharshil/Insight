@@ -17,7 +17,18 @@ class FinanceApplicationStatus(models.TextChoices):
     STUDENT_CREATED = "STUDENT_CREATED", "Student Created"
     LOAN_CREATED = "LOAN_CREATED", "Loan Created"
     OTP_PENDING = "OTP_PENDING", "OTP Verification Pending"
-    VERIFIED = "VERIFIED", "Verified / Complete"
+    OTP_VERIFIED = "OTP_VERIFIED", "OTP Verified"
+    VERIFIED = "VERIFIED", "Verified (Legacy)"
+    CREDIT_PROCESSING = "CREDIT_PROCESSING", "Credit Report Processing"
+    CREDIT_READY = "CREDIT_READY", "Credit Report Ready"
+    BANKING_PROCESSING = "BANKING_PROCESSING", "Banking Report Processing"
+    BANKING_READY = "BANKING_READY", "Banking Report Ready"
+    EVALUATION_PROCESSING = "EVALUATION_PROCESSING", "Offer Evaluation Processing"
+    OFFERS_READY = "OFFERS_READY", "Offers Ready"
+    PAYMENT_PENDING = "PAYMENT_PENDING", "Processing Fee Payment Pending"
+    PAYMENT_PAID = "PAYMENT_PAID", "Processing Fee Paid"
+    SUBMITTED = "SUBMITTED", "Submitted to Lender"
+    ENROLLED = "ENROLLED", "Enrolled"
     FAILED = "FAILED", "Failed"
 
 
@@ -98,6 +109,33 @@ class FinanceApplication(models.Model):
         blank=True,
         help_text="Estimated monthly EMI amount returned by SchoFee loanStructure.",
     )
+
+    # Credit Report tracking
+    credit_request_id = models.CharField(max_length=64, blank=True, null=True, help_text="SchoFee credit report requestId")
+    credit_status = models.CharField(max_length=30, blank=True, null=True, help_text="OTP_REQUIRED, PROCESSING, READY, NO_HIT, FAILED")
+
+    # Banking Report tracking
+    bank_id = models.PositiveIntegerField(blank=True, null=True, help_text="SchoFee bank institutionID")
+    banking_request_id = models.CharField(max_length=64, blank=True, null=True, help_text="SchoFee banking report requestId")
+    banking_status = models.CharField(max_length=30, blank=True, null=True, help_text="PROCESSING, READY, FAILED")
+
+    # Offer Evaluation tracking
+    evaluation_id = models.CharField(max_length=64, blank=True, null=True, help_text="SchoFee offer evaluationId")
+    evaluation_status = models.CharField(max_length=30, blank=True, null=True, help_text="PROCESSING, READY, REJECTED, FAILED")
+    selected_offer_id = models.CharField(max_length=64, blank=True, null=True, help_text="Selected offer UUID")
+    selected_nbfc_id = models.CharField(max_length=64, blank=True, null=True, help_text="Selected lender/NBFC UUID")
+
+    # Processing Fee tracking
+    processing_fee_status = models.CharField(max_length=30, blank=True, null=True, help_text="PAYMENT_REQUIRED, PAID, NOT_REQUIRED")
+    processing_fee_amount = models.DecimalField(max_digits=12, decimal_places=2, blank=True, null=True)
+    processing_fee_link_id = models.CharField(max_length=100, blank=True, null=True)
+    processing_fee_url = models.URLField(max_length=500, blank=True, null=True)
+
+    # Submission tracking
+    submission_id = models.CharField(max_length=64, blank=True, null=True, db_index=True)
+    submission_status = models.CharField(max_length=30, blank=True, null=True, help_text="ACCEPTED, PROCESSING, SUBMITTED, FAILED")
+    submitted_at = models.DateTimeField(blank=True, null=True)
+    enrolled_at = models.DateTimeField(blank=True, null=True)
 
     last_error_code = models.CharField(max_length=100, blank=True, null=True)
     last_error_message = models.TextField(blank=True, null=True)
@@ -245,3 +283,53 @@ class CourseMapping(models.Model):
 
     def __str__(self) -> str:
         return f"{self.schofee_course_code} - {self.schofee_course_name} (ID: {self.schofee_course_id})"
+
+
+class FinanceBankStatement(models.Model):
+    """
+    Uploaded bank statements for banking report generation.
+    """
+    finance_application = models.ForeignKey(
+        FinanceApplication,
+        on_delete=models.CASCADE,
+        related_name="bank_statements",
+    )
+    schofee_document_id = models.CharField(
+        max_length=64,
+        db_index=True,
+        help_text="UUID returned by SchoFee POST /v1/students/{id}/bank-statements",
+    )
+    bank_id = models.PositiveIntegerField(help_text="SchoFee bank institutionID")
+    file_name = models.CharField(max_length=255, blank=True)
+    is_validated = models.BooleanField(default=False)
+    validation_status = models.CharField(max_length=20, blank=True, null=True, help_text="VALID, INVALID")
+    uploaded_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "schofee_finance_bank_statements"
+        ordering = ["-uploaded_at"]
+
+    def __str__(self) -> str:
+        return f"BankStatement {self.schofee_document_id} (Bank: {self.bank_id}, Valid: {self.is_validated})"
+
+
+class FinanceWebhookEvent(models.Model):
+    """
+    Durable audit log of SchoFee webhook events.
+    Enforces idempotency by event_id.
+    """
+    event_id = models.CharField(max_length=64, unique=True, db_index=True)
+    event_type = models.CharField(max_length=64, db_index=True)
+    event_version = models.PositiveSmallIntegerField(default=1)
+    student_id = models.CharField(max_length=64, blank=True, null=True, db_index=True)
+    loan_application_id = models.CharField(max_length=64, blank=True, null=True, db_index=True)
+    payload = models.JSONField()
+    processed = models.BooleanField(default=False)
+    received_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "schofee_finance_webhook_events"
+        ordering = ["-received_at"]
+
+    def __str__(self) -> str:
+        return f"Webhook {self.event_type} - {self.event_id}"

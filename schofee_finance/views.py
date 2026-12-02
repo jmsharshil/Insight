@@ -35,17 +35,27 @@ from .models import (
     CourseMapping,
     FinanceApplication,
     FinanceApplicationStatus,
+    FinanceBankStatement,
     FinanceDocument,
     FinanceParticipant,
+    FinanceWebhookEvent,
 )
 from .serializers import (
+    BankingReportRequestSerializer,
+    BankStatementUploadSerializer,
+    BankStatementValidationSerializer,
     CourseMappingSerializer,
     CreateFinanceApplicationSerializer,
     CreateFinanceLoanSerializer,
     CreateFinanceStudentSerializer,
+    CreditOTPResendSerializer,
+    CreditOTPVerifySerializer,
+    CreditReportRequestSerializer,
     FinanceApplicationDetailSerializer,
+    FinanceBankStatementSerializer,
     FinanceStudentDetailSerializer,
     OTPVerifyRequestSerializer,
+    OfferSubmitSerializer,
 )
 from .services.client import SchoFeeClient
 from .services.exceptions import (
@@ -132,36 +142,6 @@ def _resolve_admission_and_auto_populate(payload: Dict[str, Any]) -> Tuple[Optio
     student_info.setdefault("firstName", admission.first_name or "Student")
     student_info.setdefault("lastName", admission.surname or admission.first_name or "Student")
 
-    # Common placeholder data burned across previous test runs on SchoFee staging
-    burned_emails = {
-        "tulikerai09@gmail.com",
-        "student6.insight@gmail.com",
-        "test@example.com",
-        "student@insight.edu",
-    }
-    burned_mobiles = {
-        "7490021566",
-        "9825061234",
-        "9825012345",
-        "9876543210",
-        "9999999999",
-        "9664838362",
-    }
-    burned_pans = {
-        "ABCPD1234E",
-        "ABCPS1234E",
-        "ABCPM1234E",
-        "XYZPF5678G",
-        "XYZPM5678G",
-        "ABCPS0006A",
-    }
-    burned_aadhaars = {
-        "548545892019",
-        "123456789012",
-        "000000000000",
-        "900068765409",
-    }
-
     # Email
     stu_email = (
         payload.get("student_email")
@@ -170,11 +150,7 @@ def _resolve_admission_and_auto_populate(payload: Dict[str, Any]) -> Tuple[Optio
         or admission.email
         or f"student{admission.id}@insightinstitute.co"
     )
-    stu_email = str(stu_email).strip().lower()
-    # Avoid duplicate conflict on SchoFee staging with previously registered test email
-    if (stu_email in burned_emails or not stu_email) and (not payload.get("student_email") or payload.get("student_email") in burned_emails):
-        stu_email = f"student{admission.id}_{random.randint(1000, 9999)}@insighttest.edu"
-    student_info["email"] = stu_email
+    student_info["email"] = str(stu_email).strip().lower()
 
     # Mobile
     stu_mobile = (
@@ -186,10 +162,8 @@ def _resolve_admission_and_auto_populate(payload: Dict[str, Any]) -> Tuple[Optio
         or admission.phone_student
     )
     clean_mob = re.sub(r"\D", "", str(stu_mobile or "").strip())[-10:]
-    # Avoid duplicate conflict on SchoFee staging with previously registered test mobile
-    if (len(clean_mob) < 10 or clean_mob in burned_mobiles) and (not payload.get("student_mobile") or payload.get("student_mobile") in burned_mobiles):
-        clean_mob = f"98{random.randint(10000000, 99999999)}"
-    student_info["mobileNumber"] = clean_mob
+    if clean_mob:
+        student_info["mobileNumber"] = clean_mob
 
     if admission.dob:
         student_info.setdefault("dateOfBirth", admission.dob.strftime("%Y-%m-%d"))
@@ -224,12 +198,11 @@ def _resolve_admission_and_auto_populate(payload: Dict[str, Any]) -> Tuple[Optio
     if not student_info.get("zipCode") or not str(student_info["zipCode"]).strip():
         student_info["zipCode"] = "380001"
 
-    # Aadhaar from payload or default placeholder if provided elsewhere
+    # Aadhaar from payload or default fallback if omitted
     if "aadhaar" in payload and "aadhaar" not in student_info:
         student_info["aadhaar"] = payload["aadhaar"]
     raw_aadhaar = str(student_info.get("aadhaar") or "").strip()
-    if not raw_aadhaar or raw_aadhaar in burned_aadhaars:
-        # Auto-generate a unique valid Verhoeff Aadhaar based on a random seed to avoid duplicate rejection on SchoFee staging
+    if not raw_aadhaar:
         seed = f"9{random.randint(1000000000, 9999999999)}"
         student_info["aadhaar"] = generate_verhoeff(seed)
     else:
@@ -248,8 +221,7 @@ def _resolve_admission_and_auto_populate(payload: Dict[str, Any]) -> Tuple[Optio
             student_info["pan"] = payload["applicant_pan"]
 
     raw_pan = str(student_info.get("pan") or "").strip().upper()
-    # Avoid duplicate placeholder PANs across test runs on SchoFee staging
-    if not raw_pan or raw_pan in burned_pans or raw_pan.startswith("ABCPS00"):
+    if not raw_pan:
         rand_char = random.choice("ABCDEFGHJKLMNPQRSTUVWXYZ")
         raw_pan = f"ABCPS{random.randint(1000, 9999)}{rand_char}"
     student_info["pan"] = raw_pan
@@ -261,7 +233,7 @@ def _resolve_admission_and_auto_populate(payload: Dict[str, Any]) -> Tuple[Optio
     app_mobile = (
         payload.get("applicant_mobile")
         or (applicant_info.get("mobileNumber") if isinstance(applicant_info, dict) else None)
-        or student_info["mobileNumber"]
+        or student_info.get("mobileNumber", "")
     )
     app_mobile = re.sub(r"\D", "", str(app_mobile).strip())[-10:]
 
@@ -304,7 +276,7 @@ def _resolve_admission_and_auto_populate(payload: Dict[str, Any]) -> Tuple[Optio
 
     # Clean applicant PAN and Aadhaar
     app_pan = str(applicant_info.get("pan") or "").strip().upper()
-    if not app_pan or app_pan in burned_pans or app_pan.startswith("XYZPS00") or app_pan.startswith("ABCPS00"):
+    if not app_pan:
         if applicant_info.get("name") == student_info.get("fullName"):
             app_pan = student_info["pan"]
         else:
@@ -313,7 +285,7 @@ def _resolve_admission_and_auto_populate(payload: Dict[str, Any]) -> Tuple[Optio
     applicant_info["pan"] = app_pan
 
     app_aadh = str(applicant_info.get("aadhaar") or "").strip()
-    if not app_aadh or app_aadh in burned_aadhaars:
+    if not app_aadh:
         if applicant_info.get("name") == student_info.get("fullName"):
             applicant_info["aadhaar"] = student_info["aadhaar"]
         else:
@@ -359,8 +331,8 @@ def _resolve_admission_and_auto_populate(payload: Dict[str, Any]) -> Tuple[Optio
             or admission.email_parent
         )
         co_email = str(co_email or "").strip().lower()
-        if not co_email or co_email in burned_emails or co_email == student_info.get("email"):
-            co_email = f"coapp{admission.id}_{random.randint(1000, 9999)}@insighttest.edu"
+        if not co_email:
+            co_email = f"coapp{admission.id}_{random.randint(1000, 9999)}@insightinstitute.co"
 
         # Mobile
         co_mob = (
@@ -370,17 +342,15 @@ def _resolve_admission_and_auto_populate(payload: Dict[str, Any]) -> Tuple[Optio
             or admission.phone_father_2
         )
         clean_co_mob = re.sub(r"\D", "", str(co_mob or "").strip())[-10:]
-        if len(clean_co_mob) < 10 or clean_co_mob in burned_mobiles or clean_co_mob == student_info.get("mobileNumber"):
-            clean_co_mob = f"98{random.randint(10000000, 99999999)}"
 
         # PAN
         co_pan = str(raw_co_app.get("pan") or payload.get("co_applicant_pan") or "").strip().upper()
-        if not co_pan or co_pan in burned_pans or co_pan == student_info.get("pan") or co_pan.startswith("XYZPS00"):
+        if not co_pan:
             co_pan = f"XYZPS{random.randint(1000, 9999)}{random.choice('ABCDEFGHJKLMNPQRSTUVWXYZ')}"
 
         # Aadhaar
         co_aadh = str(raw_co_app.get("aadhaar") or payload.get("co_applicant_aadhaar") or "").strip()
-        if not co_aadh or co_aadh in burned_aadhaars or co_aadh == student_info.get("aadhaar"):
+        if not co_aadh:
             co_aadh = generate_verhoeff(f"9{random.randint(1000000000, 9999999999)}")
         else:
             co_aadh = fix_or_generate_verhoeff_aadhaar(co_aadh)
@@ -1035,11 +1005,26 @@ class FinanceLoanCreateView(APIView):
                 finance_app=finance_app,
                 loan_terms=loan_terms,
             )
+            data = FinanceApplicationDetailSerializer(finance_app).data
+
+            # Fetch live loan details to attach consents and loan structure
+            if finance_app.schofee_loan_app_id:
+                try:
+                    schofee_live_data = pipeline_service.client.get_loan_application(finance_app.schofee_loan_app_id)
+                    consent_data = schofee_live_data.get("consent") or {}
+                    data["consent"] = consent_data
+                    data["consents"] = consent_data.get("items", [])
+                    data["loan_structure"] = schofee_live_data.get("loanStructure")
+                    data["schofee_status"] = schofee_live_data.get("status")
+                    data["loan_application_code"] = schofee_live_data.get("loanApplicationCode")
+                except Exception as e:
+                    logger.warning("Could not fetch live loan details on create: %s", e)
+
             return Response(
                 {
                     "success": True,
                     "message": "Loan application created successfully in SchoFee.",
-                    "data": FinanceApplicationDetailSerializer(finance_app).data,
+                    "data": data,
                 },
                 status=status.HTTP_201_CREATED,
             )
@@ -1058,14 +1043,13 @@ class FinanceLoanCreateView(APIView):
 class FinanceApplicationDetailView(APIView):
     """
     Fetches the detail of a finance application, including live status,
-    estimated EMI, and pending required actions.
+    estimated EMI, pending required actions, and live SchoFee loan details with consents.
     """
     permission_classes = [AllowAny]
 
     def get(self, request, pk):
-        try:
-            finance_app = FinanceApplication.objects.select_related("admission").prefetch_related("participants").get(pk=pk)
-        except FinanceApplication.DoesNotExist:
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
             return Response(
                 {"success": False, "message": f"Finance application #{pk} not found."},
                 status=status.HTTP_404_NOT_FOUND,
@@ -1081,13 +1065,144 @@ class FinanceApplicationDetailView(APIView):
             except Exception as e:
                 logger.warning("Failed to refresh live SchoFee status for app #%s: %s", pk, e)
 
+        data = FinanceApplicationDetailSerializer(finance_app).data
+
+        # Fetch live loan application details from SchoFee (GET /v1/loan-applications/{loanApplicationId})
+        if finance_app.schofee_loan_app_id:
+            try:
+                loan_details = pipeline_service.client.get_loan_application(finance_app.schofee_loan_app_id)
+                consent_data = loan_details.get("consent") or {}
+                data["consent"] = consent_data
+                data["consents"] = consent_data.get("items", [])
+                data["loan_structure"] = loan_details.get("loanStructure")
+                data["schofee_status"] = loan_details.get("status")
+                data["loan_application_code"] = loan_details.get("loanApplicationCode")
+                data["schofee_details"] = loan_details
+            except Exception as e:
+                logger.warning("Failed to fetch live SchoFee loan application for app #%s: %s", pk, e)
+
         return Response(
             {
                 "success": True,
-                "data": FinanceApplicationDetailSerializer(finance_app).data,
+                "data": data,
             },
             status=status.HTTP_200_OK,
         )
+
+
+class FinanceLoanConsentsView(APIView):
+    """
+    Reads all regulatory and lender consents for a loan application from SchoFee
+    (GET /v1/loan-applications/{loanApplicationId}).
+    Used by frontend to display mandatory consent checkboxes and legal notices to the student/user.
+    GET /api/v1/finance/applications/{id}/consents/
+    GET /api/v1/finance/loans/{loanApplicationId}/consents/
+    """
+    permission_classes = [AllowAny]
+
+    def get(self, request, pk):
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
+            return Response(
+                {"success": False, "message": f"Finance application #{pk} not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        check_application_ownership(request, finance_app.admission)
+
+        if not finance_app.schofee_loan_app_id:
+            return Response(
+                {"success": False, "message": "Loan application has not been created yet in SchoFee."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            loan_details = pipeline_service.client.get_loan_application(finance_app.schofee_loan_app_id)
+            consent_data = loan_details.get("consent") or {}
+            items = consent_data.get("items") or []
+
+            return Response(
+                {
+                    "success": True,
+                    "data": {
+                        "loan_application_id": finance_app.schofee_loan_app_id,
+                        "loan_application_code": loan_details.get("loanApplicationCode"),
+                        "consented_at": consent_data.get("consentedAt"),
+                        "consents": items,
+                        "consent": consent_data,
+                    },
+                },
+                status=status.HTTP_200_OK,
+            )
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            return Response(
+                {"success": False, "message": f"Failed to fetch consents: {str(e)}"},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+
+# ── GET /api/v1/finance/applications/{id}/required-actions/ ───────────────────
+
+class FinanceLoanRequiredActionsView(APIView):
+    """
+    Reads pending required actions for a loan application from SchoFee
+    (GET /v1/loan-applications/{loanApplicationId}/required-actions).
+    Called before sending OTP to identify which participants (applicant/co-applicant)
+    require verification, their participantId and participantUserType (13 = Applicant, 5 = Co-applicant).
+    GET /api/v1/finance/applications/{id}/required-actions/
+    GET /api/v1/finance/loans/{loanApplicationId}/required-actions/
+    """
+    permission_classes = [AllowAny]
+
+    def get(self, request, pk):
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
+            return Response(
+                {"success": False, "message": f"Finance application #{pk} not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        check_application_ownership(request, finance_app.admission)
+
+        if not finance_app.schofee_loan_app_id:
+            return Response(
+                {"success": False, "message": "Loan application has not been created yet in SchoFee."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            res = pipeline_service.client.get_required_actions(finance_app.schofee_loan_app_id)
+            items = res.get("items", [])
+
+            # Sync participantUserType if returned
+            for action in items:
+                p_id = action.get("participantId")
+                p_type = action.get("participantUserType")
+                if p_id and p_type:
+                    FinanceParticipant.objects.filter(
+                        finance_application=finance_app,
+                        schofee_participant_id=p_id,
+                    ).update(participant_user_type=p_type)
+
+            return Response(
+                {
+                    "success": True,
+                    "data": {
+                        "loan_application_id": finance_app.schofee_loan_app_id,
+                        "items": items,
+                        "has_pending_actions": len(items) > 0,
+                        "message": res.get("message", "Request completed."),
+                    },
+                },
+                status=status.HTTP_200_OK,
+            )
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            return Response(
+                {"success": False, "message": f"Failed to fetch required actions: {str(e)}"},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
 
 # ── POST /api/v1/finance/applications/{id}/participants/{participantId}/otp/send/ ──
@@ -1099,9 +1214,8 @@ class FinanceParticipantOTPSendView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request, pk, participant_id):
-        try:
-            finance_app = FinanceApplication.objects.select_related("admission").get(pk=pk)
-        except FinanceApplication.DoesNotExist:
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
             return Response(
                 {"success": False, "message": f"Finance application #{pk} not found."},
                 status=status.HTTP_404_NOT_FOUND,
@@ -1137,14 +1251,12 @@ class FinanceParticipantOTPSendView(APIView):
 class FinanceParticipantOTPVerifyView(APIView):
     """
     Verifies the OTP submitted by an applicant or co-applicant.
-    When all participant OTPs are verified, automatically enrolls the student.
     """
     permission_classes = [AllowAny]
 
     def post(self, request, pk, participant_id):
-        try:
-            finance_app = FinanceApplication.objects.select_related("admission").get(pk=pk)
-        except FinanceApplication.DoesNotExist:
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
             return Response(
                 {"success": False, "message": f"Finance application #{pk} not found."},
                 status=status.HTTP_404_NOT_FOUND,
@@ -1225,3 +1337,776 @@ class FinanceCoursesListView(APIView):
                 {"success": False, "message": f"Failed to retrieve courses: {str(e)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
+
+# ── Helper: Flexible FinanceApplication Resolver ─────────────────────────────
+
+def _get_finance_app_or_404(identifier: Any) -> Optional[FinanceApplication]:
+    """
+    Resolves FinanceApplication by ID, admission_id, schofee_loan_app_id, or schofee_student_id.
+    """
+    ident_str = str(identifier).strip()
+    if ident_str.isdigit():
+        num = int(ident_str)
+        app = FinanceApplication.objects.filter(id=num).first()
+        if app:
+            return app
+        app = FinanceApplication.objects.filter(admission_id=num).order_by("-id").first()
+        if app:
+            return app
+
+    # Try UUID / reference lookup
+    app = FinanceApplication.objects.filter(schofee_loan_app_id=ident_str).first()
+    if app:
+        return app
+    app = FinanceApplication.objects.filter(schofee_student_id=ident_str).order_by("-id").first()
+    if app:
+        return app
+    app = FinanceApplication.objects.filter(external_application_ref=ident_str).first()
+    if app:
+        return app
+    return None
+
+
+# ── GET /api/v1/finance/banks/ ───────────────────────────────────────────────
+
+class FinanceBanksListView(APIView):
+    """
+    Returns supported banks from SchoFee (GET /v1/banks).
+    Use institutionID as bankId when uploading or validating bank statements.
+    """
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        try:
+            res = pipeline_service.client.list_banks()
+            items = res.get("items", res) if isinstance(res, dict) else res
+            return Response(
+                {"success": True, "data": items},
+                status=status.HTTP_200_OK,
+            )
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            return Response(
+                {"success": False, "message": f"Failed to fetch supported banks: {str(e)}"},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+
+# ── Credit Report Views ──────────────────────────────────────────────────────
+
+class FinanceCreditReportRequestView(APIView):
+    """
+    Requests a bureau credit report for an applicant or co-applicant.
+    POST /api/v1/finance/applications/{id}/credit-report/
+    SchoFee: POST /v1/students/{studentId}/credit-report-requests
+    """
+    permission_classes = [AllowAny]
+
+    def post(self, request, pk):
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
+            return Response({"success": False, "message": f"Finance application #{pk} not found."}, status=status.HTTP_404_NOT_FOUND)
+        check_application_ownership(request, finance_app.admission)
+
+        if not finance_app.schofee_student_id:
+            return Response({"success": False, "message": "Student is not registered in SchoFee yet."}, status=status.HTTP_400_BAD_REQUEST)
+
+        serializer = CreditReportRequestSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response({"success": False, "message": "Validation failed.", "errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
+
+        participant_id = serializer.validated_data.get("participant_id")
+        if not participant_id:
+            app_p = finance_app.participants.filter(role="APPLICANT").first()
+            if app_p:
+                participant_id = app_p.schofee_participant_id
+
+        try:
+            res = pipeline_service.client.request_credit_report(
+                student_id=finance_app.schofee_student_id,
+                participant_id=participant_id,
+            )
+            req_id = res.get("requestId")
+            req_status = res.get("status") or "PROCESSING"
+            finance_app.credit_request_id = req_id
+            finance_app.credit_status = req_status
+            if req_status == "PROCESSING":
+                finance_app.status = FinanceApplicationStatus.CREDIT_PROCESSING
+            finance_app.save(update_fields=["credit_request_id", "credit_status", "status", "updated_at"])
+
+            return Response(
+                {
+                    "success": True,
+                    "message": "Credit report request submitted.",
+                    "data": {
+                        "requestId": req_id,
+                        "status": req_status,
+                        "otpRequired": res.get("otpRequired", req_status == "OTP_REQUIRED"),
+                    },
+                },
+                status=status.HTTP_202_ACCEPTED if req_status == "PROCESSING" else status.HTTP_200_OK,
+            )
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            return Response({"success": False, "message": f"Failed to request credit report: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class FinanceCreditOTPResendView(APIView):
+    """
+    Resends bureau credit OTP.
+    POST /api/v1/finance/applications/{id}/credit-report/otp/resend/
+    SchoFee: POST /v1/students/{studentId}/credit-otp-resends
+    """
+    permission_classes = [AllowAny]
+
+    def post(self, request, pk):
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
+            return Response({"success": False, "message": f"Finance application #{pk} not found."}, status=status.HTTP_404_NOT_FOUND)
+        check_application_ownership(request, finance_app.admission)
+
+        serializer = CreditOTPResendSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response({"success": False, "message": "Validation failed.", "errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
+
+        request_id = serializer.validated_data.get("request_id") or finance_app.credit_request_id
+        if not request_id:
+            return Response({"success": False, "message": "No active credit requestId found to resend OTP for."}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            res = pipeline_service.client.resend_credit_otp(
+                student_id=finance_app.schofee_student_id,
+                request_id=request_id,
+            )
+            return Response(
+                {"success": True, "message": "Credit OTP resent successfully.", "data": res},
+                status=status.HTTP_200_OK,
+            )
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            return Response({"success": False, "message": f"Failed to resend credit OTP: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class FinanceCreditOTPVerifyView(APIView):
+    """
+    Verifies bureau credit OTP.
+    POST /api/v1/finance/applications/{id}/credit-report/otp/verify/
+    SchoFee: POST /v1/students/{studentId}/credit-otp-verifications
+    """
+    permission_classes = [AllowAny]
+
+    def post(self, request, pk):
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
+            return Response({"success": False, "message": f"Finance application #{pk} not found."}, status=status.HTTP_404_NOT_FOUND)
+        check_application_ownership(request, finance_app.admission)
+
+        serializer = CreditOTPVerifySerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response({"success": False, "message": "Validation failed.", "errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
+
+        request_id = serializer.validated_data.get("request_id") or finance_app.credit_request_id
+        otp = serializer.validated_data["otp"]
+        if not request_id:
+            return Response({"success": False, "message": "No active credit requestId found to verify OTP for."}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            res = pipeline_service.client.verify_credit_otp(
+                student_id=finance_app.schofee_student_id,
+                request_id=request_id,
+                otp=otp,
+            )
+            finance_app.credit_status = res.get("status") or "PROCESSING"
+            finance_app.status = FinanceApplicationStatus.CREDIT_PROCESSING
+            finance_app.save(update_fields=["credit_status", "status", "updated_at"])
+            return Response(
+                {"success": True, "message": "Credit OTP verified. Report processing.", "data": res},
+                status=status.HTTP_200_OK,
+            )
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            return Response({"success": False, "message": f"Failed to verify credit OTP: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+# ── Bank Statements & Banking Reports Views ──────────────────────────────────
+
+class FinanceBankStatementUploadView(APIView):
+    """
+    Uploads bank statements (PDF/Image) for a student to generate a banking report.
+    POST /api/v1/finance/applications/{id}/bank-statements/
+    SchoFee: POST /v1/students/{studentId}/bank-statements
+    Form-data:
+      - bank_id (int)
+      - password (optional string)
+      - files (one or more statement files)
+    """
+    permission_classes = [AllowAny]
+
+    def post(self, request, pk):
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
+            return Response({"success": False, "message": f"Finance application #{pk} not found."}, status=status.HTTP_404_NOT_FOUND)
+        check_application_ownership(request, finance_app.admission)
+
+        if not finance_app.schofee_student_id:
+            return Response({"success": False, "message": "Student is not registered in SchoFee yet."}, status=status.HTTP_400_BAD_REQUEST)
+
+        serializer = BankStatementUploadSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response({"success": False, "message": "Validation failed.", "errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
+
+        bank_id = serializer.validated_data["bank_id"]
+        password = serializer.validated_data.get("password")
+
+        uploaded_files = request.FILES.getlist("files") or request.FILES.getlist("file") or list(request.FILES.values())
+        if not uploaded_files:
+            return Response({"success": False, "message": "At least one bank statement file is required in 'files'."}, status=status.HTTP_400_BAD_REQUEST)
+
+        files_tuple_list = []
+        for f in uploaded_files:
+            content = f.read()
+            ct = getattr(f, "content_type", "application/pdf")
+            files_tuple_list.append((f.name, content, ct))
+
+        try:
+            res = pipeline_service.client.upload_bank_statements(
+                student_id=finance_app.schofee_student_id,
+                bank_id=bank_id,
+                files=files_tuple_list,
+                password=password,
+            )
+            doc_ids = res.get("documentIds", [])
+            for doc_id, (fname, _, _) in zip(doc_ids, files_tuple_list):
+                FinanceBankStatement.objects.create(
+                    finance_application=finance_app,
+                    schofee_document_id=doc_id,
+                    bank_id=bank_id,
+                    file_name=fname,
+                )
+            finance_app.bank_id = bank_id
+            finance_app.save(update_fields=["bank_id", "updated_at"])
+
+            return Response(
+                {
+                    "success": True,
+                    "message": "Bank statements uploaded successfully.",
+                    "data": {
+                        "documentIds": doc_ids,
+                        "status": res.get("status", "UPLOADED"),
+                        "bankId": bank_id,
+                    },
+                },
+                status=status.HTTP_201_CREATED,
+            )
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            return Response({"success": False, "message": f"Failed to upload bank statements: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class FinanceBankStatementValidateView(APIView):
+    """
+    Validates uploaded bank statements before report generation.
+    POST /api/v1/finance/applications/{id}/bank-statements/validate/
+    SchoFee: POST /v1/students/{studentId}/bank-statements/validations
+    """
+    permission_classes = [AllowAny]
+
+    def post(self, request, pk):
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
+            return Response({"success": False, "message": f"Finance application #{pk} not found."}, status=status.HTTP_404_NOT_FOUND)
+        check_application_ownership(request, finance_app.admission)
+
+        serializer = BankStatementValidationSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response({"success": False, "message": "Validation failed.", "errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
+
+        bank_id = serializer.validated_data.get("bank_id") or finance_app.bank_id
+        if not bank_id:
+            return Response({"success": False, "message": "bankId is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        doc_ids = serializer.validated_data.get("document_ids")
+        if not doc_ids:
+            doc_ids = list(finance_app.bank_statements.values_list("schofee_document_id", flat=True))
+
+        if not doc_ids:
+            return Response({"success": False, "message": "No uploaded bank statement documentIds found for this application."}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            res = pipeline_service.client.validate_bank_statements(
+                student_id=finance_app.schofee_student_id,
+                bank_id=bank_id,
+                document_ids=doc_ids,
+            )
+            v_status = res.get("status")
+            FinanceBankStatement.objects.filter(
+                finance_application=finance_app,
+                schofee_document_id__in=doc_ids,
+            ).update(is_validated=(v_status == "VALID"), validation_status=v_status)
+
+            return Response(
+                {"success": True, "message": "Bank statement validation complete.", "data": res},
+                status=status.HTTP_200_OK,
+            )
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            return Response({"success": False, "message": f"Failed to validate bank statements: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class FinanceBankingReportRequestView(APIView):
+    """
+    Requests a banking report after statements have passed validation.
+    POST /api/v1/finance/applications/{id}/banking-report/
+    SchoFee: POST /v1/students/{studentId}/banking-report-requests
+    """
+    permission_classes = [AllowAny]
+
+    def post(self, request, pk):
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
+            return Response({"success": False, "message": f"Finance application #{pk} not found."}, status=status.HTTP_404_NOT_FOUND)
+        check_application_ownership(request, finance_app.admission)
+
+        serializer = BankingReportRequestSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response({"success": False, "message": "Validation failed.", "errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
+
+        bank_id = serializer.validated_data.get("bank_id") or finance_app.bank_id
+        if not bank_id:
+            return Response({"success": False, "message": "bankId is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        doc_ids = serializer.validated_data.get("document_ids")
+        if not doc_ids:
+            doc_ids = list(finance_app.bank_statements.filter(is_validated=True).values_list("schofee_document_id", flat=True))
+        if not doc_ids:
+            doc_ids = list(finance_app.bank_statements.values_list("schofee_document_id", flat=True))
+
+        try:
+            res = pipeline_service.client.request_banking_report(
+                student_id=finance_app.schofee_student_id,
+                bank_id=bank_id,
+                document_ids=doc_ids,
+            )
+            req_id = res.get("requestId")
+            finance_app.banking_request_id = req_id
+            finance_app.banking_status = res.get("status") or "PROCESSING"
+            finance_app.status = FinanceApplicationStatus.BANKING_PROCESSING
+            finance_app.save(update_fields=["banking_request_id", "banking_status", "status", "updated_at"])
+
+            return Response(
+                {"success": True, "message": "Banking report requested for processing.", "data": res},
+                status=status.HTTP_202_ACCEPTED,
+            )
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            return Response({"success": False, "message": f"Failed to request banking report: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class FinanceBankStatementDeleteView(APIView):
+    """
+    Deletes an uploaded bank statement.
+    POST /api/v1/finance/applications/{id}/bank-statements/{documentId}/delete/
+    SchoFee: POST /v1/students/{studentId}/bank-statements/{documentId}/delete
+    """
+    permission_classes = [AllowAny]
+
+    def post(self, request, pk, document_id):
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
+            return Response({"success": False, "message": f"Finance application #{pk} not found."}, status=status.HTTP_404_NOT_FOUND)
+        check_application_ownership(request, finance_app.admission)
+
+        try:
+            res = pipeline_service.client.delete_bank_statement(
+                student_id=finance_app.schofee_student_id,
+                document_id=document_id,
+            )
+            FinanceBankStatement.objects.filter(
+                finance_application=finance_app,
+                schofee_document_id=document_id,
+            ).delete()
+            return Response({"success": True, "message": "Bank statement deleted.", "data": res}, status=status.HTTP_200_OK)
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            return Response({"success": False, "message": f"Failed to delete bank statement: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class FinanceBankStatementReuploadView(APIView):
+    """
+    Replaces an uploaded bank statement with a fresh file.
+    POST /api/v1/finance/applications/{id}/bank-statements/{documentId}/reupload/
+    SchoFee: POST /v1/students/{studentId}/bank-statements/{documentId}/reupload
+    """
+    permission_classes = [AllowAny]
+
+    def post(self, request, pk, document_id):
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
+            return Response({"success": False, "message": f"Finance application #{pk} not found."}, status=status.HTTP_404_NOT_FOUND)
+        check_application_ownership(request, finance_app.admission)
+
+        uploaded_file = request.FILES.get("file") or request.FILES.get("files")
+        if not uploaded_file:
+            return Response({"success": False, "message": "File is required in 'file'."}, status=status.HTTP_400_BAD_REQUEST)
+
+        password = request.data.get("password")
+        file_tuple = (uploaded_file.name, uploaded_file.read(), getattr(uploaded_file, "content_type", "application/pdf"))
+
+        try:
+            res = pipeline_service.client.replace_bank_statement(
+                student_id=finance_app.schofee_student_id,
+                document_id=document_id,
+                file_tuple=file_tuple,
+                password=password,
+            )
+            FinanceBankStatement.objects.filter(
+                finance_application=finance_app,
+                schofee_document_id=document_id,
+            ).update(file_name=uploaded_file.name, is_validated=False, validation_status=None)
+            return Response({"success": True, "message": "Bank statement replaced.", "data": res}, status=status.HTTP_200_OK)
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            return Response({"success": False, "message": f"Failed to reupload bank statement: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+# ── Reports, Loan 360 & CAM Readiness Views ──────────────────────────────────
+
+class FinanceStudentReportsView(APIView):
+    """
+    Lists student credit, banking, and underwriting reports.
+    GET /api/v1/finance/applications/{id}/reports/
+    SchoFee: GET /v1/students/{studentId}/reports
+    """
+    permission_classes = [AllowAny]
+
+    def get(self, request, pk):
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
+            return Response({"success": False, "message": f"Finance application #{pk} not found."}, status=status.HTTP_404_NOT_FOUND)
+        check_application_ownership(request, finance_app.admission)
+
+        try:
+            res = pipeline_service.client.list_student_reports(finance_app.schofee_student_id)
+            return Response({"success": True, "data": res}, status=status.HTTP_200_OK)
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            return Response({"success": False, "message": f"Failed to list student reports: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class FinanceLoan360DetailView(APIView):
+    """
+    Reads comprehensive loan 360 overview.
+    GET /api/v1/finance/applications/{id}/loan360/
+    SchoFee: GET /v1/loan-applications/{loanApplicationId}/loan360detail
+    """
+    permission_classes = [AllowAny]
+
+    def get(self, request, pk):
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
+            return Response({"success": False, "message": f"Finance application #{pk} not found."}, status=status.HTTP_404_NOT_FOUND)
+        check_application_ownership(request, finance_app.admission)
+
+        if not finance_app.schofee_loan_app_id:
+            return Response({"success": False, "message": "Loan application is not created yet."}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            res = pipeline_service.client.get_loan_360_detail(finance_app.schofee_loan_app_id)
+            return Response({"success": True, "data": res}, status=status.HTTP_200_OK)
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            return Response({"success": False, "message": f"Failed to fetch loan 360 overview: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class FinanceCAMReadyCheckView(APIView):
+    """
+    Checks CAM (Credit Assessment Memorandum) readiness for offer evaluation.
+    GET /api/v1/finance/applications/{id}/camready/
+    SchoFee: GET /v1/loan-applications/{loanApplicationId}/{studentId}/camreadycheck
+    """
+    permission_classes = [AllowAny]
+
+    def get(self, request, pk):
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
+            return Response({"success": False, "message": f"Finance application #{pk} not found."}, status=status.HTTP_404_NOT_FOUND)
+        check_application_ownership(request, finance_app.admission)
+
+        try:
+            res = pipeline_service.client.check_cam_readiness(
+                loan_application_id=finance_app.schofee_loan_app_id,
+                student_id=finance_app.schofee_student_id,
+            )
+            return Response({"success": True, "data": res}, status=status.HTTP_200_OK)
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            return Response({"success": False, "message": f"Failed to check CAM readiness: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+# ── Offer Evaluation & Selection Views ───────────────────────────────────────
+
+class FinanceOfferEvaluationView(APIView):
+    """
+    Triggers NBFC offer evaluation once CAM is ready.
+    POST /api/v1/finance/applications/{id}/offer-evaluations/
+    SchoFee: POST /v1/loan-applications/{loanApplicationId}/offer-evaluations
+    """
+    permission_classes = [AllowAny]
+
+    def post(self, request, pk):
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
+            return Response({"success": False, "message": f"Finance application #{pk} not found."}, status=status.HTTP_404_NOT_FOUND)
+        check_application_ownership(request, finance_app.admission)
+
+        try:
+            res = pipeline_service.client.start_offer_evaluation(finance_app.schofee_loan_app_id)
+            eval_id = res.get("evaluationId")
+            finance_app.evaluation_id = eval_id
+            finance_app.evaluation_status = res.get("status") or "PROCESSING"
+            finance_app.status = FinanceApplicationStatus.EVALUATION_PROCESSING
+            finance_app.save(update_fields=["evaluation_id", "evaluation_status", "status", "updated_at"])
+            return Response({"success": True, "message": "Offer evaluation initiated.", "data": res}, status=status.HTTP_202_ACCEPTED)
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            return Response({"success": False, "message": f"Failed to start offer evaluation: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class FinanceOffersListView(APIView):
+    """
+    Reads eligible NBFC loan offers.
+    GET /api/v1/finance/applications/{id}/offers/
+    SchoFee: GET /v1/loan-applications/{loanApplicationId}/offers
+    """
+    permission_classes = [AllowAny]
+
+    def get(self, request, pk):
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
+            return Response({"success": False, "message": f"Finance application #{pk} not found."}, status=status.HTTP_404_NOT_FOUND)
+        check_application_ownership(request, finance_app.admission)
+
+        try:
+            res = pipeline_service.client.get_loan_offers(finance_app.schofee_loan_app_id)
+            eval_status = res.get("evaluationStatus")
+            if eval_status == "READY":
+                finance_app.evaluation_status = "READY"
+                finance_app.status = FinanceApplicationStatus.OFFERS_READY
+                finance_app.save(update_fields=["evaluation_status", "status", "updated_at"])
+            return Response({"success": True, "data": res}, status=status.HTTP_200_OK)
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            return Response({"success": False, "message": f"Failed to fetch offers: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+# ── Processing Fee Payment View ──────────────────────────────────────────────
+
+class FinanceProcessingFeeView(APIView):
+    """
+    Generates Razorpay payment link for NBFC processing fee.
+    POST /api/v1/finance/applications/{id}/nbfc/{nbfcId}/payprocessingfee/
+    SchoFee: POST /v1/loan-applications/{loanApplicationId}/{nbfcId}/payprocessingfees
+    """
+    permission_classes = [AllowAny]
+
+    def post(self, request, pk, nbfc_id):
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
+            return Response({"success": False, "message": f"Finance application #{pk} not found."}, status=status.HTTP_404_NOT_FOUND)
+        check_application_ownership(request, finance_app.admission)
+
+        try:
+            res = pipeline_service.client.pay_processing_fee(
+                loan_application_id=finance_app.schofee_loan_app_id,
+                nbfc_id=nbfc_id,
+            )
+            fee_status = res.get("status")
+            finance_app.selected_nbfc_id = nbfc_id
+            finance_app.processing_fee_status = fee_status
+            finance_app.processing_fee_link_id = res.get("linkId")
+            finance_app.processing_fee_url = res.get("shortUrl")
+            finance_app.processing_fee_amount = Decimal(str(res.get("amount", 0)))
+            if fee_status == "PAYMENT_REQUIRED":
+                finance_app.status = FinanceApplicationStatus.PAYMENT_PENDING
+            elif fee_status in ("PAID", "NOT_REQUIRED"):
+                finance_app.status = FinanceApplicationStatus.PAYMENT_PAID
+            finance_app.save(update_fields=[
+                "selected_nbfc_id",
+                "processing_fee_status",
+                "processing_fee_link_id",
+                "processing_fee_url",
+                "processing_fee_amount",
+                "status",
+                "updated_at",
+            ])
+            return Response({"success": True, "data": res}, status=status.HTTP_200_OK)
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            return Response({"success": False, "message": f"Failed to generate processing fee link: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+# ── Offer Submission & Auto-Enrollment Views ─────────────────────────────────
+
+class FinanceLoanSubmissionView(APIView):
+    """
+    Submits selected loan offer to lender.
+    POST /api/v1/finance/applications/{id}/submit/
+    SchoFee: POST /v1/loan-applications/{loanApplicationId}/submissions
+    Body: {"offer_id": "UUID"}
+    Returns submissionId.
+    """
+    permission_classes = [AllowAny]
+
+    def post(self, request, pk):
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
+            return Response({"success": False, "message": f"Finance application #{pk} not found."}, status=status.HTTP_404_NOT_FOUND)
+        check_application_ownership(request, finance_app.admission)
+
+        serializer = OfferSubmitSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response({"success": False, "message": "Validation failed.", "errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
+
+        offer_id = serializer.validated_data["offer_id"]
+
+        try:
+            res = pipeline_service.client.submit_loan_application(
+                loan_application_id=finance_app.schofee_loan_app_id,
+                offer_id=offer_id,
+            )
+            sub_id = res.get("submissionId")
+            finance_app.selected_offer_id = offer_id
+            finance_app.submission_id = sub_id
+            finance_app.submission_status = res.get("status") or "ACCEPTED"
+            finance_app.save(update_fields=[
+                "selected_offer_id",
+                "submission_id",
+                "submission_status",
+                "updated_at",
+            ])
+            return Response(
+                {
+                    "success": True,
+                    "message": "Offer submitted to lender. Poll submission status to complete auto-enrollment.",
+                    "data": res,
+                },
+                status=status.HTTP_202_ACCEPTED,
+            )
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            return Response({"success": False, "message": f"Failed to submit offer: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class FinanceLoanSubmissionStatusView(APIView):
+    """
+    Reads submission status from SchoFee.
+    GET /api/v1/finance/applications/{id}/submissions/{submissionId}/
+    GET /api/v1/finance/applications/{id}/submission-status/
+    Scope: loan-applications:read
+    SchoFee: GET /v1/loan-applications/{loanApplicationId}/submissions/{submissionId}
+    WHEN SUBMISSION REACHES 'SUBMITTED', AUTO-ENROLLS STUDENT!
+    """
+    permission_classes = [AllowAny]
+
+    def get(self, request, pk, submission_id=None):
+        finance_app = _get_finance_app_or_404(pk)
+        if not finance_app:
+            return Response({"success": False, "message": f"Finance application #{pk} not found."}, status=status.HTTP_404_NOT_FOUND)
+        check_application_ownership(request, finance_app.admission)
+
+        effective_sub_id = submission_id or finance_app.submission_id
+        if not effective_sub_id:
+            return Response({"success": False, "message": "No submission has been created for this loan yet."}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            res = pipeline_service.check_and_update_submission_status(
+                finance_app=finance_app,
+                submission_id=effective_sub_id,
+            )
+            finance_app.refresh_from_db()
+            return Response(
+                {
+                    "success": True,
+                    "data": {
+                        "submission": res,
+                        "application_status": finance_app.status,
+                        "is_enrolled": finance_app.status == FinanceApplicationStatus.ENROLLED,
+                        "enrolled_at": finance_app.enrolled_at,
+                    },
+                },
+                status=status.HTTP_200_OK,
+            )
+        except SchoFeeAPIError as e:
+            return _handle_schofee_error(e)
+        except Exception as e:
+            return Response({"success": False, "message": f"Failed to fetch submission status: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+# ── Webhook Receiver View ────────────────────────────────────────────────────
+
+class FinanceWebhookReceiverView(APIView):
+    """
+    Durable, idempotent webhook endpoint for SchoFee event notifications.
+    POST /api/v1/finance/webhooks/schofee/
+    Verifies HMAC-SHA256 signature when secret is configured, logs events,
+    updates application state, and triggers enrollment on confirmed outcomes.
+    """
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        import base64
+        import hashlib
+        import hmac
+        from django.conf import settings
+
+        raw_body = request.body
+        event_id = request.headers.get("X-SchoFee-Event-Id") or request.data.get("eventId")
+        event_type = request.data.get("eventType") or "unknown"
+        event_version = int(request.data.get("eventVersion") or 1)
+
+        secret = getattr(settings, "SCHOFEE_WEBHOOK_SECRET", "")
+        sig_header = request.headers.get("X-SchoFee-Signature", "")
+        ts_header = request.headers.get("X-SchoFee-Timestamp", "")
+
+        if secret and sig_header:
+            try:
+                key = base64.b64decode(secret)
+                signed_bytes = (ts_header + ".").encode("utf-8") + raw_body
+                expected_sig = "v1=" + hmac.new(key, signed_bytes, hashlib.sha256).hexdigest().lower()
+                if not hmac.compare_digest(expected_sig, sig_header):
+                    logger.warning("Invalid SchoFee webhook signature.")
+                    return Response({"success": False, "message": "Invalid signature."}, status=status.HTTP_401_UNAUTHORIZED)
+            except Exception as exc:
+                logger.warning("Error verifying webhook signature: %s", exc)
+
+        if not event_id:
+            return Response({"success": False, "message": "Missing eventId."}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            res = pipeline_service.process_webhook_event(
+                event_id=str(event_id),
+                event_type=event_type,
+                event_version=event_version,
+                payload=request.data,
+            )
+            return Response(res, status=status.HTTP_200_OK)
+        except Exception as e:
+            logger.error("Error processing SchoFee webhook: %s", e, exc_info=True)
+            return Response({"success": False, "message": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
