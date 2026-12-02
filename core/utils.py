@@ -412,6 +412,8 @@ def _get_sender() -> WhatsAppSender:
             phone_number_id=settings.WHATSAPP_PHONE_NUMBER_ID,
             access_token=settings.WHATSAPP_ACCESS_TOKEN,
             base_url=getattr(settings, 'WHATSAPP_API_BASE_URL', 'https://graph.facebook.com'),
+            app_secret=getattr(settings, 'WHATSAPP_APP_SECRET', ''),
+            appsecret_proof=getattr(settings, 'WHATSAPP_APPSECRET_PROOF', ''),
         )
         _sender_instance = WhatsAppSender(config)
     return _sender_instance

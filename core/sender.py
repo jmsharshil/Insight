@@ -167,6 +167,8 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from core.whatsapp_auth import appsecret_proof_params
+
 logger = logging.getLogger("whatsapp_sender")
 logger.addHandler(logging.NullHandler())
 
@@ -205,6 +207,8 @@ class WhatsAppConfig:
     timeout: int = 15
     max_retries: int = 3
     backoff_factor: float = 0.5
+    app_secret: str = ""
+    appsecret_proof: str = ""
 
 
 class WhatsAppSender:
@@ -235,11 +239,19 @@ class WhatsAppSender:
 
     # ---------- core transport ----------
 
+    def _request_params(self) -> Dict[str, str]:
+        return appsecret_proof_params(
+            self.config.access_token,
+            self.config.app_secret,
+            self.config.appsecret_proof,
+        )
+
     def _post(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         try:
             resp = self.session.post(
                 self.url, json=payload, timeout=self.config.timeout,
                 headers={"Content-Type": "application/json"},
+                params=self._request_params(),
             )
         except requests.exceptions.RequestException as exc:
             logger.error("WhatsApp request failed: %s", exc)
@@ -379,7 +391,10 @@ class WhatsAppSender:
         with open(file_path, "rb") as f:
             files = {"file": (file_path, f, mime_type)}
             data = {"messaging_product": "whatsapp", "type": mime_type}
-            resp = self.session.post(self.media_url, files=files, data=data, timeout=self.config.timeout)
+            resp = self.session.post(
+                self.media_url, files=files, data=data, timeout=self.config.timeout,
+                params=self._request_params(),
+            )
         if resp.status_code >= 400:
             self._raise_for_error(resp)
         return resp.json()["id"]
