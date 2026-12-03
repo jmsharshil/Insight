@@ -1335,7 +1335,9 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
     def _is_non_working_day(target_dt):
         if target_dt in public_holiday_dates:
             return True
-        return fac_user.is_day_off(target_dt) if has_custom_sched else (target_dt.weekday() >= 5)
+        if hasattr(fac_user, 'is_day_off'):
+            return fac_user.is_day_off(target_dt)
+        return target_dt.weekday() == 6
 
     for l in approved_leaves:
         overlap_start = max(l.from_date, month_start)
@@ -2037,7 +2039,9 @@ def preview_payslip_for_faculty(faculty_profile, month, year):
     def _is_non_working_day(target_dt):
         if target_dt in public_holiday_dates:
             return True
-        return fac_user.is_day_off(target_dt) if has_custom_sched else (target_dt.weekday() >= 5)
+        if hasattr(fac_user, 'is_day_off'):
+            return fac_user.is_day_off(target_dt)
+        return target_dt.weekday() == 6
 
     for l in approved_leaves:
         overlap_start = max(l.from_date, month_start)
@@ -2763,7 +2767,9 @@ def compute_payslip_for_user(user, month, year, payroll_run):
     def _is_non_working_day(target_dt):
         if target_dt in public_holiday_dates:
             return True
-        return user.is_day_off(target_dt) if has_custom_sched else (target_dt.weekday() >= 5)
+        if hasattr(user, 'is_day_off'):
+            return user.is_day_off(target_dt)
+        return target_dt.weekday() == 6
 
     # 1. Working days in month (excluding scheduled off days and public holidays)
     working_days = sum(
@@ -2782,6 +2788,45 @@ def compute_payslip_for_user(user, month, year, payroll_run):
     basic_salary = user.salary if user.employment_type == 'full_time' else Decimal(0)
 
     # 3. Attendance-based hours (from EmployeeAttendanceRecord)
+    # Normalize any stale past-date 'checkout_pending' records (e.g. a past selfie check-in
+    # approved later with no checkout) using the EOD missing-checkout rule:
+    # half_day (or absent if a half-day leave was applied for that date).
+    today_local = timezone.localtime(timezone.now()).date()
+    stale_pending_qs = EmployeeAttendanceRecord.objects.filter(
+        user=user,
+        date__year=year,
+        date__month=month,
+        date__lt=today_local,
+        status='checkout_pending',
+        checked_in_at__isnull=False,
+        checked_out_at__isnull=True,
+    )
+    stale_pending_dates = list(stale_pending_qs.values_list('date', flat=True).distinct())
+    if stale_pending_dates:
+        hd_leave_dates_for_pending = set()
+        try:
+            hd_leaves = LeaveApplication.objects.filter(
+                applied_by=user,
+                is_half_day=True,
+                status__in=['approved', 'approval_pending'],
+                from_date__lte=max(stale_pending_dates),
+                to_date__gte=min(stale_pending_dates),
+            )
+            for l_obj in hd_leaves:
+                c_dt = l_obj.from_date
+                while c_dt <= l_obj.to_date:
+                    hd_leave_dates_for_pending.add(c_dt)
+                    c_dt += timedelta(days=1)
+        except Exception:
+            pass
+
+        absent_pending_dates = [d for d in stale_pending_dates if d in hd_leave_dates_for_pending]
+        half_day_pending_dates = [d for d in stale_pending_dates if d not in hd_leave_dates_for_pending]
+        if absent_pending_dates:
+            stale_pending_qs.filter(date__in=absent_pending_dates).update(status='absent')
+        if half_day_pending_dates:
+            stale_pending_qs.filter(date__in=half_day_pending_dates).update(status='half_day')
+
     # Exclude Sunday for house_keeping/security per requirement
     qs = EmployeeAttendanceRecord.objects.filter(
         user=user,

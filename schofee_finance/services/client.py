@@ -25,6 +25,7 @@ SECURITY RULES:
 import json
 import logging
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Tuple, Union
 import requests
 from django.conf import settings
@@ -765,13 +766,23 @@ class SchoFeeClient:
             idempotency_key=key,
         )
 
-    def list_student_reports(self, student_id: str) -> Dict[str, Any]:
+    def list_student_reports(
+        self,
+        student_id: str,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         GET /v1/students/{studentId}/reports
         Scope: reports:read
-        Returns: {items: [{reportType, documentId, status, url, ...}]}
+        Requires a fresh Idempotency-Key for each lookup.
+        Returns: {studentID, studentReports: [{name, filePath, reportType}], ...}
         """
-        return self._request("GET", f"students/{student_id}/reports")
+        key = idempotency_key or f"reports-{student_id}-{uuid.uuid4().hex[:12]}"
+        return self._request(
+            "GET",
+            f"students/{student_id}/reports",
+            idempotency_key=key,
+        )
 
     def get_loan_360_detail(self, loan_application_id: str) -> Dict[str, Any]:
         """
