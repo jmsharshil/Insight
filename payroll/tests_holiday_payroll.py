@@ -165,7 +165,7 @@ class HolidayPayrollAndRegenerationTests(TestCase):
         return [
             date(self.year, month, d)
             for d in range(1, num_days + 1)
-            if calendar.weekday(self.year, month, d) < 5
+            if calendar.weekday(self.year, month, d) < 6
         ]
 
     def _mark_staff_attendance(self, user, branch, att_date, status_val="present"):
@@ -474,7 +474,7 @@ class HolidayPayrollAndRegenerationTests(TestCase):
         dec_weekdays = [
             date(dec_year, 12, d)
             for d in range(1, 32)
-            if calendar.weekday(dec_year, 12, d) < 5
+            if calendar.weekday(dec_year, 12, d) < 6
         ]
         christmas = date(dec_year, 12, 25)
         self.assertIn(christmas, dec_weekdays)
@@ -544,4 +544,147 @@ class HolidayPayrollAndRegenerationTests(TestCase):
                 format="json",
             )
             self.assertEqual(resp_feb.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_saturday_without_weekly_schedule_counts_as_absent_in_payroll(self):
+        """
+        Regression test for Friday 27 Nov + Saturday 28 Nov:
+        - When user has NO weekly_schedule configured, both Attendance and Payroll
+          treat Mon-Sat as working days (Sunday only is off).
+        - Missing Friday (27 Nov) AND Saturday (28 Nov) produces 2 absent days
+          in payroll (both dates in deduction_note & per_day_deduction_log).
+        - If a user DOES configure weekly_schedule with saturday is_off=True,
+          Saturday remains an off day with zero deduction.
+        """
+        working_days = self._weekdays_in_month(11)
+        fri_27 = date(self.year, 11, 27)
+        sat_28 = date(self.year, 11, 28)
+        self.assertIn(fri_27, working_days)
+        self.assertIn(sat_28, working_days)
+
+        for d in working_days:
+            if d in (fri_27, sat_28):
+                self._mark_staff_attendance(self.staff, self.branch, d, "absent")
+            else:
+                self._mark_staff_attendance(self.staff, self.branch, d, "present")
+
+        nov_run = PayrollRun.objects.create(
+            branch=self.branch,
+            month=11,
+            year=self.year,
+            status="draft",
+            generated_by=self.super_admin,
+        )
+
+        # User with NO weekly_schedule -> both 27 Nov (Fri) and 28 Nov (Sat) deducted
+        ps = compute_payslip_for_user(self.staff, 11, self.year, nov_run)
+        self.assertEqual(ps.absence_deductions, Decimal("2000.00"))
+        self.assertIn(fri_27.strftime('%Y-%m-%d'), ps.deduction_note)
+        self.assertIn(sat_28.strftime('%Y-%m-%d'), ps.deduction_note)
+
+        # User WITH weekly_schedule marking Saturday off -> only 27 Nov (Fri) deducted
+        self.staff.weekly_schedule = {
+            "saturday": {"is_off": True, "saturday_rule": "off"},
+            "sunday": {"is_off": True},
+        }
+        self.staff.save(update_fields=['weekly_schedule'])
+
+        ps_sat_off = compute_payslip_for_user(self.staff, 11, self.year, nov_run)
+        self.assertEqual(ps_sat_off.absence_deductions, Decimal("1000.00"))
+        self.assertIn(fri_27.strftime('%Y-%m-%d'), ps_sat_off.deduction_note)
+        self.assertNotIn(sat_28.strftime('%Y-%m-%d'), ps_sat_off.deduction_note)
+
+    @patch('chat.notifications.send_whatsapp_text')
+    @patch('chat.notifications.send_system_notification')
+    def test_past_selfie_checkin_approval_without_checkout_counts_as_half_day_in_payroll(self, _m1, _m2):
+        """
+        Regression test for past selfie check-in approved later without checkout:
+        1. Approving a past-date check_in (e.g. 27 Nov) creates status='half_day' (not 'checkout_pending').
+        2. Any already-approved past-date record stuck in 'checkout_pending' (e.g. 28 Nov)
+           is normalized to 'half_day' when regenerating payroll.
+        3. Both 27 Nov and 28 Nov deduct 0.5 day each (total 1.0 day = ₹1000, not ₹2000)
+           and appear as '(Half Day - Missing Checkout)' in deduction_note.
+        """
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from leads.models import SalesActivityPhoto, SalesAttendanceApproval, SalesDailyActivity
+        from leads.utils import apply_sales_attendance_approval
+
+        working_days = self._weekdays_in_month(11)
+        fri_27 = date(self.year, 11, 27)
+        sat_28 = date(self.year, 11, 28)
+
+        for d in working_days:
+            if d in (fri_27, sat_28):
+                self._mark_staff_attendance(self.staff, self.branch, d, "absent")
+            else:
+                self._mark_staff_attendance(self.staff, self.branch, d, "present")
+
+        nov_run = PayrollRun.objects.create(
+            branch=self.branch,
+            month=11,
+            year=self.year,
+            status="draft",
+            generated_by=self.super_admin,
+        )
+
+        # Before approval: both 27 Nov and 28 Nov are full-day absent (₹2000)
+        ps_before = compute_payslip_for_user(self.staff, 11, self.year, nov_run)
+        self.assertEqual(ps_before.absence_deductions, Decimal("2000.00"))
+
+        # Case 1: Past selfie check-in on 27 Nov approved via apply_sales_attendance_approval
+        captured_27 = timezone.make_aware(datetime.combine(fri_27, time(9, 30)))
+        activity_27 = SalesDailyActivity.objects.create(
+            user=self.staff,
+            activity_date=fri_27,
+            name="Field Visit 27 Nov",
+        )
+        photo_27 = SalesActivityPhoto.objects.create(
+            activity=activity_27,
+            photo_type="start_selfie",
+            photo=SimpleUploadedFile("selfie27.jpg", b"img", content_type="image/jpeg"),
+            latitude=Decimal("23.022500"),
+            longitude=Decimal("72.571400"),
+            captured_at=captured_27,
+        )
+        approval_27 = SalesAttendanceApproval.objects.create(
+            user=self.staff,
+            activity=activity_27,
+            photo=photo_27,
+            approval_type="check_in",
+            date=fri_27,
+            captured_at=captured_27,
+            status="pending",
+        )
+        ok, _ = apply_sales_attendance_approval(approval_27, self.super_admin)
+        self.assertTrue(ok)
+        rec_27 = EmployeeAttendanceRecord.objects.get(user=self.staff, date=fri_27)
+        self.assertEqual(rec_27.status, "half_day")
+
+        # Case 2: Already-approved past selfie check-in on 28 Nov left stuck in 'checkout_pending'
+        EmployeeAttendanceRecord.objects.filter(user=self.staff, date=sat_28).delete()
+        EmployeeAttendanceRecord.objects.create(
+            user=self.staff,
+            branch=self.branch,
+            date=sat_28,
+            checked_in_at=timezone.make_aware(datetime.combine(sat_28, time(9, 45))),
+            checked_out_at=None,
+            status="checkout_pending",
+            check_in_method="selfie",
+        )
+
+        # Regenerate November payroll -> both 27 Nov and 28 Nov are now half_day (0.5 + 0.5 = 1.0 day)
+        self.client.force_authenticate(user=self.super_admin)
+        regen_url = reverse('payroll-regenerate', kwargs={'payroll_id': nov_run.id})
+        resp = self.client.post(regen_url, {"force": False}, format="json")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+
+        rec_28 = EmployeeAttendanceRecord.objects.get(user=self.staff, date=sat_28)
+        self.assertEqual(rec_28.status, "half_day")
+
+        ps_after = PaySlip.objects.get(payroll_run=nov_run, user=self.staff, faculty__isnull=True)
+        self.assertEqual(ps_after.absence_deductions, Decimal("1000.00"))
+        self.assertEqual(ps_after.net_salary, Decimal("29000.00"))
+        self.assertIn(f"{fri_27.strftime('%Y-%m-%d')} (Half Day - Missing Checkout)", ps_after.deduction_note)
+        self.assertIn(f"{sat_28.strftime('%Y-%m-%d')} (Half Day - Missing Checkout)", ps_after.deduction_note)
+
+
 

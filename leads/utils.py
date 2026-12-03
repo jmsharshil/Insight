@@ -209,7 +209,10 @@ class LeadService:
             f"{getattr(settings, 'FRONTEND_BASE_URL', 'http://127.0.0.1:5173')}"
             f"/insight/student/admission-form?id={adm_code}"
         )
-        button_url_path = f"insight/student/admission-form?id={adm_code}"
+        # Meta `admission_process` URL button is configured as:
+        # https://<domain>/insight/student/admission-form?id={{1}}
+        # Pass only the dynamic admission reference ID suffix.
+        button_url_path = str(adm_code)
         org_name = (
             getattr(admission.branch.organization, 'name', 'Insight Institute of Professional Studies')
             if getattr(admission, 'branch', None) and getattr(admission.branch, 'organization', None)
@@ -866,20 +869,58 @@ def apply_sales_attendance_approval(approval, approver):
     ).delete()
 
     if approval.approval_type == 'check_in':
-        rec, _ = EmployeeAttendanceRecord.objects.update_or_create(
-            user=approval.user,
-            date=approval.date,
-            defaults={
-                'branch_id': bid,
-                'status': 'checkout_pending',
-                'checked_in_at': approval.captured_at,
-                'latitude': approval.latitude,
-                'longitude': approval.longitude,
-                'location_verified': False,
-                'marked_by': approver,
-                'check_in_method': 'selfie',
-            }
-        )
+        today_local = timezone.localtime(now).date()
+        existing_rec = EmployeeAttendanceRecord.objects.filter(
+            user=approval.user, date=approval.date
+        ).first()
+
+        if existing_rec and existing_rec.checked_out_at:
+            existing_rec.branch_id = existing_rec.branch_id or bid
+            existing_rec.checked_in_at = approval.captured_at
+            existing_rec.latitude = approval.latitude
+            existing_rec.longitude = approval.longitude
+            existing_rec.location_verified = False
+            existing_rec.marked_by = approver
+            existing_rec.check_in_method = 'selfie'
+            existing_rec.status = 'present'
+            existing_rec.save()
+            from attendance.utils import apply_half_day_rule
+            apply_half_day_rule(existing_rec, approval.user, existing_rec.checked_out_at)
+            rec = existing_rec
+        else:
+            # Past-date check-in approved after the day already ended with no checkout:
+            # match EOD rule (half_day for missing checkout, or absent if half-day leave was applied).
+            if approval.date < today_local:
+                has_half_day_leave = False
+                try:
+                    from leave.models import LeaveApplication
+                    has_half_day_leave = LeaveApplication.objects.filter(
+                        applied_by=approval.user,
+                        from_date__lte=approval.date,
+                        to_date__gte=approval.date,
+                        is_half_day=True,
+                        status__in=['approved', 'approval_pending'],
+                    ).exists()
+                except Exception:
+                    pass
+                checkin_status = 'absent' if has_half_day_leave else 'half_day'
+            else:
+                checkin_status = 'checkout_pending'
+
+            rec, _ = EmployeeAttendanceRecord.objects.update_or_create(
+                user=approval.user,
+                date=approval.date,
+                defaults={
+                    'branch_id': bid,
+                    'status': checkin_status,
+                    'checked_in_at': approval.captured_at,
+                    'latitude': approval.latitude,
+                    'longitude': approval.longitude,
+                    'location_verified': False,
+                    'marked_by': approver,
+                    'check_in_method': 'selfie',
+                }
+            )
         approval.attendance_record = rec
         approval.save()
 
