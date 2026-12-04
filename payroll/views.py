@@ -20,6 +20,7 @@ from .utils import (
     compute_payslip_for_faculty, compute_payslip_for_user, EMPLOYEE_ROLES,
     update_bonus_note,
     get_pending_odometer_readings_for_payroll,
+    regenerate_payroll_run,
 )
 
 logger = logging.getLogger(__name__)
@@ -340,6 +341,35 @@ class PayrollListCreateView(APIView):
 
         existing_run = PayrollRun.objects.filter(branch=d['branch_id'], month=d['month'], year=d['year']).first()
         if existing_run:
+            regenerate_raw = request.data.get('regenerate', False)
+            regenerate_requested = str(regenerate_raw).lower() in ('true', '1', 'yes')
+            force_raw = request.data.get('force', False)
+            force_requested = str(force_raw).lower() in ('true', '1', 'yes')
+            user_id_filter = request.data.get('user_id')
+
+            if regenerate_requested:
+                try:
+                    summary = regenerate_payroll_run(
+                        existing_run,
+                        user_id=user_id_filter,
+                        force=force_requested,
+                        sync_holidays=True,
+                    )
+                except ValueError as val_err:
+                    return Response({'success': False, 'message': str(val_err)}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({
+                    'success': True,
+                    'message': 'Payroll regenerated successfully.',
+                    'data': {
+                        'payroll_run_id': summary['payroll_run_id'],
+                        'status': summary['status'],
+                        'total_amount': summary['total_amount'],
+                        'employee_count': summary['employee_count'],
+                        'regenerated_count': summary['regenerated_count'],
+                        'generated_at': existing_run.generated_at,
+                    },
+                }, status=status.HTTP_200_OK)
+
             if existing_run.status == 'draft':
                 # Regenerate payslips for draft — preserve manually adjusted ones
                 _safe_delete_payslips(existing_run.payslips.filter(is_manually_adjusted=False))
@@ -868,6 +898,65 @@ class PayrollDisburseView(APIView):
                 'total_amount': str(pr.total_amount),
             },
         })
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 5.5 POST  /api/v1/payroll/{id}/regenerate/
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class PayrollRegenerateView(APIView):
+    """
+    POST /api/v1/payroll/{id}/regenerate/
+    Regenerates payslips for an already-generated PayrollRun (e.g. after adding a
+    retroactive public holiday for a past month such as November).
+
+    Optional body parameters:
+      - force (bool, default False): Required to regenerate a 'disbursed' run.
+      - user_id (uuid, optional): Regenerate only a single employee's payslip.
+    """
+
+    def post(self, request, payroll_id):
+        role = _user_role(request.user)
+        if role not in PAYROLL_GENERATE_ROLES:
+            return Response({'success': False, 'message': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
+
+        try:
+            qs = PayrollRun.objects.select_related('branch').all()
+            if getattr(request.user, 'organization', None):
+                qs = qs.filter(branch__organization=request.user.organization)
+            pr = qs.get(id=payroll_id)
+        except PayrollRun.DoesNotExist:
+            return Response({'success': False, 'message': 'Not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        if role != 'super_admin' and not has_user_branch_access(request.user, pr.branch_id):
+            return Response({'success': False, 'message': 'Not your branch.'}, status=status.HTTP_403_FORBIDDEN)
+
+        force_raw = request.data.get('force', False)
+        force = str(force_raw).lower() in ('true', '1', 'yes')
+        user_id = request.data.get('user_id')
+
+        if user_id:
+            try:
+                from uuid import UUID
+                UUID(str(user_id))
+            except (TypeError, ValueError):
+                return Response({'success': False, 'message': 'Invalid user_id.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            summary = regenerate_payroll_run(
+                pr,
+                user_id=user_id,
+                force=force,
+                sync_holidays=True,
+            )
+        except ValueError as val_err:
+            return Response({'success': False, 'message': str(val_err)}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response({
+            'success': True,
+            'message': 'Payroll regenerated successfully.',
+            'data': summary,
+        }, status=status.HTTP_200_OK)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

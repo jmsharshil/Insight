@@ -22,6 +22,7 @@ from rest_framework import serializers
 from .models import (
     CourseMapping,
     FinanceApplication,
+    FinanceBankStatement,
     FinanceDocument,
     FinanceParticipant,
 )
@@ -328,8 +329,23 @@ class FinanceStudentDetailSerializer(serializers.ModelSerializer):
         return f"{adm.first_name} {adm.surname or ''}".strip()
 
 
+class FinanceBankStatementSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = FinanceBankStatement
+        fields = [
+            "id",
+            "schofee_document_id",
+            "bank_id",
+            "file_name",
+            "is_validated",
+            "validation_status",
+            "uploaded_at",
+        ]
+
+
 class FinanceApplicationDetailSerializer(serializers.ModelSerializer):
     participants = FinanceParticipantSerializer(many=True, read_only=True)
+    bank_statements = FinanceBankStatementSerializer(many=True, read_only=True)
     admission_code = serializers.CharField(source="admission.admission_code", read_only=True)
     admission_name = serializers.SerializerMethodField()
 
@@ -349,9 +365,28 @@ class FinanceApplicationDetailSerializer(serializers.ModelSerializer):
             "number_of_advance_emi",
             "downpayment_amount",
             "estimated_emi_amount",
+            # Extended flow fields
+            "credit_request_id",
+            "credit_status",
+            "bank_id",
+            "banking_request_id",
+            "banking_status",
+            "evaluation_id",
+            "evaluation_status",
+            "selected_offer_id",
+            "selected_nbfc_id",
+            "processing_fee_status",
+            "processing_fee_amount",
+            "processing_fee_link_id",
+            "processing_fee_url",
+            "submission_id",
+            "submission_status",
+            "submitted_at",
+            "enrolled_at",
             "last_error_code",
             "last_error_message",
             "participants",
+            "bank_statements",
             "created_at",
             "updated_at",
         ]
@@ -368,7 +403,56 @@ class OTPVerifyRequestSerializer(serializers.Serializer):
     verification_id = serializers.CharField(required=False, allow_blank=True)
 
 
-# ── Course Catalog Serializer ────────────────────────────────────────────────
+# ── Credit Report Serializers ────────────────────────────────────────────────
+
+class CreditReportRequestSerializer(serializers.Serializer):
+    participant_id = serializers.CharField(required=False, allow_blank=True, max_length=64)
+
+
+class CreditOTPResendSerializer(serializers.Serializer):
+    request_id = serializers.CharField(required=False, allow_blank=True, max_length=64)
+
+
+class CreditOTPVerifySerializer(serializers.Serializer):
+    otp = serializers.CharField(required=True, max_length=10)
+    request_id = serializers.CharField(required=False, allow_blank=True, max_length=64)
+
+
+# ── Bank Statement & Banking Report Serializers ──────────────────────────────
+
+class BankStatementUploadSerializer(serializers.Serializer):
+    bank_id = serializers.IntegerField(required=True, min_value=1)
+    password = serializers.CharField(required=False, allow_blank=True, max_length=100)
+
+
+class BankStatementValidationSerializer(serializers.Serializer):
+    bank_id = serializers.IntegerField(required=False, min_value=1)
+    document_ids = serializers.ListField(
+        child=serializers.CharField(max_length=64),
+        required=False,
+    )
+
+
+class BankingReportRequestSerializer(serializers.Serializer):
+    bank_id = serializers.IntegerField(required=False, min_value=1)
+    document_ids = serializers.ListField(
+        child=serializers.CharField(max_length=64),
+        required=False,
+    )
+
+
+# ── Offer & Submission Serializers ───────────────────────────────────────────
+
+class OfferSubmitSerializer(serializers.Serializer):
+    offer_id = serializers.CharField(required=True, max_length=64)
+
+
+# ── Course & Bank Catalog Serializers ────────────────────────────────────────
+
+class SupportedBankSerializer(serializers.Serializer):
+    institutionID = serializers.IntegerField()
+    displayName = serializers.CharField()
+
 
 class CourseMappingSerializer(serializers.ModelSerializer):
     class Meta:

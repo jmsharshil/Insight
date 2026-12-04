@@ -440,7 +440,13 @@ def auto_mark_sales_attendance(target_date=None):
                 req_mins = int(Decimal(str(user.working_hours)) * 60)
             shortfall = max(0, req_mins - duration_mins)
 
-        attendance_status = 'present' if checkout_time else 'checkout_pending'
+        today_local = timezone.localtime(timezone.now()).date()
+        if checkout_time:
+            attendance_status = 'present'
+        elif date < today_local:
+            attendance_status = 'half_day'
+        else:
+            attendance_status = 'checkout_pending'
 
         try:
             rec = EmployeeAttendanceRecord.objects.create(
