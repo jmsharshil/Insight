@@ -424,26 +424,10 @@ def _setup_payment_bank_and_notify(admission):
 
     assigned_bank = getattr(admission, 'bank_account', None)
     if not assigned_bank:
-        eligible_banks = select_bank_accounts_for_payment(
-            amount_to_pay,
-            require_razorpay_linked_account=is_online_choice,
-        )
+        eligible_banks = select_bank_accounts_for_payment(amount_to_pay)
         if not eligible_banks:
-            if is_online_choice:
-                eligible_banks = list(
-                    BankAccount.objects.filter(
-                        is_active=True,
-                        razorpay_account_id__startswith='acc_',
-                    )
-                )
-            else:
-                eligible_banks = list(BankAccount.objects.filter(is_active=True))
+            eligible_banks = list(BankAccount.objects.filter(is_active=True))
         if not eligible_banks:
-            if is_online_choice:
-                raise RazorpayRouteAccountConfigurationError(
-                    'No active bank account is configured with a Razorpay Route linked-account ID '
-                    '(acc_...). Configure the linked-account ID before creating an online payment link.'
-                )
             logger.warning(f"No active bank accounts for admission {admission.id}")
             assigned_bank = None
         else:
@@ -454,15 +438,7 @@ def _setup_payment_bank_and_notify(admission):
             admission.status = 'payment_pending'
             admission.save(update_fields=['status', 'updated_at'])
 
-    if is_online_choice and (
-        not assigned_bank
-        or not assigned_bank.is_active
-        or not (assigned_bank.razorpay_account_id or '').startswith('acc_')
-    ):
-        raise RazorpayRouteAccountConfigurationError(
-            'The selected bank account is not configured with an active Razorpay Route linked-account ID '
-            '(acc_...). Update the bank account before creating an online payment link.'
-        )
+    # TEMP: Razorpay Route linked-account validation is disabled for payment-link testing.
 
     if not AdmissionStatusHistory.objects.filter(admission=admission, status='payment_pending').exists():
         AdmissionStatusHistory.objects.create(

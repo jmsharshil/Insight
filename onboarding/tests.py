@@ -709,11 +709,8 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
         mock_whatsapp.assert_called_once()
         self.assertEqual(mock_whatsapp.call_args.kwargs['template_name'], 'razorpay_link')
 
-    def test_online_payment_setup_rejects_bank_without_route_linked_account(self):
-        from onboarding.views import (
-            RazorpayRouteAccountConfigurationError,
-            _setup_payment_bank_and_notify,
-        )
+    def test_online_payment_setup_allows_bank_without_route_linked_account(self):
+        from onboarding.views import _setup_payment_bank_and_notify
 
         unlinked_bank = BankAccount.objects.create(
             name='Unlinked Test Bank',
@@ -722,20 +719,34 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
             ifsc_code='TEST0008888',
             is_active=True,
         )
+        self.bank.is_active = False
+        self.bank.save(update_fields=['is_active'])
         admission = _make_admission(
             email='missing_route_account@example.com',
             fee_structure=self.fee_structure,
             payment_type='full_payment',
             payment_choice='online',
             status='form_pending',
-            bank_account=unlinked_bank,
         )
 
-        with patch('fees.razorpay_service.create_payment_link') as mock_create_link:
-            with self.assertRaises(RazorpayRouteAccountConfigurationError):
-                _setup_payment_bank_and_notify(admission)
+        with (
+            patch('fees.utils.select_bank_accounts_for_payment', return_value=[]),
+            patch(
+                'fees.razorpay_service.create_payment_link',
+                return_value={
+                    'success': True,
+                    'data': {'short_url': 'https://razorpay.test/unlinked', 'id': 'plink_unlinked'},
+                },
+            ) as mock_create_link,
+            patch('core.sender.send_email'),
+            patch('chat.notifications.send_whatsapp_with_fallback'),
+        ):
+            _setup_payment_bank_and_notify(admission)
 
-        mock_create_link.assert_not_called()
+        mock_create_link.assert_called_once()
+        admission.refresh_from_db()
+        self.assertEqual(admission.razorpay_payment_link, 'https://razorpay.test/unlinked')
+        self.assertEqual(admission.bank_account, unlinked_bank)
 
     def test_full_payment_link_uses_fee_structure_total_amount(self):
         from onboarding.views import _setup_payment_bank_and_notify
