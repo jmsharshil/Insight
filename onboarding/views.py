@@ -27,6 +27,10 @@ from .utils import (
 logger = logging.getLogger(__name__)
 
 
+class RazorpayRouteAccountConfigurationError(ValueError):
+    """Raised when an online admission has no configured Razorpay Route destination."""
+
+
 def get_combo_future_attempt(admission):
     """Return the future CS Executive (attempt, year) for a CSEET combo."""
     from batches.services import get_combo_future_attempt as _get
@@ -411,12 +415,35 @@ def _setup_payment_bank_and_notify(admission):
             )
             _cancel_admission_payment_link(admission)
 
+    payment_choice = (admission.payment_choice or '').lower()
+    is_online_choice = (
+        payment_choice == 'online'
+        if payment_choice
+        else admission.payment_type != 'finance'
+    )
+
     assigned_bank = getattr(admission, 'bank_account', None)
     if not assigned_bank:
-        eligible_banks = select_bank_accounts_for_payment(amount_to_pay)
+        eligible_banks = select_bank_accounts_for_payment(
+            amount_to_pay,
+            require_razorpay_linked_account=is_online_choice,
+        )
         if not eligible_banks:
-            eligible_banks = list(BankAccount.objects.filter(is_active=True))
+            if is_online_choice:
+                eligible_banks = list(
+                    BankAccount.objects.filter(
+                        is_active=True,
+                        razorpay_account_id__startswith='acc_',
+                    )
+                )
+            else:
+                eligible_banks = list(BankAccount.objects.filter(is_active=True))
         if not eligible_banks:
+            if is_online_choice:
+                raise RazorpayRouteAccountConfigurationError(
+                    'No active bank account is configured with a Razorpay Route linked-account ID '
+                    '(acc_...). Configure the linked-account ID before creating an online payment link.'
+                )
             logger.warning(f"No active bank accounts for admission {admission.id}")
             assigned_bank = None
         else:
@@ -426,6 +453,16 @@ def _setup_payment_bank_and_notify(admission):
         if admission.status == 'form_pending':
             admission.status = 'payment_pending'
             admission.save(update_fields=['status', 'updated_at'])
+
+    if is_online_choice and (
+        not assigned_bank
+        or not assigned_bank.is_active
+        or not (assigned_bank.razorpay_account_id or '').startswith('acc_')
+    ):
+        raise RazorpayRouteAccountConfigurationError(
+            'The selected bank account is not configured with an active Razorpay Route linked-account ID '
+            '(acc_...). Update the bank account before creating an online payment link.'
+        )
 
     if not AdmissionStatusHistory.objects.filter(admission=admission, status='payment_pending').exists():
         AdmissionStatusHistory.objects.create(
@@ -456,16 +493,7 @@ def _setup_payment_bank_and_notify(admission):
     # Determine whether payment is online or offline:
     # If user selected 'cash' or 'cheque', do NOT generate Razorpay link.
     # If payment_choice is not set, default to online unless payment_type == 'finance'.
-    is_online_choice = True
-    if admission.payment_choice:
-        if admission.payment_choice.lower() in ('cash', 'cheque', 'check'):
-            is_online_choice = False
-        else:
-            is_online_choice = (admission.payment_choice.lower() == 'online')
-    elif admission.payment_type == 'finance':
-        is_online_choice = False
-    else:
-        is_online_choice = True
+    if not admission.payment_choice and admission.payment_type != 'finance':
         admission.payment_choice = 'online'
         admission.save(update_fields=['payment_choice', 'updated_at'])
 
@@ -1207,7 +1235,14 @@ class AdmissionDetailView(APIView):
                     {'success': False, 'message': amount_error},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-            _setup_payment_bank_and_notify(admission)
+            try:
+                _setup_payment_bank_and_notify(admission)
+            except RazorpayRouteAccountConfigurationError as e:
+                logger.error(f"AdmissionDetailView: Razorpay Route configuration error for {admission.id}: {e}")
+                return Response(
+                    {'success': False, 'message': str(e)},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
 
         try:
             from .utils import sync_admission_payment
@@ -1390,6 +1425,12 @@ class AdmissionUpdateView(APIView):
                         status=status.HTTP_400_BAD_REQUEST,
                     )
                 _setup_payment_bank_and_notify(admission)
+        except RazorpayRouteAccountConfigurationError as e:
+            logger.error(f"AdmissionUpdateView: Razorpay Route configuration error for {admission.id}: {e}")
+            return Response(
+                {'success': False, 'message': str(e)},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
         except Exception as e:
             logger.error(f"Error recalculating payment_amount in AdmissionUpdateView.patch: {e}")
 
@@ -2141,6 +2182,12 @@ class AdmissionPaymentSetupView(APIView):
         # ── Bank assignment + Razorpay link + WhatsApp ────────────────────────
         try:
             _setup_payment_bank_and_notify(admission)
+        except RazorpayRouteAccountConfigurationError as e:
+            logger.error(f'AdmissionPaymentSetupView: Razorpay Route configuration error for {admission_id}: {e}')
+            return Response(
+                {'success': False, 'message': str(e)},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
         except Exception as e:
             logger.error(f'AdmissionPaymentSetupView: payment setup error for {admission_id}: {e}')
 

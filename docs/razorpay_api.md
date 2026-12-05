@@ -45,6 +45,15 @@ RAZORPAY_WEBHOOK_SECRET=your_webhook_secret
 
 > If `RAZORPAY_KEY_ID` is empty, all service functions return `{ "success": false, "error": "Razorpay is not configured on this server." }`.
 
+### Route transfers for admission payments
+
+Admission payment links are created under the configured master Razorpay account. After Razorpay confirms a captured payment, the webhook sends a Route transfer to the linked account ID stored on the admission's selected `BankAccount.razorpay_account_id`.
+
+- Configure each destination in the BankAccount admin with its Razorpay Route linked-account ID (`acc_...`). A MID, bank account number, or fund-account ID is not a Route linked-account ID.
+- Online admission selection shuffles only active bank accounts with a Route linked-account ID, applying the existing payment-threshold check. If none are available, setup returns an error instead of silently creating a link that remains only with the master account.
+- The master account receives/captures the payment first; the linked account receives a Route transfer afterward. Final settlement to the linked account's bank depends on Razorpay's account configuration and settlement schedule.
+- For a sandbox verification, use sandbox master credentials and sandbox linked-account IDs, make a small test payment, then confirm the transfer destination and amount in the Razorpay dashboard/API. A local automated test only verifies that the app submits the selected `acc_...` and amount to the Route transfer endpoint; it does not prove a live settlement.
+
 ---
 
 ## Payment Links

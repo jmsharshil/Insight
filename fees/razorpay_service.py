@@ -569,11 +569,15 @@ def transfer_payment_to_linked_account(payment_id: str, amount_in_inr: float, li
     """
     Transfers funds from the primary Razorpay account to a specific Linked Account using Razorpay Route.
     """
+    if not (linked_account_id or '').strip().startswith('acc_'):
+        logger.error("[Razorpay Route] Invalid linked-account ID; expected an acc_... ID.")
+        return False
+
     payload = {
         "transfers": [
             {
                 "account": linked_account_id,
-                "amount": int(amount_in_inr * 100),  # amount in paise
+                "amount": int(Decimal(str(amount_in_inr)) * 100),
                 "currency": "INR"
             }
         ]

@@ -5,6 +5,36 @@ from rest_framework.test import APIRequestFactory, force_authenticate
 from auth_user.models import Organization, User
 from leads.models import Lead, SalesDailyPlan
 from leads.views import LeadListView, SalesDailyPlanDetailView, SalesDailyPlanView
+from leads.models import Lead
+from leads.serializers import InquirySerializer
+from leads.views import LeadListView
+
+
+class InquiryQualificationOptionalTests(TestCase):
+    def test_inquiry_can_be_submitted_without_qualification(self):
+        serializer = InquirySerializer(data={
+            'form_type': 'inquiry',
+            'first_name': 'Prospective Student',
+            'surname': 'Example',
+            'father_name': 'Parent Example',
+            'phone_student': '9876543210',
+            'phone_father': '9876543211',
+            'course': 'cseet',
+            'group_module': 'full',
+            'batch_attempt': 'june',
+            'street': '123 Main Street',
+            'city': 'Ahmedabad',
+            'state': 'Gujarat',
+            'reference': 'google',
+            'consent': True,
+            'inquiry_date': '2026-06-01',
+            'tenth_school': 'Example School',
+            'tenth_percentage': '80.00',
+            'tenth_percentile': '85.00',
+        })
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        self.assertNotIn('qualification', serializer.validated_data)
 
 
 class BranchlessContactLeadVisibilityTests(TestCase):

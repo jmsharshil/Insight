@@ -10,6 +10,8 @@ from datetime import date, timedelta
 
 import json
 
+from unittest.mock import patch
+
 from onboarding.models import Admission
 from students.utils import StudentService
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -33,7 +35,83 @@ from batches.models import Course, Batch, CourseLevel
 from auth_user.models import User
 
 
+class RazorpayRouteBankSelectionTests(TestCase):
+    def test_razorpay_selection_excludes_banks_without_linked_account_ids(self):
+        from .utils import select_bank_accounts_for_payment
 
+        linked_banks = [
+            BankAccount.objects.create(
+                name=f'Route Bank {index}',
+                bank_name='Route Bank',
+                account_number=f'11111111{index}',
+                ifsc_code=f'ROUTE00000{index}',
+                razorpay_account_id=f'acc_test_route_{index}',
+            )
+            for index in range(1, 4)
+        ]
+        BankAccount.objects.create(
+            name='Unlinked Bank',
+            bank_name='Unlinked Bank',
+            account_number='222222222',
+            ifsc_code='UNLINK00001',
+        )
+
+        selected = select_bank_accounts_for_payment(
+            Decimal('100'),
+            require_razorpay_linked_account=True,
+        )
+
+        self.assertEqual(
+            {bank.id for bank in selected},
+            {bank.id for bank in linked_banks},
+        )
+
+    @patch('fees.razorpay_service.http_requests.post')
+    def test_route_transfers_target_each_selected_linked_account(self, mock_post):
+        from fees.razorpay_service import transfer_payment_to_linked_account
+
+        mock_post.return_value.status_code = 200
+        account_ids = [f'acc_test_route_{index}' for index in range(1, 4)]
+
+        for account_id in account_ids:
+            result = transfer_payment_to_linked_account(
+                'pay_test_payment',
+                Decimal('125.50'),
+                account_id,
+            )
+            self.assertTrue(result)
+
+        self.assertEqual(mock_post.call_count, len(account_ids))
+        self.assertEqual(
+            {
+                call.kwargs['json']['transfers'][0]['account']
+                for call in mock_post.call_args_list
+            },
+            set(account_ids),
+        )
+        for call in mock_post.call_args_list:
+            args, kwargs = call
+            self.assertEqual(
+                args[0],
+                'https://api.razorpay.com/v1/payments/pay_test_payment/transfers',
+            )
+            self.assertEqual(
+                kwargs['json']['transfers'][0]['amount'],
+                12550,
+            )
+
+    @patch('fees.razorpay_service.http_requests.post')
+    def test_route_transfer_rejects_merchant_id_instead_of_linked_account_id(self, mock_post):
+        from fees.razorpay_service import transfer_payment_to_linked_account
+
+        result = transfer_payment_to_linked_account(
+            'pay_test_payment',
+            Decimal('100'),
+            'merchant_mid',
+        )
+
+        self.assertFalse(result)
+        mock_post.assert_not_called()
 
 
 class FeeStructureModelTest(TestCase):

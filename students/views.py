@@ -6,6 +6,7 @@ import logging
 from core.pagination import paginate_queryset
 
 from django.db.models import Q
+from django.db import transaction
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -20,7 +21,7 @@ from .serializers import (
     StudentUpdateSerializer, StudentStatusUpdateSerializer, BatchAllocateSerializer,
     DocumentUploadSerializer, InventoryIssueCreateSerializer, InventoryIssueReadSerializer,
     QRIdentitySerializer, CourseUpgradeInitiateSerializer, CourseUpgradeCompleteSerializer,
-    CourseUpgradeReadSerializer, CourseUpgradeCancelSerializer,
+    CourseUpgradeReadSerializer, CourseUpgradeCancelSerializer, AdmissionAcademicUpdateSerializer,
 )
 from .utils import StudentService
 
@@ -32,12 +33,17 @@ logger = logging.getLogger(__name__)
 def _get_student(request, student_id):
     try:
         queryset = Student.objects.select_related(
-            'branch', 'assigned_counsellor', 'user', 'admission', 'id_card',
+            'branch', 'assigned_counsellor', 'user', 'admission',
+            'admission__branch', 'admission__assigned_counsellor',
+            'admission__fee_structure', 'admission__bank_account', 'id_card',
         ).prefetch_related(
             'parent_links__parent',
             'batch_history',
             'inventory_issues',
             'status_history',
+            'student_fees__fee_structure',
+            'student_fees__payments',
+            'student_fees__installment_plans__items',
         )
         if getattr(request.user, 'organization', None):
             queryset = queryset.filter(branch__organization=request.user.organization)
@@ -122,13 +128,37 @@ class StudentDetailView(APIView):
         if not student:
             return _not_found(student_id)
 
-        serializer = StudentUpdateSerializer(student, data=request.data, partial=True)
-        if not serializer.is_valid():
+        student_data = request.data.copy()
+        has_admission_update = 'admission' in student_data
+        admission_data = student_data.pop('admission', None)
+
+        student_serializer = StudentUpdateSerializer(student, data=student_data, partial=True)
+        admission_serializer = None
+        if has_admission_update:
+            admission_serializer = AdmissionAcademicUpdateSerializer(
+                student.admission,
+                data=admission_data,
+                partial=True,
+            )
+
+        student_is_valid = student_serializer.is_valid()
+        admission_is_valid = (
+            admission_serializer.is_valid() if admission_serializer is not None else True
+        )
+        if not student_is_valid or not admission_is_valid:
+            errors = {}
+            if not student_is_valid:
+                errors.update(student_serializer.errors)
+            if not admission_is_valid:
+                errors['admission'] = admission_serializer.errors
             return Response(
-                {'success': False, 'message': 'Validation failed.', 'errors': serializer.errors},
+                {'success': False, 'message': 'Validation failed.', 'errors': errors},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        serializer.save()
+        with transaction.atomic():
+            student_serializer.save()
+            if admission_serializer is not None:
+                admission_serializer.save()
         return Response(
             {
                 'success': True,

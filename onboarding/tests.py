@@ -338,6 +338,7 @@ class AdmissionFeeStructureSelectionTest(TestCase):
             bank_name='Test Bank',
             account_number='123456789',
             ifsc_code='TEST0000001',
+            razorpay_account_id='acc_test_token',
         )
 
         with (
@@ -593,6 +594,7 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
             bank_name='Test Bank',
             account_number='999988887777',
             ifsc_code='TEST0009999',
+            razorpay_account_id='acc_test_destination',
             is_active=True,
         )
         self.fee_structure = FeeStructure.objects.create(
@@ -669,6 +671,34 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
         self.assertEqual(history[0]['razorpay_payment_link'], 'https://razorpay.test/plink_123')
         mock_whatsapp.assert_called_once()
         self.assertEqual(mock_whatsapp.call_args.kwargs['template_name'], 'razorpay_link')
+
+    def test_online_payment_setup_rejects_bank_without_route_linked_account(self):
+        from onboarding.views import (
+            RazorpayRouteAccountConfigurationError,
+            _setup_payment_bank_and_notify,
+        )
+
+        unlinked_bank = BankAccount.objects.create(
+            name='Unlinked Test Bank',
+            bank_name='Test Bank',
+            account_number='888877776666',
+            ifsc_code='TEST0008888',
+            is_active=True,
+        )
+        admission = _make_admission(
+            email='missing_route_account@example.com',
+            fee_structure=self.fee_structure,
+            payment_type='full_payment',
+            payment_choice='online',
+            status='form_pending',
+            bank_account=unlinked_bank,
+        )
+
+        with patch('fees.razorpay_service.create_payment_link') as mock_create_link:
+            with self.assertRaises(RazorpayRouteAccountConfigurationError):
+                _setup_payment_bank_and_notify(admission)
+
+        mock_create_link.assert_not_called()
 
     def test_full_payment_link_uses_fee_structure_total_amount(self):
         from onboarding.views import _setup_payment_bank_and_notify
@@ -997,6 +1027,7 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
             payment_type='full_payment',
             payment_choice='online',
             status='enrolled',
+            bank_account=self.bank,
         )
         payload = {
             'event': 'payment_link.paid',
@@ -1019,13 +1050,18 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
             patch('onboarding.utils.send_parent_login_credentials'),
             patch('fees.services.send_payment_receipt'),
             patch('fees.razorpay_service.send_admission_payment_notification'),
-            patch('fees.razorpay_service.transfer_payment_to_linked_account'),
+            patch('fees.razorpay_service.transfer_payment_to_linked_account') as mock_transfer,
         ):
-            first_result = process_payment_link_paid_event(payload)
-            retry_result = process_payment_link_paid_event(payload)
+            first_result = process_payment_link_paid_event(payload, async_dispatch=False)
+            retry_result = process_payment_link_paid_event(payload, async_dispatch=False)
 
         self.assertTrue(first_result['success'])
         self.assertTrue(retry_result['success'])
+        mock_transfer.assert_called_once_with(
+            'pay_rzp_recovery',
+            Decimal('40000'),
+            'acc_test_destination',
+        )
         admission.refresh_from_db()
         student = Student.objects.get(admission=admission)
         payment = Payment.objects.get(admission=admission, transaction_ref='pay_rzp_recovery')

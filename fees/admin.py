@@ -58,5 +58,9 @@ class RefundAdmin(admin.ModelAdmin):
 @admin.register(BankAccount)
 class BankAccountAdmin(admin.ModelAdmin):
     list_display = ('id', 'name', 'bank_name', 'account_number', 'ifsc_code', 'branch_name', 'is_active', 'has_limit', 'created_at', 'max_payment_amount', 'credited_amount', 'total_credited_amount', 'remaining_capacity', 'last_reset_at')
+    list_display = (
+        'id', 'name', 'bank_name', 'account_number', 'ifsc_code', 'branch_name',
+        'razorpay_account_id', 'is_active', 'created_at', 'max_payment_amount',
+    )
     search_fields = ('name',)
     list_filter = ('created_at', 'is_active', 'has_limit',)
