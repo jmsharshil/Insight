@@ -124,10 +124,19 @@ class LeaveListCreateView(APIView):
             return Response({'success': False, 'message': 'Validation failed.', 'errors': ser.errors}, status=status.HTTP_400_BAD_REQUEST)
 
         d = ser.validated_data
-        today = timezone.now().date()
+        now = timezone.localtime(timezone.now())
+        today = now.date()
+        is_friday_cutoff_role = (
+            role == 'faculty'
+            or role == 'paper_checker'
+            or (
+                role == 'exam_supervisor'
+                and getattr(request.user, 'employment_type', None) == 'visiting'
+            )
+        )
 
-        # Peak months restriction (April, May, June) for paid/sick leave, except for faculty
-        if role != 'faculty' and d.get('leave_type') in ['paid', 'sick']:
+        # Peak months restriction (April, May, June) for paid leave, except for faculty
+        if role != 'faculty' and d.get('leave_type') == 'paid':
             curr = d['from_date']
             has_restricted = False
             while curr <= d.get('to_date', d['from_date']):
@@ -139,28 +148,26 @@ class LeaveListCreateView(APIView):
             if has_restricted:
                 return Response({
                     'success': False,
-                    'message': 'Paid and Sick leave applications are blocked during April, May, and June for your role. You can only apply for Unpaid/Casual leave.'
+                    'message': 'Paid leave applications are blocked during April, May, and June for your role. You can only apply for Unpaid/Casual leave.'
                 }, status=status.HTTP_400_BAD_REQUEST)
 
-        # Friday 12 PM deadline — only blocks leaves for the strictly NEXT calendar week
-        # (Mon–Sun). Current-week and 2+ week-out leaves are not affected.
-        if role not in ['student', 'parents'] and d['leave_type'] != 'sick':
-            now = timezone.now()
-            today_local = timezone.localtime(now).date()
+        # Friday noon deadline applies only to faculty, visiting exam supervisors,
+        # and paper checkers applying for leave in the next calendar week.
+        if is_friday_cutoff_role and d['leave_type'] != 'sick':
             leave_start = d['from_date']
 
             # Monday of the week the leave falls in
             leave_monday = leave_start - timedelta(days=leave_start.weekday())
 
             # Monday of next calendar week relative to today
-            days_to_next_monday = (7 - today_local.weekday()) % 7 or 7
-            next_monday = today_local + timedelta(days=days_to_next_monday)
+            days_to_next_monday = (7 - today.weekday()) % 7 or 7
+            next_monday = today + timedelta(days=days_to_next_monday)
 
             # Only enforce the Friday 12 PM cutoff for next week's leaves
             if leave_monday == next_monday:
                 prev_friday = leave_monday - timedelta(days=3)
                 deadline = timezone.make_aware(datetime.combine(prev_friday, time(12, 0)))
-                if now > deadline:
+                if now >= deadline:
                     return Response({
                         'success': False,
                         'message': 'Leave applications for the upcoming week must be submitted before 12:00 PM on Friday of the preceding week.'
@@ -205,13 +212,18 @@ class LeaveListCreateView(APIView):
 
         policy = LeavePolicy.objects.filter(branch_id=bid, leave_type=d.get('leave_type'), is_active=True).first() if bid and d.get('leave_type') else None
 
-        # Advance notice check (except sick leave or students)
-        if policy and d['leave_type'] != 'sick' and role not in ['student', 'parents']:
+        # Other staff need at least the configured notice period (3 days by default).
+        if (
+            not is_friday_cutoff_role
+            and role not in ['student', 'parents']
+            and d['leave_type'] != 'sick'
+        ):
             advance = (d['from_date'] - today).days
-            if advance < policy.min_advance_days:
+            min_advance_days = policy.min_advance_days if policy else 3
+            if advance < min_advance_days:
                 return Response({
                     'success': False,
-                    'message': f"Leave must be requested at least {policy.min_advance_days} days in advance.",
+                    'message': f"Leave must be requested at least {min_advance_days} days in advance.",
                 }, status=status.HTTP_400_BAD_REQUEST)
 
         # Calculate total days
@@ -235,11 +247,11 @@ class LeaveListCreateView(APIView):
                 'message': "Maximum 3 days of leave allowed at once for this leave type."
             }, status=status.HTTP_400_BAD_REQUEST)
 
-        # Sick leave > 2 days: require supporting_document (FRD §4.9.1)
-        if d['leave_type'] == 'sick' and total_days > 2 and not d.get('supporting_document'):
+        # Require proof for all sick leave requests, regardless of duration.
+        if d['leave_type'] == 'sick' and not d.get('supporting_document'):
             return Response({
                 'success': False,
-                'message': "Doctor's certificate required for sick leave > 2 days.",
+                'message': "Supporting proof is required for sick leave.",
             }, status=status.HTTP_400_BAD_REQUEST)
 
         # Club leave cap

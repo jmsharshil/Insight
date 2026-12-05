@@ -37,6 +37,11 @@ Check remaining leaves for the logged-in user or a specific user.
 **`POST /api/v1/leave/`**
 Apply for a new leave.
 
+#### Staff Leave Request Timing
+- Faculty, visiting exam supervisors (`exam_supervisor` with `employment_type="visiting"`), and paper checkers must submit requests for the upcoming calendar week before Friday at 12:00 PM Asia/Kolkata time. Sick leave is exempt from this cutoff.
+- Other staff must submit non-sick leave at least three days in advance, or by the branch's configured `min_advance_days` when a leave policy is configured.
+- Sick leave has no advance-notice requirement and must include `supporting_document` for any duration.
+
 **`GET /api/v1/leave/<uuid>/`**
 
 **`POST /api/v1/leave/<uuid>/approve/`**

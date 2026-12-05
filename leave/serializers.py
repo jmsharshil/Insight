@@ -178,7 +178,7 @@ class LeaveApplicationCreateSerializer(serializers.Serializer):
     half_day_session = serializers.CharField(required=False, allow_blank=True, allow_null=True, default='')
     reason = serializers.CharField()
     supporting_document = serializers.FileField(required=False, allow_null=True)
-    # NEW (FRD §4.9.2 + §4.9.1): optional upload, required for sick > 2 days
+    # Supporting proof is required for every sick leave request.
 
     def validate(self, data):
         if 'to_date' not in data:

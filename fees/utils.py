@@ -32,7 +32,7 @@ def get_installment_plan_status(level_or_course, num_installments):
     return 'pending_approval' if num_installments > 4 else 'approved'
 
 
-def select_bank_accounts_for_payment(amount, limit=None):
+def select_bank_accounts_for_payment(amount, limit=None, require_razorpay_linked_account=False):
     """Return a shuffled list of active BankAccount objects whose max_payment_amount
     is either unset (None) or greater than or equal to the total payments received
     in the current financial year plus the given amount.
@@ -40,10 +40,14 @@ def select_bank_accounts_for_payment(amount, limit=None):
     Args:
         amount (Decimal): The payment amount to compare against thresholds.
         limit (int, optional): Maximum number of accounts to return. If None, returns all.
+        require_razorpay_linked_account (bool): Only include accounts configured for
+            Razorpay Route transfers.
     Returns:
         list[BankAccount]: Shuffled list of eligible bank accounts.
     """
     bank_accounts = BankAccount.objects.filter(is_active=True)
+    if require_razorpay_linked_account:
+        bank_accounts = bank_accounts.filter(razorpay_account_id__startswith='acc_')
     eligible_accounts = [acc for acc in bank_accounts if acc.is_under_threshold(amount)]
     random.shuffle(eligible_accounts)
     if limit is not None:

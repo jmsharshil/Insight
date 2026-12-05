@@ -830,7 +830,11 @@ class InquirySerializer(ContactSerializer):
     city         = serializers.CharField(max_length=100)
     state        = serializers.CharField(max_length=100)
     phone_father = serializers.CharField(max_length=15)
-    qualification = serializers.ChoiceField(choices=QUALIFICATION_TYPE_CHOICES)
+    qualification = serializers.ChoiceField(
+        choices=QUALIFICATION_TYPE_CHOICES,
+        required=False,
+        allow_blank=True,
+    )
     reference    = serializers.ChoiceField(choices=REFERENCE_TYPE_CHOICES)
     location     = serializers.CharField(max_length=100, required=False, allow_blank=True, allow_null=True)
     inquiry_date = serializers.DateField()
@@ -887,7 +891,7 @@ class InquirySerializer(ContactSerializer):
                 })
 
 
-        if qualification == 'appearing_12':
+        if not qualification or qualification == 'appearing_12':
             return data
 
         errors = {}

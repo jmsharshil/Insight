@@ -21,8 +21,8 @@ Determines initial `InstallmentPlan` status based on **level name** (CSEET, CS E
 
 **Used in:** `services.create_student_fee()`, `InstallmentPlanCreateView`, FeeStructure creation.
 
-### `select_bank_accounts_for_payment(amount, limit=None)`
-Returns shuffled list of active `BankAccount`s eligible for the payment amount (based on `is_under_threshold()` which checks financial year totals vs `max_payment_amount`).
+### `select_bank_accounts_for_payment(amount, limit=None, require_razorpay_linked_account=False)`
+Returns shuffled list of active `BankAccount`s eligible for the payment amount (based on `is_under_threshold()` which checks financial year totals vs `max_payment_amount`). Online admission payments set `require_razorpay_linked_account=True`, so only accounts configured with a Razorpay Route linked-account ID (`acc_...`) are selected.
 
 ### `update_student_fee_status(student_fee_id)`
 **Central recalculator**. Called after every Payment/Refund.

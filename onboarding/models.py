@@ -1,5 +1,6 @@
 from decimal import Decimal
 from django.db import models
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.conf import settings
 
 
@@ -177,8 +178,26 @@ class Admission(models.Model):
     twelfth_board      = models.CharField(max_length=10, choices=BOARD_TYPE_CHOICES, blank=True, null=True)
     twelfth_school     = models.CharField(max_length=200, blank=True, null=True)
     twelfth_coaching   = models.CharField(max_length=200, blank=True)
-    twelfth_percentage = models.DecimalField(max_digits=5, decimal_places=2, blank=True, null=True)
-    twelfth_percentile = models.DecimalField(max_digits=5, decimal_places=2, blank=True, null=True)
+    twelfth_percentage = models.DecimalField(
+        max_digits=5, decimal_places=2, blank=True, null=True,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
+    twelfth_percentile = models.DecimalField(
+        max_digits=5, decimal_places=2, blank=True, null=True,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
+    cseet_percentage = models.DecimalField(
+        max_digits=5, decimal_places=2, blank=True, null=True,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
+    cs_executive_percentage = models.DecimalField(
+        max_digits=5, decimal_places=2, blank=True, null=True,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
+    cs_professional_percentage = models.DecimalField(
+        max_digits=5, decimal_places=2, blank=True, null=True,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
 
     # ── Graduation ────────────────────────────────────────────────────────────
     grad_university = models.CharField(max_length=200, blank=True)
