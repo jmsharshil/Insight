@@ -32,8 +32,10 @@ def normalize_phone_for_comparison(val):
     if not val:
         return ''
     digits = ''.join(c for c in str(val) if c.isdigit())
-    if len(digits) >= 10:
-        return digits[-10:]
+    if len(digits) == 12 and digits.startswith('91'):
+        return digits[2:]
+    if len(digits) == 11 and digits.startswith('0'):
+        return digits[1:]
     return digits
 
 

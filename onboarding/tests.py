@@ -62,6 +62,43 @@ def _make_admission(fee_structure=None, **overrides):
     return Admission.objects.create(**defaults)
 
 
+class AdmissionPhoneUniquenessTests(TestCase):
+    def test_distinct_numbers_with_matching_last_ten_digits_are_not_duplicates(self):
+        from onboarding.serializers import validate_admission_phone_uniqueness
+
+        validate_admission_phone_uniqueness(
+            '+1 415 555 2671',
+            '4155552671',
+            '9876543210',
+        )
+
+    def test_admission_form_accepts_distinct_numbers_with_matching_last_ten_digits(self):
+        from onboarding.serializers import AdmissionUpdateSerializer
+
+        admission = _make_admission(
+            phone_student='4155552671',
+            phone_father='9876543210',
+        )
+        serializer = AdmissionUpdateSerializer(
+            admission,
+            data={'phone_father': '+1 415 555 2671'},
+            partial=True,
+        )
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+
+    def test_indian_country_and_trunk_prefixes_are_normalized(self):
+        from onboarding.serializers import validate_admission_phone_uniqueness
+        from rest_framework.exceptions import ValidationError
+
+        with self.assertRaises(ValidationError):
+            validate_admission_phone_uniqueness(
+                '9876543210',
+                '+91 98765 43210',
+                '09876543211',
+            )
+
+
 class AdmissionBankAssignmentTest(TestCase):
     def test_existing_bank_assignment_is_preserved(self):
         first_bank = BankAccount.objects.create(
