@@ -307,6 +307,13 @@
             <div class="col"><span class="dotted-line">{{ amount_words }}</span></div>
         </div>
 
+        {% if installment_label %}
+        <div class="row">
+            <div class="col col-label">Installment&nbsp;</div>
+            <div class="col"><span class="dotted-line">{{ installment_label }}</span></div>
+        </div>
+        {% endif %}
+
         <!-- ── Payment Category Checkboxes ── -->
         <div class="checkbox-section">
             <div class="checkbox-row">
@@ -322,7 +329,7 @@
                     </span>
                     <span class="cb-item">
                         <span class="cb-box {% if payment_type == 'installment' %}ticked{% endif %}"></span>
-                        <span class="cb-label">Installment</span>
+                        <span class="cb-label">Installment{% if payment_type == 'installment' and installment_ordinal %} ({{ installment_ordinal }}){% endif %}</span>
                     </span>
                 </div>
             </div>

@@ -203,13 +203,20 @@
             <span class="value" style="width: 80%;">{{ batch_name }}</span>
         </div>
 
+        {% if installment_label %}
+        <div class="row">
+            <span class="label">Installment :</span>
+            <span class="value" style="width: 75%;">{{ installment_label }}</span>
+        </div>
+        {% endif %}
+
         <div class="checkboxes">
             <span>[ {% if payment_type == 'token' %}<strong style="color: #28a745;">✓</strong>{% else
                 %}&nbsp;&nbsp;&nbsp;{% endif %} ] Token</span>
             <span>[ {% if payment_type == 'full' %}<strong style="color: #28a745;">✓</strong>{% else
                 %}&nbsp;&nbsp;&nbsp;{% endif %} ] Full Payment</span>
             <span>[ {% if payment_type == 'installment' %}<strong style="color: #28a745;">✓</strong>{% else
-                %}&nbsp;&nbsp;&nbsp;{% endif %} ] Installment</span>
+                %}&nbsp;&nbsp;&nbsp;{% endif %} ] Installment{% if payment_type == 'installment' and installment_ordinal %} ({{ installment_ordinal }}){% endif %}</span>
         </div>
 
         <div class="checkboxes" style="margin-top: 25px;">

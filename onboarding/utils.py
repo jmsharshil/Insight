@@ -166,7 +166,7 @@ class AdmissionService:
                         note='Auto-created on enrollment via WhatsApp/Status update.',
                     )
                 else:
-                    if payment.status != 'verified':
+                    if payment.status not in ('verified', 'approved', 'credited'):
                         payment.status = 'verified'
                         if not payment.verified_at:
                             payment.verified_at = timezone.now()

@@ -36,6 +36,9 @@ class FeeStructureListSerializer(serializers.ModelSerializer):
                   'institute_fees_module_1', 'institute_fees_module_2',
                   'institute_fees_module_3', 'institute_fees_module_4',
                   'institute_fees_module_5',
+                  'after_24_hours_till_15_days_amount',
+                  'installment_1_amount', 'installment_2_amount',
+                  'installment_3_amount', 'installment_4_amount',
                   'is_active', 'is_combo', 'created_at']
 
     def get_modules(self, obj):
@@ -69,6 +72,9 @@ class FeeStructureCreateUpdateSerializer(serializers.ModelSerializer):
                   'institute_fees_module_1', 'institute_fees_module_2',
                   'institute_fees_module_3', 'institute_fees_module_4',
                   'institute_fees_module_5',
+                  'after_24_hours_till_15_days_amount',
+                  'installment_1_amount', 'installment_2_amount',
+                  'installment_3_amount', 'installment_4_amount',
                   'description', 'is_active', 'is_combo']
 
     def validate(self, data):
@@ -123,6 +129,22 @@ class FeeStructureCreateUpdateSerializer(serializers.ModelSerializer):
         computed_total = data.get('total_amount')
         if computed_total is not None and token > computed_total:
             raise serializers.ValidationError({'token_amount': 'Token amount cannot exceed total amount.'})
+
+        # Validate standalone optional amount fields (nullable, non-negative)
+        optional_amount_fields = {
+            'after_24_hours_till_15_days_amount': 'After 24 hours till 15 days amount cannot be negative.',
+            'installment_1_amount': '1st installment amount cannot be negative.',
+            'installment_2_amount': '2nd installment amount cannot be negative.',
+            'installment_3_amount': '3rd installment amount cannot be negative.',
+            'installment_4_amount': '4th installment amount cannot be negative.',
+        }
+        optional_errors = {}
+        for field_name, error_msg in optional_amount_fields.items():
+            val = data.get(field_name)
+            if val is not None and val < 0:
+                optional_errors[field_name] = error_msg
+        if optional_errors:
+            raise serializers.ValidationError(optional_errors)
 
         return data
 
@@ -214,8 +236,9 @@ class FeeStructureCreateUpdateSerializer(serializers.ModelSerializer):
             from .models import InstallmentPlan, InstallmentItem
             from django.utils import timezone
             for sf in created_student_fees:
-                # Use updated get_installment_plan_status with level name
-                num_items = 1  # default lumpsum; customize based on business rules
+                # Default single lumpsum item; FeeStructure installment_1..4_amount
+                # plans are opt-in (not auto-assigned directly).
+                num_items = 1
                 plan_status = get_installment_plan_status(
                     getattr(fee_structure.level, 'name', ''), num_items
                 )
@@ -224,7 +247,6 @@ class FeeStructureCreateUpdateSerializer(serializers.ModelSerializer):
                     created_by=fee_structure.created_by,
                     status=plan_status,
                 )
-                # One item by default (full amount); can be split into multiple via UI
                 InstallmentItem.objects.create(
                     plan=plan,
                     amount=sf.total_amount,
@@ -359,10 +381,15 @@ class InstallmentPlanCreateSerializer(serializers.Serializer):
     student_fee_id = serializers.UUIDField()
     items = serializers.ListField(
         child=serializers.DictField(),
-        allow_empty=False,
+        required=False,
+        allow_empty=True,
+        allow_null=True,
     )
+    start_date = serializers.DateField(required=False, allow_null=True)
 
     def validate_items(self, value):
+        if not value:
+            return value
         for item in value:
             if 'amount' not in item or 'due_date' not in item:
                 raise serializers.ValidationError(
@@ -394,6 +421,25 @@ class PaymentListSerializer(serializers.ModelSerializer):
     payment_type = serializers.SerializerMethodField()
     payment_type_display = serializers.SerializerMethodField()
     payment_label = serializers.SerializerMethodField()
+    deposit_bank_account_name = serializers.SerializerMethodField()
+    deposit_slip_url = serializers.SerializerMethodField()
+
+    def get_deposit_bank_account_name(self, obj):
+        bank = getattr(obj, 'deposit_bank_account', None)
+        if bank:
+            return f"{bank.name} — {bank.bank_name} ({bank.account_number})"
+        return None
+
+    def get_deposit_slip_url(self, obj):
+        request = self.context.get('request') if hasattr(self, 'context') else None
+        slip = getattr(obj, 'deposit_slip', None)
+        if slip:
+            try:
+                url = slip.url
+                return request.build_absolute_uri(url) if request else url
+            except Exception:
+                return str(slip)
+        return None
 
     def get_payment_proof_url(self, obj):
         request = self.context.get('request') if hasattr(self, 'context') else None
@@ -503,7 +549,35 @@ class PaymentListSerializer(serializers.ModelSerializer):
                   'payment_type', 'payment_type_display', 'payment_label',
                   'status', 'status_display', 'receipt_number',
                   'payment_date', 'created_at', 'payment_mode_display',
-                  'course_name', 'batch_name', 'fee_structure_name', 'note', 'verified_at']
+                  'course_name', 'batch_name', 'fee_structure_name', 'note', 'verified_at',
+                  'payer_bank_name', 'cheque_number', 'name_on_cheque', 'cheque_date',
+                  'deposited_amount', 'deposit_bank_account', 'deposit_bank_account_name',
+                  'deposit_date', 'deposit_slip', 'deposit_slip_url',
+                  'collected_at', 'deposited_at', 'credited_at', 'bounced_at', 'bounce_reason']
+
+
+class GroupedStudentPaymentSummarySerializer(serializers.Serializer):
+    """Represents a single student/admission payment summary row (without nested payments)."""
+    admission_id = serializers.IntegerField(allow_null=True)
+    admission_code = serializers.CharField(allow_null=True)
+    student_id = serializers.UUIDField(allow_null=True)
+    admission_number = serializers.CharField(allow_null=True)
+    student_name = serializers.CharField(allow_blank=True)
+    student_email = serializers.CharField(allow_blank=True)
+    student_phone = serializers.CharField(allow_blank=True)
+    course_name = serializers.CharField(allow_null=True)
+    batch_name = serializers.CharField(allow_null=True)
+    fee_structure_name = serializers.CharField(allow_null=True)
+    total_fees = serializers.DecimalField(max_digits=12, decimal_places=2)
+    total_paid = serializers.DecimalField(max_digits=12, decimal_places=2)
+    remaining_fees = serializers.DecimalField(max_digits=12, decimal_places=2)
+    payment_count = serializers.IntegerField()
+    latest_payment_date = serializers.DateField(allow_null=True)
+
+
+class GroupedStudentPaymentSerializer(GroupedStudentPaymentSummarySerializer):
+    """Represents a single student/admission entry with all nested payment records."""
+    payments = PaymentListSerializer(many=True)
 
 
 class PaymentDetailSerializer(serializers.ModelSerializer):
@@ -515,6 +589,26 @@ class PaymentDetailSerializer(serializers.ModelSerializer):
     fee_structure_name = serializers.SerializerMethodField()
     refunds = serializers.SerializerMethodField()
     payment_mode_display = serializers.CharField(source="get_payment_mode_display", read_only=True)
+    status_display = serializers.CharField(source='get_status_display', read_only=True)
+    deposit_bank_account_name = serializers.SerializerMethodField()
+    deposit_slip_url = serializers.SerializerMethodField()
+
+    def get_deposit_bank_account_name(self, obj):
+        bank = getattr(obj, 'deposit_bank_account', None)
+        if bank:
+            return f"{bank.name} — {bank.bank_name} ({bank.account_number})"
+        return None
+
+    def get_deposit_slip_url(self, obj):
+        request = self.context.get('request') if hasattr(self, 'context') else None
+        slip = getattr(obj, 'deposit_slip', None)
+        if slip:
+            try:
+                url = slip.url
+                return request.build_absolute_uri(url) if request else url
+            except Exception:
+                return str(slip)
+        return None
 
     def get_student_name(self, obj):
         if obj.student:
@@ -623,7 +717,8 @@ class PaymentCreateSerializer(serializers.ModelSerializer):
 
             # Calculate the sum of pending payments
             pending_payments = Payment.objects.filter(
-                student_fee=student_fee, status='approval_pending'
+                student_fee=student_fee,
+                status__in=('approval_pending', 'received', 'collected', 'deposited', 'level_1_approved'),
             ).aggregate(total=Sum('amount'))['total'] or 0
             
             pending_payments = Decimal(str(pending_payments))
@@ -640,8 +735,23 @@ class PaymentCreateSerializer(serializers.ModelSerializer):
 
 
 class PaymentVerifySerializer(serializers.Serializer):
-    status = serializers.ChoiceField(choices=['verified', 'rejected'])
+    status = serializers.ChoiceField(
+        choices=['received', 'collected', 'deposited', 'credited', 'bounced', 'approved', 'verified', 'rejected']
+    )
     note = serializers.CharField(required=False, allow_blank=True)
+
+    # Cheque deposit / clearance fields (required when status == 'deposited')
+    payer_bank_name = serializers.CharField(required=False, allow_blank=True, max_length=200)
+    cheque_number = serializers.CharField(required=False, allow_blank=True, max_length=100)
+    name_on_cheque = serializers.CharField(required=False, allow_blank=True, max_length=200)
+    cheque_date = serializers.DateField(required=False, allow_null=True)
+    deposited_amount = serializers.DecimalField(max_digits=10, decimal_places=2, required=False, allow_null=True)
+    amount = serializers.DecimalField(max_digits=10, decimal_places=2, required=False, allow_null=True)
+    deposit_bank_account = serializers.UUIDField(required=False, allow_null=True)
+    bank_account = serializers.UUIDField(required=False, allow_null=True)
+    deposit_date = serializers.DateField(required=False, allow_null=True)
+    deposit_slip = serializers.FileField(required=False, allow_null=True)
+    bounce_reason = serializers.CharField(required=False, allow_blank=True)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -690,18 +800,54 @@ class RefundCreateSerializer(serializers.ModelSerializer):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class BankAccountListSerializer(serializers.ModelSerializer):
+    is_limit_reached = serializers.BooleanField(read_only=True)
+    is_available_for_credit = serializers.BooleanField(read_only=True)
+
     class Meta:
         model = BankAccount
         fields = ['id', 'name', 'bank_name', 'account_number',
                   'ifsc_code', 'branch_name', 'm_id', 'razorpay_account_id',
-                  'is_active', 'max_payment_amount']
+                  'is_active', 'has_limit', 'max_payment_amount',
+                  'credited_amount', 'total_credited_amount', 'remaining_capacity',
+                  'is_limit_reached', 'is_available_for_credit', 'last_reset_at']
 
 
 class BankAccountCreateUpdateSerializer(serializers.ModelSerializer):
     class Meta:
         model = BankAccount
         fields = ['name', 'bank_name', 'account_number',
-                  'ifsc_code', 'branch_name', 'm_id', 'razorpay_account_id', 'is_active']
+                  'ifsc_code', 'branch_name', 'm_id', 'razorpay_account_id',
+                  'is_active', 'has_limit', 'max_payment_amount']
+
+    def validate(self, data):
+        has_limit_provided = 'has_limit' in data
+        max_provided = 'max_payment_amount' in data
+
+        if has_limit_provided:
+            has_limit = data['has_limit']
+        elif max_provided and data['max_payment_amount'] is not None:
+            # Backwards compatibility: setting a limit amount without specifying has_limit enables it
+            has_limit = True
+            data['has_limit'] = True
+        elif self.instance is not None:
+            has_limit = self.instance.has_limit
+        else:
+            has_limit = False
+
+        if has_limit:
+            effective_max = (
+                data['max_payment_amount']
+                if max_provided
+                else (self.instance.max_payment_amount if self.instance is not None else None)
+            )
+            if effective_max is None or effective_max <= Decimal('0'):
+                raise serializers.ValidationError({
+                    'max_payment_amount': 'Max payment amount is required and must be greater than 0 when limit is enabled.'
+                })
+        else:
+            data['max_payment_amount'] = None
+
+        return data
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

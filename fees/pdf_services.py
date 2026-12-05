@@ -21,6 +21,278 @@ if sys.version_info < (3, 9):
 logger = logging.getLogger(__name__)
 
 
+def resolve_receipt_batch_name(payment=None, admission=None, student=None):
+    """
+    Resolve the student's assigned batch name for payment receipts.
+
+    Priority:
+      1. Assigned student's primary Batch (`student.batch.name`)
+      2. Assigned student's `current_batch_name`
+      3. Assigned student's latest `BatchStudent` enrollment (`batch.name`)
+      4. FeeStructure's linked batch (`student_fee.fee_structure.batch.name`)
+      5. Admission's linked batch or fee_structure batch
+      6. Admission's course string (fallback only if no batch is assigned yet)
+      7. 'N/A'
+    """
+    try:
+        resolved_student = student
+        if resolved_student is None and payment is not None:
+            resolved_student = getattr(payment, 'student', None)
+
+        resolved_admission = admission
+        if resolved_admission is None and payment is not None:
+            resolved_admission = getattr(payment, 'admission', None)
+        if resolved_admission is None and resolved_student is not None:
+            try:
+                resolved_admission = getattr(resolved_student, 'admission', None)
+            except Exception:
+                resolved_admission = None
+
+        # If we have an admission but no student object on the payment yet,
+        # look up the student created for this admission.
+        if resolved_student is None and resolved_admission is not None:
+            try:
+                resolved_student = getattr(resolved_admission, 'student_profile', None)
+            except Exception:
+                resolved_student = None
+            if resolved_student is None and getattr(resolved_admission, 'pk', None):
+                try:
+                    from students.models import Student
+                    resolved_student = (
+                        Student.objects.select_related('batch')
+                        .filter(admission_id=resolved_admission.pk)
+                        .first()
+                    )
+                except Exception:
+                    resolved_student = None
+
+        # 1-3. Check student's assigned batch
+        if resolved_student is not None:
+            student_batch = getattr(resolved_student, 'batch', None)
+            if student_batch and getattr(student_batch, 'name', None):
+                return student_batch.name
+
+            current_batch_name = (getattr(resolved_student, 'current_batch_name', '') or '').strip()
+            if current_batch_name:
+                return current_batch_name
+
+            # Re-check DB in case the in-memory student instance is stale
+            # (e.g. auto_assign_batch updated Student via queryset.update()).
+            if getattr(resolved_student, 'pk', None):
+                try:
+                    from students.models import Student
+                    fresh_student = (
+                        Student.objects.select_related('batch')
+                        .filter(pk=resolved_student.pk)
+                        .first()
+                    )
+                    if fresh_student is not None:
+                        if fresh_student.batch and fresh_student.batch.name:
+                            return fresh_student.batch.name
+                        fresh_name = (fresh_student.current_batch_name or '').strip()
+                        if fresh_name:
+                            return fresh_name
+                except Exception:
+                    pass
+
+                try:
+                    from batches.models import BatchStudent
+                    latest_enrollment = (
+                        BatchStudent.objects.select_related('batch')
+                        .filter(student_id=resolved_student.pk)
+                        .order_by('-enrolled_at')
+                        .first()
+                    )
+                    if latest_enrollment and latest_enrollment.batch and latest_enrollment.batch.name:
+                        return latest_enrollment.batch.name
+                except Exception:
+                    pass
+
+        # 4. Fee structure's batch
+        if (
+            payment is not None
+            and getattr(payment, 'student_fee', None)
+            and getattr(payment.student_fee, 'fee_structure', None)
+            and getattr(payment.student_fee.fee_structure, 'batch', None)
+            and getattr(payment.student_fee.fee_structure.batch, 'name', None)
+        ):
+            return payment.student_fee.fee_structure.batch.name
+
+        # 5. Admission's batch or fee_structure batch
+        if resolved_admission is not None:
+            adm_batch = getattr(resolved_admission, 'batch', None)
+            if adm_batch and getattr(adm_batch, 'name', None):
+                return adm_batch.name
+            adm_fs = getattr(resolved_admission, 'fee_structure', None)
+            if adm_fs and getattr(adm_fs, 'batch', None) and getattr(adm_fs.batch, 'name', None):
+                return adm_fs.batch.name
+            # 6. Last fallback: admission course
+            if getattr(resolved_admission, 'course', None):
+                return str(resolved_admission.course)
+    except Exception:
+        pass
+
+    return 'N/A'
+
+
+def _ordinal(number: int) -> str:
+    """Return English ordinal string for positive integers (1 -> '1st', 2 -> '2nd', ...)."""
+    if 11 <= (number % 100) <= 13:
+        suffix = 'th'
+    else:
+        suffix = {1: 'st', 2: 'nd', 3: 'rd'}.get(number % 10, 'th')
+    return f"{number}{suffix}"
+
+
+def resolve_receipt_payment_type_and_installment(payment, admission=None):
+    """
+    Determine `(payment_type, installment_info)` for a payment receipt.
+
+    `payment_type` is one of `'token'`, `'full'`, `'installment'`.
+    `installment_info` is a dict:
+        {
+            'installment_number': int | None,
+            'total_installments': int | None,
+            'installment_ordinal': str,   # e.g. '1st', '2nd', '3rd', '4th'
+            'installment_label': str,     # e.g. '2nd Installment (2 of 4)'
+        }
+    """
+    empty_info = {
+        'installment_number': None,
+        'total_installments': None,
+        'installment_ordinal': '',
+        'installment_label': '',
+    }
+    if payment is None:
+        return 'installment', empty_info
+
+    resolved_admission = admission
+    if resolved_admission is None:
+        resolved_admission = getattr(payment, 'admission', None)
+    if resolved_admission is None and getattr(payment, 'student', None):
+        try:
+            resolved_admission = getattr(payment.student, 'admission', None)
+        except Exception:
+            resolved_admission = None
+
+    try:
+        student_fee = getattr(payment, 'student_fee', None)
+        student_fee_total = student_fee.total_amount if student_fee else None
+    except Exception:
+        student_fee = None
+        student_fee_total = None
+
+    # Inspect linked InstallmentItem chronology first
+    inst_item = getattr(payment, 'installment_item', None)
+    plan_item_ids = []
+    linked_position = None
+    if inst_item is not None and getattr(inst_item, 'plan_id', None):
+        try:
+            from .models import InstallmentItem
+            plan_item_ids = list(
+                InstallmentItem.objects.filter(plan_id=inst_item.plan_id)
+                .order_by('due_date', 'id')
+                .values_list('id', flat=True)
+            )
+            if inst_item.id in plan_item_ids:
+                linked_position = plan_item_ids.index(inst_item.id) + 1
+        except Exception:
+            plan_item_ids = []
+            linked_position = None
+
+    total_plan_items = len(plan_item_ids)
+
+    # Determine payment_type
+    payment_type = 'installment'
+    is_admission_token = False
+    if resolved_admission is not None and student_fee_total is not None:
+        try:
+            adm_payment_type = getattr(resolved_admission, 'payment_type', None)
+            adm_payment_amount = getattr(resolved_admission, 'payment_amount', None)
+            if (
+                adm_payment_amount is not None
+                and payment.amount == adm_payment_amount
+                and payment.amount < student_fee_total
+                and (adm_payment_type == 'token' or (linked_position is None and total_plan_items <= 1))
+            ):
+                # Never classify 2nd+ installment items as token even if amounts match
+                if linked_position is None or linked_position == 1:
+                    is_admission_token = True
+        except TypeError:
+            pass
+
+    if is_admission_token:
+        payment_type = 'token'
+    elif linked_position is not None and total_plan_items > 1:
+        # Explicitly linked to an item in a multi-installment plan
+        payment_type = 'installment'
+    elif student_fee_total is not None:
+        try:
+            if payment.amount >= student_fee_total:
+                payment_type = 'full'
+        except TypeError:
+            pass
+    elif resolved_admission is not None and getattr(resolved_admission, 'payment_type', None):
+        raw_pt = str(resolved_admission.payment_type).strip().lower()
+        if raw_pt in ('full', 'full_payment'):
+            payment_type = 'full'
+        elif raw_pt == 'token':
+            payment_type = 'token'
+        else:
+            payment_type = 'installment'
+
+    if payment_type != 'installment':
+        return payment_type, empty_info
+
+    # Resolve installment chronology (1, 2, 3, 4, ...)
+    installment_number = linked_position
+    total_installments = total_plan_items if total_plan_items > 0 else None
+
+    if installment_number is None and student_fee is not None and getattr(student_fee, 'pk', None):
+        try:
+            from .models import InstallmentPlan, Payment
+            plan = (
+                InstallmentPlan.objects.filter(
+                    student_fee_id=student_fee.pk,
+                    status__in=('approved', 'active', 'completed'),
+                )
+                .order_by('-created_at')
+                .first()
+            )
+            if plan is not None:
+                plan_count = plan.items.count()
+                if plan_count > 1:
+                    total_installments = plan_count
+                    prior_payments = list(
+                        Payment.objects.filter(student_fee_id=student_fee.pk)
+                        .exclude(status__in=('rejected', 'bounced'))
+                        .order_by('payment_date', 'created_at', 'id')
+                        .values_list('id', flat=True)
+                    )
+                    if getattr(payment, 'pk', None) in prior_payments:
+                        installment_number = prior_payments.index(payment.pk) + 1
+                    else:
+                        installment_number = len(prior_payments) + 1
+        except Exception:
+            pass
+
+    if installment_number is None:
+        return payment_type, empty_info
+
+    ordinal = _ordinal(installment_number)
+    if total_installments and total_installments > 1:
+        label = f"{ordinal} Installment ({installment_number} of {total_installments})"
+    else:
+        label = f"{ordinal} Installment"
+
+    return payment_type, {
+        'installment_number': installment_number,
+        'total_installments': total_installments,
+        'installment_ordinal': ordinal,
+        'installment_label': label,
+    }
+
+
 def _reportlab_receipt_pdf(context):
     """
     Generate a receipt PDF using reportlab (pure Python, no system libs needed).
@@ -76,17 +348,11 @@ def _reportlab_receipt_pdf(context):
                   'NARANPURA, AHMEDABAD : 380013.', inst_addr_style),
         Spacer(1, 1 * mm),
         Paragraph('77780 50578 | 99745 45456 &nbsp;|&nbsp; '
-                  '<font color="#666666" name="Helvetica">www.insightinstitute.com &bull; insightinstitute.ips@gmail.com</font>', inst_contact_style),
+                  '<font color="#666666" name="Helvetica">www.insightinstitute.co &bull; insightinstitute.ips@gmail.com</font>', inst_contact_style),
     ]
 
-    header_data = [
-        [
-            header_left,
-            Paragraph('<b>INSIGHT</b><br/>Institute of Professional Studies',
-                      ParagraphStyle('Logo', parent=heading_style, fontSize=13, alignment=TA_RIGHT)),
-        ]
-    ]
-    header_table = Table(header_data, colWidths=[doc.width * 0.72, doc.width * 0.28])
+    header_data = [[header_left]]
+    header_table = Table(header_data, colWidths=[doc.width])
     header_table.setStyle(TableStyle([
         ('VALIGN', (0, 0), (-1, -1), 'TOP'),
         ('LINEBELOW', (0, 0), (-1, 0), 2, orange),
@@ -135,6 +401,9 @@ def _reportlab_receipt_pdf(context):
         ('Amount in Words', context.get('amount_words', '')),
         ('Batch', context.get('batch_name', 'N/A')),
     ]
+    installment_label = (context.get('installment_label') or '').strip()
+    if installment_label:
+        details.append(('Installment', installment_label))
     for lbl, val in details:
         row = Table(
             [[Paragraph(f'<b>{lbl}:</b>', label_style),
@@ -152,8 +421,14 @@ def _reportlab_receipt_pdf(context):
 
     # Payment type checkboxes
     pt = context.get('payment_type', 'installment')
+    installment_ordinal = (context.get('installment_ordinal') or '').strip()
+    installment_cb_label = (
+        f"Installment ({installment_ordinal})"
+        if pt == 'installment' and installment_ordinal
+        else 'Installment'
+    )
     checks = []
-    for key, label in [('token', 'Token'), ('full', 'Full Payment'), ('installment', 'Installment')]:
+    for key, label in [('token', 'Token'), ('full', 'Full Payment'), ('installment', installment_cb_label)]:
         mark = '✓' if pt == key else '  '
         checks.append(f'[ {mark} ] {label}')
     elements.append(Paragraph('    '.join(checks), label_style))
@@ -258,8 +533,7 @@ def generate_payment_receipt_pdf(payment):
     try:
         template = get_template('fees/receipt.html')
         
-        # Determine payment type (token vs full vs installment)
-        payment_type = 'installment'
+        # Determine payment type (token vs full vs installment) + installment chronology
         admission = getattr(payment, 'admission', None)
         if not admission and payment.student:
             try:
@@ -267,25 +541,9 @@ def generate_payment_receipt_pdf(payment):
             except Exception:
                 admission = None
 
-        try:
-            student_fee_total = payment.student_fee.total_amount if payment.student_fee else None
-        except Exception:
-            student_fee_total = None
-        
-        if student_fee_total is not None:
-            try:
-                if (
-                    admission
-                    and getattr(admission, 'payment_amount', None) == payment.amount
-                    and payment.amount < student_fee_total
-                ):
-                    payment_type = 'token'
-                elif payment.amount >= student_fee_total:
-                    payment_type = 'full'
-            except TypeError:
-                pass  # leave as 'installment' if comparison fails
-        elif admission and getattr(admission, 'payment_type', None):
-            payment_type = admission.payment_type
+        payment_type, installment_info = resolve_receipt_payment_type_and_installment(
+            payment, admission=admission
+        )
 
         # Safe date fallback
         from django.utils import timezone as tz
@@ -297,22 +555,8 @@ def generate_payment_receipt_pdf(payment):
             except Exception:
                 receipt_date_str = tz.localtime().strftime('%d %b, %Y')
 
-        # Safe batch name
-        try:
-            if (
-                payment.student_fee
-                and getattr(payment.student_fee, 'fee_structure', None)
-                and getattr(payment.student_fee.fee_structure, 'batch', None)
-            ):
-                batch_name = payment.student_fee.fee_structure.batch.name
-            elif admission and getattr(admission, 'batch', None):
-                batch_name = admission.batch.name
-            elif admission and getattr(admission, 'course', None):
-                batch_name = str(admission.course)
-            else:
-                batch_name = 'N/A'
-        except Exception:
-            batch_name = 'N/A'
+        # Safe batch name (prefers student's assigned batch over course fallback)
+        batch_name = resolve_receipt_batch_name(payment=payment, admission=admission)
 
         # Process signature to remove white background (if any)
         raw_sig_url = 'https://insightsinstitutes.blob.core.windows.net/media/WhatsApp%20Image%202026-05-28%20at%2010.00.48%20PM.jpeg'
@@ -356,6 +600,10 @@ def generate_payment_receipt_pdf(payment):
             'amount_words': num2words(payment.amount),
             'batch_name': batch_name,
             'payment_type': payment_type,
+            'installment_number': installment_info['installment_number'],
+            'total_installments': installment_info['total_installments'],
+            'installment_ordinal': installment_info['installment_ordinal'],
+            'installment_label': installment_info['installment_label'],
             'payment_mode': payment.payment_mode or 'N/A',
             'transaction_ref': payment.transaction_ref or 'N/A',
             'transaction_date': (

@@ -1,6 +1,9 @@
 from django.test import TestCase
+from django.urls import reverse
 from unittest.mock import patch, MagicMock
+from auditlog.models import AuditLog
 from auditlog.tasks import flush_logs_to_blob
+from auth_user.models import User, Organization
 from datetime import datetime
 from django.utils import timezone
 
@@ -126,3 +129,98 @@ class AuditLogFlushTests(TestCase):
         mock_audit_log.objects.filter.return_value.update.assert_called_once_with(
             flushed_to_blob=True
         )
+
+
+class AuditLogAdminTests(TestCase):
+    def setUp(self):
+        self.org = Organization.objects.create(name="Test Org")
+        self.admin_user = User.objects.create_superuser(
+            username="audit_admin",
+            email="audit_admin@example.com",
+            password="testpassword123",
+            name="Audit Admin",
+            organization=self.org,
+        )
+        self.client.force_login(self.admin_user)
+
+    def test_add_audit_log_from_admin(self):
+        add_url = reverse("admin:auditlog_auditlog_add")
+        get_resp = self.client.get(add_url)
+        self.assertEqual(get_resp.status_code, 200)
+
+        post_data = {
+            "user": str(self.admin_user.id),
+            "organization": str(self.org.id),
+            "action": "CREATE",
+            "event": "Manual admin entry",
+            "method": "POST",
+            "path": "/api/v1/manual/",
+            "endpoint_name": "manual-entry",
+            "status_code": 201,
+            "query_params": "",
+            "request_body": '{"note": "test"}',
+            "response_summary": '{"ok": true}',
+            "ip_address": "127.0.0.1",
+            "user_agent": "AdminPanel",
+            "target_model": "leads.Lead",
+            "target_id": "42",
+            "timestamp_0": "2026-12-04",
+            "timestamp_1": "12:00:00",
+            "flushed_to_blob": False,
+        }
+        post_resp = self.client.post(add_url, post_data)
+        self.assertEqual(post_resp.status_code, 302)
+
+        log = AuditLog.objects.get(path="/api/v1/manual/")
+        self.assertEqual(log.user, self.admin_user)
+        self.assertEqual(log.organization, self.org)
+        self.assertEqual(log.action, "CREATE")
+        self.assertEqual(log.event, "Manual admin entry")
+        self.assertEqual(log.method, "POST")
+        self.assertEqual(log.status_code, 201)
+        self.assertEqual(log.target_model, "leads.Lead")
+        self.assertEqual(log.target_id, "42")
+
+    def test_edit_audit_log_from_admin(self):
+        log = AuditLog.objects.create(
+            user=self.admin_user,
+            organization=self.org,
+            action="READ",
+            event="Initial event",
+            method="GET",
+            path="/api/v1/initial/",
+            status_code=200,
+        )
+        change_url = reverse("admin:auditlog_auditlog_change", args=[log.id])
+        get_resp = self.client.get(change_url)
+        self.assertEqual(get_resp.status_code, 200)
+
+        post_data = {
+            "user": str(self.admin_user.id),
+            "organization": str(self.org.id),
+            "action": "UPDATE",
+            "event": "Updated event",
+            "method": "PATCH",
+            "path": "/api/v1/updated/",
+            "endpoint_name": "updated-view",
+            "status_code": 200,
+            "query_params": "a=1",
+            "request_body": "{}",
+            "response_summary": "{}",
+            "ip_address": "10.0.0.1",
+            "user_agent": "AdminPanel",
+            "target_model": "",
+            "target_id": "",
+            "timestamp_0": "2026-12-04",
+            "timestamp_1": "12:30:00",
+            "flushed_to_blob": True,
+        }
+        post_resp = self.client.post(change_url, post_data)
+        self.assertEqual(post_resp.status_code, 302)
+
+        log.refresh_from_db()
+        self.assertEqual(log.action, "UPDATE")
+        self.assertEqual(log.event, "Updated event")
+        self.assertEqual(log.method, "PATCH")
+        self.assertEqual(log.path, "/api/v1/updated/")
+        self.assertTrue(log.flushed_to_blob)

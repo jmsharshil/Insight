@@ -314,8 +314,8 @@ class Admission(models.Model):
     def is_paid(self):
         """Returns True if user has paid fee (via Razorpay or verified payment in Student Fees)."""
         try:
-            from fees.models import Payment
-            if Payment.objects.filter(admission=self, status='verified').exists():
+            from fees.models import Payment, FINAL_APPROVED_PAYMENT_STATUSES
+            if Payment.objects.filter(admission=self, status__in=FINAL_APPROVED_PAYMENT_STATUSES).exists():
                 return True
             if Payment.objects.filter(admission=self).exists():
                 return False
@@ -326,10 +326,10 @@ class Admission(models.Model):
             return True
         if hasattr(self, 'student_profile') and self.student_profile:
             try:
-                from fees.models import Payment
-                if Payment.objects.filter(admission=self, status='verified').exists():
+                from fees.models import Payment, FINAL_APPROVED_PAYMENT_STATUSES
+                if Payment.objects.filter(admission=self, status__in=FINAL_APPROVED_PAYMENT_STATUSES).exists():
                     return True
-                if Payment.objects.filter(student=self.student_profile, status='verified').exists():
+                if Payment.objects.filter(student=self.student_profile, status__in=FINAL_APPROVED_PAYMENT_STATUSES).exists():
                     return True
                 if Payment.objects.filter(student=self.student_profile).exists():
                     return False
@@ -360,13 +360,13 @@ class Admission(models.Model):
     def paid_amount(self):
         """Calculates total verified paid amount for this admission."""
         try:
-            from fees.models import Payment
+            from fees.models import Payment, FINAL_APPROVED_PAYMENT_STATUSES
             from django.db.models import Sum, Q
-            q_filter = Q(admission=self, status='verified')
+            q_filter = Q(admission=self, status__in=FINAL_APPROVED_PAYMENT_STATUSES)
             try:
                 sp = getattr(self, 'student_profile', None)
                 if sp:
-                    q_filter |= Q(student=sp, status='verified')
+                    q_filter |= Q(student=sp, status__in=FINAL_APPROVED_PAYMENT_STATUSES)
             except Exception:
                 pass
             total_verified = Payment.objects.filter(q_filter).aggregate(total=Sum('amount'))['total']
@@ -643,7 +643,7 @@ class Admission(models.Model):
                             except Exception:
                                 p_proof = str(p.payment_proof)
                         history.append({
-                            'event': 'payment_approved' if p.status == 'verified' else ('payment_rejected' if p.status == 'rejected' else 'payment_approval_pending'),
+                            'event': 'payment_approved' if p.status in ('verified', 'approved', 'credited') else ('payment_bounced' if p.status == 'bounced' else ('payment_rejected' if p.status == 'rejected' else ('payment_deposited' if p.status == 'deposited' else ('payment_collected' if p.status == 'collected' else ('payment_received' if p.status == 'received' else 'payment_approval_pending'))))),
                             'payment_choice': p.payment_mode,
                             'amount': float(p.amount),
                             'transaction_id': p.transaction_ref,

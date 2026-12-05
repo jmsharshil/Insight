@@ -360,14 +360,19 @@ def send_admission_payment_notification(
         pdf_bytes = None
         try:
             from core.number_utils import num2words
+            from .pdf_services import resolve_receipt_batch_name
             reportlab_context = {
                 'receipt_no': receipt_number,
                 'receipt_date': receipt_date,
                 'student_name': student_name,
                 'amount': f"₹{float(amount_paid):,.2f}",
                 'amount_words': num2words(amount_paid),
-                'batch_name': 'N/A',
-                'payment_type': 'token',
+                'batch_name': resolve_receipt_batch_name(admission=admission),
+                'payment_type': (
+                    'full'
+                    if getattr(admission, 'payment_type', None) in ('full', 'full_payment')
+                    else (getattr(admission, 'payment_type', None) or 'token')
+                ),
                 'payment_mode': 'online',
                 'transaction_ref': rp_payment_id or 'N/A',
                 'transaction_date': receipt_date,
@@ -821,15 +826,46 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
                         "payment_id": str(duplicate_payment.id),
                     }
 
+                from .models import InstallmentItem
+                linked_installment_item = None
+                inst_item_id = notes.get('installment_item_id')
+                if inst_item_id:
+                    try:
+                        linked_installment_item = InstallmentItem.objects.filter(
+                            pk=inst_item_id,
+                            plan__student_fee=sf,
+                        ).first()
+                    except Exception:
+                        linked_installment_item = None
+                if linked_installment_item is None:
+                    # Auto-link to the next unpaid installment item if paying against an approved/active plan
+                    unpaid_items = list(
+                        InstallmentItem.objects.filter(
+                            plan__student_fee=sf,
+                            plan__status__in=('approved', 'active'),
+                            is_paid=False,
+                        ).order_by('due_date', 'id')
+                    )
+                    if unpaid_items:
+                        matched_item = next(
+                            (it for it in unpaid_items if abs(it.amount - amount_paid) <= Decimal('0.01')),
+                            None,
+                        )
+                        if matched_item is not None:
+                            linked_installment_item = matched_item
+                        elif len(unpaid_items) > 1 or notes.get('payment_type') == 'installment':
+                            linked_installment_item = unpaid_items[0]
+
                 payment = Payment.objects.create(
-                    student         = sf.student,
-                    student_fee     = sf,
-                    amount          = amount_paid,
-                    payment_mode    = 'online',
-                    transaction_ref = rp_payment_id,
-                    status          = 'verified',
-                    payment_date    = timezone.now().date(),
-                    note            = f"Auto-verified via Razorpay webhook. Link: {link_entity.get('id')}",
+                    student          = sf.student,
+                    student_fee      = sf,
+                    installment_item = linked_installment_item,
+                    amount           = amount_paid,
+                    payment_mode     = 'online',
+                    transaction_ref  = rp_payment_id,
+                    status           = 'verified',
+                    payment_date     = timezone.now().date(),
+                    note             = f"Auto-verified via Razorpay webhook. Link: {link_entity.get('id')}",
                 )
             update_student_fee_status(sf.id)
             logger.info(f"[Razorpay] StudentFee {sf_id} verified. Payment: {payment.id}")

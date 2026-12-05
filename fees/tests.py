@@ -388,6 +388,26 @@ class BankAccountModelTest(TestCase):
 
         self.assertIn('1234567890', str(self.account))
 
+    def test_has_limit_defaults_false_and_unlimited(self):
+        self.assertFalse(self.account.has_limit)
+        self.assertIsNone(self.account.max_payment_amount)
+        self.assertIsNone(self.account.remaining_capacity)
+        self.assertTrue(self.account.is_under_threshold(Decimal('9999999.00')))
+
+    def test_has_limit_false_clears_max_and_remaining_capacity(self):
+        self.account.has_limit = True
+        self.account.max_payment_amount = Decimal('100000.00')
+        self.account.save()
+        self.assertEqual(self.account.remaining_capacity, Decimal('100000.00'))
+        self.assertTrue(self.account.is_under_threshold(Decimal('50000.00')))
+        self.assertFalse(self.account.is_under_threshold(Decimal('150000.00')))
+
+        self.account.has_limit = False
+        self.account.save()
+        self.assertIsNone(self.account.max_payment_amount)
+        self.assertIsNone(self.account.remaining_capacity)
+        self.assertTrue(self.account.is_under_threshold(Decimal('150000.00')))
+
 
 
 
@@ -811,6 +831,125 @@ class FeeStructureAPITest(TestCase):
         self.fee.refresh_from_db()
 
         self.assertEqual(self.fee.total_amount, 35000)
+
+    def test_create_fee_structure_with_after_24_hours_and_installment_amounts(self):
+        response = self.client.post(
+            '/api/v1/fee-structures/',
+            data=json.dumps({
+                'name': 'CSEET Fee With Slabs',
+                'course': str(self.course.id),
+                'total_amount': 30000,
+                'after_24_hours_till_15_days_amount': 32000,
+                'installment_1_amount': 10000,
+                'installment_2_amount': 9000,
+                'installment_3_amount': 8000,
+                'installment_4_amount': 7000,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 201)
+        data = response.json()['data']
+        self.assertEqual(float(data['total_amount']), 30000.0)
+        self.assertEqual(float(data['after_24_hours_till_15_days_amount']), 32000.0)
+        self.assertEqual(float(data['installment_1_amount']), 10000.0)
+        self.assertEqual(float(data['installment_2_amount']), 9000.0)
+        self.assertEqual(float(data['installment_3_amount']), 8000.0)
+        self.assertEqual(float(data['installment_4_amount']), 7000.0)
+
+        fs = FeeStructure.objects.get(name='CSEET Fee With Slabs')
+        self.assertEqual(float(fs.total_amount), 30000.0)
+        self.assertEqual(float(fs.after_24_hours_till_15_days_amount), 32000.0)
+        self.assertEqual(float(fs.installment_1_amount), 10000.0)
+        self.assertEqual(float(fs.installment_2_amount), 9000.0)
+        self.assertEqual(float(fs.installment_3_amount), 8000.0)
+        self.assertEqual(float(fs.installment_4_amount), 7000.0)
+
+        # Verify fields are returned in list endpoint as well
+        list_response = self.client.get('/api/v1/fee-structures/')
+        self.assertEqual(list_response.status_code, 200)
+        created_item = next(
+            item for item in list_response.json()['data']
+            if item['id'] == str(fs.id)
+        )
+        self.assertEqual(float(created_item['after_24_hours_till_15_days_amount']), 32000.0)
+        self.assertEqual(float(created_item['installment_1_amount']), 10000.0)
+        self.assertEqual(float(created_item['installment_2_amount']), 9000.0)
+        self.assertEqual(float(created_item['installment_3_amount']), 8000.0)
+        self.assertEqual(float(created_item['installment_4_amount']), 7000.0)
+
+    def test_create_fee_structure_optional_amounts_can_be_null_and_do_not_affect_total(self):
+        response = self.client.post(
+            '/api/v1/fee-structures/',
+            data=json.dumps({
+                'name': 'CSEET Fee Null Slabs',
+                'course': str(self.course.id),
+                'icsi_registration_fees': 2000,
+                'icsi_exam_fees': 1000,
+                'after_24_hours_till_15_days_amount': None,
+                'installment_1_amount': None,
+                'installment_2_amount': None,
+                'installment_3_amount': None,
+                'installment_4_amount': None,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 201)
+        data = response.json()['data']
+        self.assertEqual(float(data['total_amount']), 3000.0)
+        self.assertIsNone(data['after_24_hours_till_15_days_amount'])
+        self.assertIsNone(data['installment_1_amount'])
+        self.assertIsNone(data['installment_2_amount'])
+        self.assertIsNone(data['installment_3_amount'])
+        self.assertIsNone(data['installment_4_amount'])
+
+        # Patch to populate and then clear back to null
+        patch_set = self.client.patch(
+            f"/api/v1/fee-structures/{data['id']}/",
+            data=json.dumps({
+                'after_24_hours_till_15_days_amount': 3500,
+                'installment_1_amount': 1500,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(patch_set.status_code, 200)
+        self.assertEqual(float(patch_set.json()['data']['after_24_hours_till_15_days_amount']), 3500.0)
+        self.assertEqual(float(patch_set.json()['data']['installment_1_amount']), 1500.0)
+        self.assertEqual(float(patch_set.json()['data']['total_amount']), 3000.0)
+
+        patch_clear = self.client.patch(
+            f"/api/v1/fee-structures/{data['id']}/",
+            data=json.dumps({
+                'after_24_hours_till_15_days_amount': None,
+                'installment_1_amount': None,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(patch_clear.status_code, 200)
+        self.assertIsNone(patch_clear.json()['data']['after_24_hours_till_15_days_amount'])
+        self.assertIsNone(patch_clear.json()['data']['installment_1_amount'])
+
+    def test_create_fee_structure_negative_optional_amounts_rejected(self):
+        response = self.client.post(
+            '/api/v1/fee-structures/',
+            data=json.dumps({
+                'name': 'Negative Optional Amounts',
+                'course': str(self.course.id),
+                'total_amount': 30000,
+                'after_24_hours_till_15_days_amount': -100,
+                'installment_1_amount': -50,
+                'installment_2_amount': -10,
+                'installment_3_amount': -5,
+                'installment_4_amount': -1,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 400)
+        errors = response.json()['errors']
+        self.assertIn('after_24_hours_till_15_days_amount', errors)
+        self.assertIn('installment_1_amount', errors)
+        self.assertIn('installment_2_amount', errors)
+        self.assertIn('installment_3_amount', errors)
+        self.assertIn('installment_4_amount', errors)
 
     def test_fee_structure_with_syllabus_and_modules_count(self):
         from batches.models import CourseLevel, Syllabus, SyllabusModule
@@ -1844,6 +1983,108 @@ class BankAccountAPITest(TestCase):
 
         self.assertEqual(BankAccount.objects.count(), 0)
 
+    def test_create_bank_account_with_limit_enabled_requires_positive_amount(self):
+        # Missing max_payment_amount when has_limit=True -> 400
+        res = self.client.post(
+            '/api/v1/bank-accounts/',
+            data=json.dumps({
+                'name': 'Limited No Amount',
+                'bank_name': 'HDFC',
+                'account_number': '1111222233',
+                'ifsc_code': 'HDFC0001234',
+                'has_limit': True,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertIn('max_payment_amount', res.json()['errors'])
+
+        # Non-positive max_payment_amount when has_limit=True -> 400
+        res_zero = self.client.post(
+            '/api/v1/bank-accounts/',
+            data=json.dumps({
+                'name': 'Limited Zero Amount',
+                'bank_name': 'HDFC',
+                'account_number': '1111222234',
+                'ifsc_code': 'HDFC0001234',
+                'has_limit': True,
+                'max_payment_amount': '0.00',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_zero.status_code, 400)
+        self.assertIn('max_payment_amount', res_zero.json()['errors'])
+
+        # Valid positive max_payment_amount with has_limit=True -> 201
+        res_ok = self.client.post(
+            '/api/v1/bank-accounts/',
+            data=json.dumps({
+                'name': 'Limited Valid',
+                'bank_name': 'HDFC',
+                'account_number': '1111222235',
+                'ifsc_code': 'HDFC0001234',
+                'has_limit': True,
+                'max_payment_amount': '250000.00',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res_ok.status_code, 201)
+        data = res_ok.json()['data']
+        self.assertTrue(data['has_limit'])
+        self.assertEqual(data['max_payment_amount'], '250000.00')
+        self.assertEqual(data['remaining_capacity'], '250000.00')
+
+    def test_create_and_toggle_bank_account_limit_disabled_clears_amount(self):
+        # Creating with has_limit=False clears any passed max_payment_amount
+        res = self.client.post(
+            '/api/v1/bank-accounts/',
+            data=json.dumps({
+                'name': 'Unlimited Explicit',
+                'bank_name': 'AXIS',
+                'account_number': '5555666677',
+                'ifsc_code': 'UTIB0001234',
+                'has_limit': False,
+                'max_payment_amount': '100000.00',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res.status_code, 201)
+        data = res.json()['data']
+        self.assertFalse(data['has_limit'])
+        self.assertIsNone(data['max_payment_amount'])
+        self.assertIsNone(data['remaining_capacity'])
+        bank_id = data['id']
+
+        # Enable limit via PATCH without amount -> 400
+        res_bad = self.client.patch(
+            f'/api/v1/bank-accounts/{bank_id}/',
+            data=json.dumps({'has_limit': True}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_bad.status_code, 400)
+
+        # Enable limit via PATCH with amount -> 200
+        res_enable = self.client.patch(
+            f'/api/v1/bank-accounts/{bank_id}/',
+            data=json.dumps({'has_limit': True, 'max_payment_amount': '300000.00'}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_enable.status_code, 200)
+        self.assertTrue(res_enable.json()['data']['has_limit'])
+        self.assertEqual(res_enable.json()['data']['max_payment_amount'], '300000.00')
+        self.assertEqual(res_enable.json()['data']['remaining_capacity'], '300000.00')
+
+        # Disable limit via PATCH -> clears max_payment_amount & remaining_capacity
+        res_disable = self.client.patch(
+            f'/api/v1/bank-accounts/{bank_id}/',
+            data=json.dumps({'has_limit': False}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_disable.status_code, 200)
+        self.assertFalse(res_disable.json()['data']['has_limit'])
+        self.assertIsNone(res_disable.json()['data']['max_payment_amount'])
+        self.assertIsNone(res_disable.json()['data']['remaining_capacity'])
+
 
 
 
@@ -2554,4 +2795,505 @@ class AutoStudentFeeCreationTest(TestCase):
         self.assertIn('Auto-verified from admission', payment.note)
 
         print('SUCCESS: Fee is auto-generating on student creation!')
+
+
+class ReceiptBatchNameTest(TestCase):
+    """Verify payment receipts display the student's assigned batch name."""
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        from batches.models import CourseLevel
+
+        User = get_user_model()
+        self.acting_user = User.objects.create_user(
+            username='receipt_counsellor',
+            email='receipt_counsellor@test.com',
+            password='pass1234',
+            role='counsellor',
+        )
+        self.student_user = User.objects.create_user(
+            username='receipt_student',
+            email='receipt_student@test.com',
+            password='pass1234',
+            role='student',
+        )
+        self.course = Course.objects.create(name='Company Secretary', code='CS_RCT_01')
+        self.level = CourseLevel.objects.create(
+            course=self.course,
+            name='CSEET',
+            course_type='cseet',
+            order=1,
+            duration_months=6,
+            fee_amount=Decimal('10000'),
+        )
+        self.fee_structure = FeeStructure.objects.create(
+            name='CSEET Receipt Fee',
+            course=self.course,
+            level=self.level,
+            total_amount=Decimal('10000.00'),
+            token_amount=Decimal('10000.00'),
+            is_active=True,
+            created_by=self.acting_user,
+        )
+
+        dummy_pdf = SimpleUploadedFile(
+            name='dummy.pdf',
+            content=b'%PDF-1.4 dummy',
+            content_type='application/pdf',
+        )
+        dummy_img = SimpleUploadedFile(
+            name='dummy.jpg',
+            content=b'\xff\xd8\xff\xe0 dummy',
+            content_type='image/jpeg',
+        )
+        self.admission = Admission.objects.create(
+            first_name='A',
+            surname='A',
+            father_name='Father',
+            mother_name='Mother',
+            dob=date(2002, 1, 1),
+            category='GENERAL',
+            email='receipt_student@test.com',
+            email_parent='receipt_parent@test.com',
+            phone_student='9876543210',
+            phone_father='9876543211',
+            street='123 Test Street',
+            city='Ahmedabad',
+            state='Gujarat',
+            pincode='380015',
+            country='India',
+            course='cseet',
+            group_module='',
+            batch_attempt='june',
+            attempt_year=2027,
+            location='Ahmedabad',
+            qualification='12TH',
+            reference='self',
+            consent=True,
+            tenth_medium='CBSE',
+            tenth_school='Test High School',
+            tenth_percentage=Decimal('85.50'),
+            tenth_percentile=Decimal('90.00'),
+            twelfth_medium='CBSE',
+            twelfth_school='Test High School',
+            twelfth_percentage=Decimal('82.00'),
+            twelfth_percentile=Decimal('88.00'),
+            doc_signature=dummy_pdf,
+            doc_photo=dummy_img,
+            doc_dob_certificate=dummy_pdf,
+            doc_id_card=dummy_pdf,
+            fee_structure=self.fee_structure,
+            status='enrolled',
+            payment_type='token',
+            payment_amount=Decimal('10000.00'),
+            transaction_id='pay_U2mSV14nAd80it',
+        )
+
+    def test_create_from_admission_assigns_batch_before_receipt_dispatch(self):
+        from unittest.mock import patch
+        from fees.pdf_services import resolve_receipt_batch_name
+
+        captured_batch_names = []
+
+        def _capture_receipt(payment, *args, **kwargs):
+            captured_batch_names.append(resolve_receipt_batch_name(payment=payment))
+
+        with patch('fees.services.send_payment_receipt', side_effect=_capture_receipt):
+            student = StudentService.create_from_admission(
+                admission=self.admission,
+                user=self.student_user,
+                acting_user=self.acting_user,
+            )
+
+        self.assertIsNotNone(student.batch, 'Student should be auto-assigned a batch on enrollment')
+        self.assertEqual(len(captured_batch_names), 1, 'Receipt should be dispatched once during enrollment')
+        self.assertEqual(captured_batch_names[0], student.batch.name)
+        self.assertNotEqual(captured_batch_names[0].lower(), 'cseet')
+
+        # Also verify resolving directly from admission (e.g. Razorpay ADM notification path)
+        self.assertEqual(
+            resolve_receipt_batch_name(admission=self.admission),
+            student.batch.name,
+        )
+
+
+class FeeStructureInstallmentLinkTest(TestCase):
+    """Test linking FeeStructure.installment_1..4_amount to InstallmentPlan/InstallmentItem."""
+
+    def setUp(self):
+        from rest_framework_simplejwt.tokens import AccessToken
+        from batches.models import CourseLevel
+        from students.models import Student
+
+        self.admin = User.objects.create_user(
+            '_inst_adm', '_inst_adm@test.com', 'pass1234', role='admin', is_active=True
+        )
+        self.client = Client(
+            HTTP_AUTHORIZATION=f'Bearer {str(AccessToken.for_user(self.admin))}'
+        )
+        self.course = Course.objects.create(name='CS Executive', code='CSEXEC_INST')
+        self.level = CourseLevel.objects.create(
+            course=self.course,
+            name='CS Executive',
+            course_type='cs_executive',
+            order=2,
+            duration_months=9,
+            fee_amount=Decimal('30000'),
+        )
+        self.student_user = User.objects.create_user(
+            username='inst_stu_1',
+            email='inst_stu_1@test.com',
+            password='pass1234',
+            role='student',
+            phone='9876543210',
+        )
+        self.admission = Admission.objects.create(
+            first_name='Inst',
+            surname='Student',
+            father_name='Father',
+            mother_name='Mother',
+            dob=date(2001, 5, 10),
+            category='GENERAL',
+            email='inst_stu_1@test.com',
+            email_parent='inst_parent_1@test.com',
+            phone_student='9876543210',
+            phone_father='9876543211',
+            street='123 Main St',
+            city='Ahmedabad',
+            state='Gujarat',
+            pincode='380001',
+            country='India',
+            course='cs_executive',
+            group_module='all',
+            batch_attempt='june',
+            attempt_year=2027,
+            location='Ahmedabad',
+            qualification='12TH',
+            reference='self',
+            consent=True,
+            tenth_medium='CBSE',
+            tenth_school='School',
+            tenth_percentage=Decimal('85.00'),
+            tenth_percentile=Decimal('90.00'),
+            twelfth_medium='CBSE',
+            twelfth_school='School',
+            twelfth_percentage=Decimal('84.00'),
+            twelfth_percentile=Decimal('88.00'),
+            status='enrolled',
+            payment_type='finance',
+        )
+        self.student = Student.objects.create(
+            admission=self.admission,
+            user=self.student_user,
+            first_name='Inst',
+            surname='Student',
+            father_name='Father',
+            mother_name='Mother',
+            dob=date(2001, 5, 10),
+            email='inst_stu_1@test.com',
+            phone_student='9876543210',
+            phone_father='9876543211',
+            street='123 Main St',
+            city='Ahmedabad',
+            state='Gujarat',
+            pincode='380001',
+            course='cs_executive',
+            group_module='all',
+            batch_attempt='june',
+            qualification='12th',
+            location='Ahmedabad',
+        )
+
+    def test_create_installment_plan_from_fee_structure_when_items_omitted(self):
+        fs = FeeStructure.objects.create(
+            name='Exec With 4 Installments',
+            course=self.course,
+            level=self.level,
+            total_amount=Decimal('30000.00'),
+            installment_1_amount=Decimal('10000.00'),
+            installment_2_amount=Decimal('9000.00'),
+            installment_3_amount=Decimal('8000.00'),
+            installment_4_amount=Decimal('7000.00'),  # sum=34000 != total_amount=30000
+        )
+        sf = StudentFee.objects.create(
+            student=self.student,
+            fee_structure=fs,
+            total_amount=Decimal('30000.00'),
+        )
+
+        start = date(2026, 12, 1)
+        response = self.client.post(
+            '/api/v1/installments/create/',
+            data=json.dumps({
+                'student_fee_id': str(sf.id),
+                'start_date': start.isoformat(),
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 201, response.json())
+        plan_data = response.json()['data']
+        self.assertEqual(plan_data['status'], 'approved')  # CS Executive <= 4 installments
+        items = plan_data['items']
+        self.assertEqual(len(items), 4)
+        self.assertEqual(
+            [Decimal(str(i['amount'])) for i in items],
+            [Decimal('10000.00'), Decimal('9000.00'), Decimal('8000.00'), Decimal('7000.00')],
+        )
+        self.assertEqual(
+            [i['due_date'] for i in items],
+            [
+                (start + timedelta(days=30)).isoformat(),
+                (start + timedelta(days=60)).isoformat(),
+                (start + timedelta(days=90)).isoformat(),
+                (start + timedelta(days=120)).isoformat(),
+            ],
+        )
+
+    def test_create_installment_plan_omitted_items_without_fee_structure_defaults_rejected(self):
+        fs = FeeStructure.objects.create(
+            name='Exec No Installments',
+            course=self.course,
+            level=self.level,
+            total_amount=Decimal('30000.00'),
+        )
+        sf = StudentFee.objects.create(
+            student=self.student,
+            fee_structure=fs,
+            total_amount=Decimal('30000.00'),
+        )
+
+        response = self.client.post(
+            '/api/v1/installments/create/',
+            data=json.dumps({'student_fee_id': str(sf.id)}),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('does not have installment amounts configured', response.json()['message'])
+
+    def test_student_fee_api_does_not_auto_assign_installments_from_fee_structure(self):
+        fs = FeeStructure.objects.create(
+            name='Exec 2 Installments',
+            course=self.course,
+            level=self.level,
+            total_amount=Decimal('25000.00'),
+            installment_1_amount=Decimal('15000.00'),
+            installment_2_amount=Decimal('12000.00'),
+        )
+        response = self.client.post(
+            '/api/v1/student-fees/',
+            data=json.dumps({
+                'student': str(self.student.id),
+                'fee_structure': str(fs.id),
+                'total_amount': 25000,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 201, response.json())
+        plans = response.json()['data']['installment_plans']
+        self.assertEqual(len(plans), 0)
+
+    def test_custom_items_still_enforce_amount_due_validation(self):
+        fs = FeeStructure.objects.create(
+            name='Exec Custom Items Check',
+            course=self.course,
+            level=self.level,
+            total_amount=Decimal('30000.00'),
+            installment_1_amount=Decimal('16000.00'),
+            installment_2_amount=Decimal('16000.00'),
+        )
+        sf = StudentFee.objects.create(
+            student=self.student,
+            fee_structure=fs,
+            total_amount=Decimal('30000.00'),
+        )
+        bad_res = self.client.post(
+            '/api/v1/installments/create/',
+            data=json.dumps({
+                'student_fee_id': str(sf.id),
+                'items': [{'amount': 10000, 'due_date': '2027-01-01'}],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(bad_res.status_code, 400)
+
+        ok_res = self.client.post(
+            '/api/v1/installments/create/',
+            data=json.dumps({
+                'student_fee_id': str(sf.id),
+                'items': [
+                    {'amount': 15000, 'due_date': '2027-01-01'},
+                    {'amount': 15000, 'due_date': '2027-02-01'},
+                ],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(ok_res.status_code, 201)
+        self.assertEqual(len(ok_res.json()['data']['items']), 2)
+
+    def test_enrollment_create_student_fee_does_not_auto_assign_installment_plan(self):
+        from fees.services import create_student_fee
+
+        fs = FeeStructure.objects.create(
+            name='Exec 3 Installments Enrollment',
+            course=self.course,
+            level=self.level,
+            total_amount=Decimal('30000.00'),
+            installment_1_amount=Decimal('12000.00'),
+            installment_2_amount=Decimal('10000.00'),
+            installment_3_amount=Decimal('10000.00'),
+        )
+        self.admission.fee_structure = fs
+        self.admission.save(update_fields=['fee_structure'])
+
+        sf = create_student_fee(self.student, acting_user=self.admin)
+        plan = sf.installment_plans.first()
+        self.assertIsNotNone(plan)
+        items = list(plan.items.order_by('due_date'))
+        # Must remain single default lumpsum item — NOT auto-assigned 3 installments
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].amount, Decimal('30000.00'))
+
+    def test_receipt_shows_installment_chronology_1_2_3_4(self):
+        from django.template.loader import get_template
+        from fees.pdf_services import (
+            resolve_receipt_payment_type_and_installment,
+            _reportlab_receipt_pdf,
+        )
+        from fees.utils import create_installment_plan_from_fee_structure
+
+        fs = FeeStructure.objects.create(
+            name='Exec 4 Installments Receipt',
+            course=self.course,
+            level=self.level,
+            total_amount=Decimal('30000.00'),
+            token_amount=Decimal('9000.00'),
+            installment_1_amount=Decimal('10000.00'),
+            installment_2_amount=Decimal('9000.00'),
+            installment_3_amount=Decimal('8000.00'),
+            installment_4_amount=Decimal('7000.00'),
+        )
+        sf = StudentFee.objects.create(
+            student=self.student,
+            fee_structure=fs,
+            total_amount=Decimal('30000.00'),
+        )
+        plan, items = create_installment_plan_from_fee_structure(sf, created_by=self.admin)
+        self.assertEqual(len(items), 4)
+
+        # Even if admission had a token payment matching installment 2's amount,
+        # paying installment 2 must still be classified as 2nd Installment.
+        self.admission.payment_type = 'token'
+        self.admission.payment_amount = Decimal('9000.00')
+        self.admission.save(update_fields=['payment_type', 'payment_amount'])
+
+        expected = [
+            (1, '1st', '1st Installment (1 of 4)'),
+            (2, '2nd', '2nd Installment (2 of 4)'),
+            (3, '3rd', '3rd Installment (3 of 4)'),
+            (4, '4th', '4th Installment (4 of 4)'),
+        ]
+        template = get_template('fees/receipt.html')
+        for idx, (exp_num, exp_ord, exp_label) in enumerate(expected):
+            payment = Payment.objects.create(
+                student=self.student,
+                student_fee=sf,
+                installment_item=items[idx],
+                amount=items[idx].amount,
+                payment_mode='online',
+                transaction_ref=f'TXN-INST-{exp_num}',
+                status='verified',
+                payment_date=date(2026, 12, 4) + timedelta(days=30 * idx),
+            )
+            pt, info = resolve_receipt_payment_type_and_installment(payment, admission=self.admission)
+            self.assertEqual(pt, 'installment')
+            self.assertEqual(info['installment_number'], exp_num)
+            self.assertEqual(info['total_installments'], 4)
+            self.assertEqual(info['installment_ordinal'], exp_ord)
+            self.assertEqual(info['installment_label'], exp_label)
+
+            # Verify HTML template rendering includes chronology
+            html = template.render({
+                'receipt_no': payment.receipt_number,
+                'receipt_date': '04 Dec, 2026',
+                'student_name': self.student.full_name,
+                'amount': f'₹{payment.amount:,.2f}',
+                'amount_words': 'Rupees Only',
+                'batch_name': 'CS_EXEC_JUNE_27_101',
+                'payment_type': pt,
+                'installment_ordinal': info['installment_ordinal'],
+                'installment_label': info['installment_label'],
+                'payment_mode': 'online',
+                'transaction_ref': payment.transaction_ref,
+                'transaction_date': '04 Dec, 2026',
+            })
+            self.assertIn(exp_label, html)
+            self.assertIn(f'Installment ({exp_ord})', html)
+
+            # Verify ReportLab PDF generates cleanly with installment chronology
+            rl_buf = _reportlab_receipt_pdf({
+                'receipt_no': payment.receipt_number,
+                'receipt_date': '04 Dec, 2026',
+                'student_name': self.student.full_name,
+                'amount': f'Rs. {payment.amount:,.2f}',
+                'amount_words': 'Rupees Only',
+                'batch_name': 'CS_EXEC_JUNE_27_101',
+                'payment_type': pt,
+                'installment_ordinal': info['installment_ordinal'],
+                'installment_label': info['installment_label'],
+                'payment_mode': 'online',
+                'transaction_ref': payment.transaction_ref,
+                'transaction_date': '04 Dec, 2026',
+            })
+            self.assertTrue(rl_buf.getvalue().startswith(b'%PDF'))
+
+    def test_token_and_full_payment_receipts_do_not_show_installment_chronology(self):
+        from fees.pdf_services import resolve_receipt_payment_type_and_installment
+
+        fs = FeeStructure.objects.create(
+            name='Exec Token Check',
+            course=self.course,
+            level=self.level,
+            total_amount=Decimal('30000.00'),
+            token_amount=Decimal('5000.00'),
+        )
+        sf = StudentFee.objects.create(
+            student=self.student,
+            fee_structure=fs,
+            total_amount=Decimal('30000.00'),
+        )
+        self.admission.payment_type = 'token'
+        self.admission.payment_amount = Decimal('5000.00')
+        self.admission.save(update_fields=['payment_type', 'payment_amount'])
+
+        token_payment = Payment.objects.create(
+            student=self.student,
+            admission=self.admission,
+            student_fee=sf,
+            amount=Decimal('5000.00'),
+            payment_mode='online',
+            transaction_ref='TXN-TOKEN-1',
+            status='verified',
+            payment_date=date(2026, 12, 4),
+        )
+        pt, info = resolve_receipt_payment_type_and_installment(token_payment, admission=self.admission)
+        self.assertEqual(pt, 'token')
+        self.assertIsNone(info['installment_number'])
+        self.assertEqual(info['installment_label'], '')
+
+        full_payment = Payment.objects.create(
+            student=self.student,
+            student_fee=sf,
+            amount=Decimal('30000.00'),
+            payment_mode='online',
+            transaction_ref='TXN-FULL-1',
+            status='verified',
+            payment_date=date(2026, 12, 4),
+        )
+        pt_full, info_full = resolve_receipt_payment_type_and_installment(full_payment, admission=self.admission)
+        self.assertEqual(pt_full, 'full')
+        self.assertIsNone(info_full['installment_number'])
+        self.assertEqual(info_full['installment_label'], '')
+
+
+
 

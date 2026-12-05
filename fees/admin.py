@@ -4,7 +4,9 @@ from fees.models import *
 @admin.register(FeeStructure)
 class FeeStructureAdmin(admin.ModelAdmin):
     list_display = ('id', 'name', 'course', 'level', 'syllabus', 'batch', 'total_amount', 'icsi_registration_fees',
-                    'icsi_exam_fees', 'token_amount', 'description', 'is_active',
+                    'icsi_exam_fees', 'token_amount', 'after_24_hours_till_15_days_amount',
+                    'installment_1_amount', 'installment_2_amount', 'installment_3_amount', 'installment_4_amount',
+                    'description', 'is_active',
                     'created_by', 'created_at',)
     search_fields = ('name', 'description')
     list_filter = ('course', 'level', 'syllabus', 'updated_at', 'created_by', 'batch', 'created_at', 'is_active',)
@@ -55,9 +57,10 @@ class RefundAdmin(admin.ModelAdmin):
 
 @admin.register(BankAccount)
 class BankAccountAdmin(admin.ModelAdmin):
+    list_display = ('id', 'name', 'bank_name', 'account_number', 'ifsc_code', 'branch_name', 'is_active', 'has_limit', 'created_at', 'max_payment_amount', 'credited_amount', 'total_credited_amount', 'remaining_capacity', 'last_reset_at')
     list_display = (
         'id', 'name', 'bank_name', 'account_number', 'ifsc_code', 'branch_name',
         'razorpay_account_id', 'is_active', 'created_at', 'max_payment_amount',
     )
     search_fields = ('name',)
-    list_filter = ('created_at', 'is_active',)
+    list_filter = ('created_at', 'is_active', 'has_limit',)

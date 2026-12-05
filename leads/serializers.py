@@ -747,12 +747,14 @@ class SalesDailyPlanSerializer(serializers.ModelSerializer):
             plan_date = attrs.get('plan_date', instance.plan_date)
             start_time = attrs.get('start_time', instance.start_time)
             end_time = attrs.get('end_time', instance.end_time)
+            plan_status = attrs.get('status', instance.status)
             scratch_pk = instance.pk
         else:
             user = request.user if request else getattr(instance, 'user', None)
-            plan_date = attrs.get('plan_date')
+            plan_date = attrs.get('plan_date') or timezone.localdate()
             start_time = attrs.get('start_time')
             end_time = attrs.get('end_time')
+            plan_status = attrs.get('status', 'scheduled')
             scratch_pk = None
 
         scratch = SalesDailyPlan(
@@ -761,6 +763,7 @@ class SalesDailyPlanSerializer(serializers.ModelSerializer):
             plan_date=plan_date,
             start_time=start_time,
             end_time=end_time,
+            status=plan_status,
         )
         try:
             scratch.clean()

@@ -1,3 +1,4 @@
+from decimal import Decimal
 from django.db import models
 from django.conf import settings
 import uuid
@@ -14,10 +15,19 @@ PAYMENT_MODE_CHOICES = [
 
 PAYMENT_STATUS_CHOICES = [
     ('approval_pending', 'Approval Pending'),
+    ('received', 'Received'),
+    ('collected', 'Collected'),
+    ('deposited', 'Deposited'),
+    ('credited', 'Credited'),
+    ('bounced', 'Bounced'),
     ('level_1_approved', 'Level 1 Approved'),
+    ('approved', 'Approved'),
     ('verified', 'Verified'),
     ('rejected', 'Rejected'),
 ]
+
+FINAL_APPROVED_PAYMENT_STATUSES = ('verified', 'approved', 'credited')
+PENDING_PAYMENT_STATUSES = ('approval_pending', 'received', 'collected', 'deposited', 'level_1_approved')
 
 FEE_STATUS_CHOICES = [
     ('approval_pending', 'Approval Pending'),
@@ -118,6 +128,26 @@ class FeeStructure(models.Model):
     institute_fees_module_5 = models.DecimalField(
         max_digits=10, decimal_places=2, default=0,
         verbose_name='Institute Fees for Module 5'
+    )
+    after_24_hours_till_15_days_amount = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True,
+        verbose_name='After 24 Hours Till 15 Days Amount'
+    )
+    installment_1_amount = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True,
+        verbose_name='1st Installment Amount'
+    )
+    installment_2_amount = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True,
+        verbose_name='2nd Installment Amount'
+    )
+    installment_3_amount = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True,
+        verbose_name='3rd Installment Amount'
+    )
+    installment_4_amount = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True,
+        verbose_name='4th Installment Amount'
     )
     description = models.TextField(blank=True)
     is_active   = models.BooleanField(default=True)
@@ -434,6 +464,26 @@ class Payment(models.Model):
     verified_at       = models.DateTimeField(null=True, blank=True)
     payment_date      = models.DateField()
     note              = models.TextField(blank=True)
+
+    # ── Cheque Lifecycle Details ─────────────────────────────────────────────
+    payer_bank_name      = models.CharField(max_length=200, blank=True, help_text="Payer's bank name printed on the cheque.")
+    cheque_number        = models.CharField(max_length=100, blank=True, help_text="Cheque number.")
+    name_on_cheque       = models.CharField(max_length=200, blank=True, help_text="Account holder / drawer name on the cheque.")
+    cheque_date          = models.DateField(null=True, blank=True, help_text="Date written on the cheque.")
+    deposited_amount     = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True, help_text="Amount deposited via cheque.")
+    deposit_bank_account = models.ForeignKey(
+        'BankAccount', on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='deposited_cheque_payments',
+        help_text="Institute bank account where the cheque was deposited.",
+    )
+    deposit_date         = models.DateField(null=True, blank=True, help_text="Date the cheque was deposited in bank.")
+    deposit_slip         = models.FileField(upload_to='payments/deposit_slips/', null=True, blank=True)
+    collected_at         = models.DateTimeField(null=True, blank=True)
+    deposited_at         = models.DateTimeField(null=True, blank=True)
+    credited_at          = models.DateTimeField(null=True, blank=True)
+    bounced_at           = models.DateTimeField(null=True, blank=True)
+    bounce_reason        = models.TextField(blank=True)
+
     created_at        = models.DateTimeField(auto_now_add=True)
     updated_at        = models.DateTimeField(auto_now=True)
 
@@ -520,7 +570,30 @@ class BankAccount(models.Model):
     m_id      = models.CharField(max_length=100, blank=True, null=True, help_text="UPI ID for generating UPI payment links")
     razorpay_account_id = models.CharField(max_length=100, blank=True, null=True, help_text="Razorpay Linked Account ID (e.g. acc_...) for Route transfers")
     is_active   = models.BooleanField(default=True)
-    max_payment_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    has_limit   = models.BooleanField(
+        default=False,
+        help_text="Whether a payment limit is enforced on this bank account.",
+    )
+    max_payment_amount = models.DecimalField(
+        max_digits=12, decimal_places=2, null=True, blank=True,
+        help_text="Total account limit (remains unchanged as cheques are credited).",
+    )
+    credited_amount = models.DecimalField(
+        max_digits=12, decimal_places=2, default=Decimal('0.00'),
+        help_text="Amount credited into this bank account in the current limit cycle.",
+    )
+    total_credited_amount = models.DecimalField(
+        max_digits=14, decimal_places=2, default=Decimal('0.00'),
+        help_text="Lifetime total amount credited into this bank account across all cycles.",
+    )
+    remaining_capacity = models.DecimalField(
+        max_digits=12, decimal_places=2, null=True, blank=True,
+        help_text="Remaining account capacity (max_payment_amount - credited_amount).",
+    )
+    last_reset_at = models.DateTimeField(
+        null=True, blank=True,
+        help_text="Timestamp when this account's limit cycle was last auto-reset.",
+    )
     created_at  = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -533,16 +606,78 @@ class BankAccount(models.Model):
     def __str__(self):
         return f"{self.name} — {self.bank_name} ({self.account_number})"
 
+    @property
+    def is_limit_reached(self):
+        """Return True if a limit is enabled and remaining capacity is exhausted (<= 0)."""
+        if not self.has_limit or self.max_payment_amount is None:
+            return False
+        if self.remaining_capacity is not None:
+            return Decimal(str(self.remaining_capacity)) <= Decimal('0.00')
+        return Decimal(str(self.credited_amount or 0)) >= Decimal(str(self.max_payment_amount))
+
+    @property
+    def is_available_for_credit(self):
+        """Return True if this account is active and still has open capacity for credit."""
+        return bool(self.is_active) and not self.is_limit_reached
+
+    def save(self, *args, **kwargs):
+        if not self.has_limit:
+            self.max_payment_amount = None
+            self.remaining_capacity = None
+        elif self.max_payment_amount is not None:
+            credited = Decimal(str(self.credited_amount or 0))
+            self.remaining_capacity = max(
+                Decimal('0.00'),
+                Decimal(str(self.max_payment_amount)) - credited,
+            )
+        else:
+            self.remaining_capacity = None
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def reset_all_limited_accounts_if_exhausted(cls):
+        """
+        If all active bank accounts with has_limit=True have reached capacity
+        (remaining_capacity <= 0), reset credited_amount to 0 and restore
+        remaining_capacity to max_payment_amount for all of them.
+
+        Must be called inside a transaction.atomic() block.
+        Returns True if a cycle reset was performed, False otherwise.
+        """
+        from django.utils import timezone
+
+        limited_accounts = list(
+            cls.objects.select_for_update().filter(
+                is_active=True,
+                has_limit=True,
+                max_payment_amount__isnull=False,
+            )
+        )
+        if not limited_accounts:
+            return False
+
+        if not all(acc.is_limit_reached for acc in limited_accounts):
+            return False
+
+        now = timezone.now()
+        for acc in limited_accounts:
+            acc.credited_amount = Decimal('0.00')
+            acc.remaining_capacity = acc.max_payment_amount
+            acc.last_reset_at = now
+            acc.save(update_fields=['credited_amount', 'remaining_capacity', 'last_reset_at'])
+        return True
+
     def is_under_threshold(self, amount):
-        """Return True if the sum of verified payments in the current financial year plus amount is <= max_payment_amount."""
-        if self.max_payment_amount is None:
+        """Return True if no limit is enabled or credited/verified payments in the current cycle plus amount is <= max_payment_amount."""
+        if not self.has_limit or self.max_payment_amount is None:
             return True
-            
+        if self.is_limit_reached:
+            return False
+
         from django.utils import timezone
         from .models import Payment
         from django.db.models import Sum
-        from decimal import Decimal
-        
+
         now = timezone.now()
         if now.month >= 4:
             start_date = now.replace(month=4, day=1, hour=0, minute=0, second=0, microsecond=0)
@@ -550,12 +685,20 @@ class BankAccount(models.Model):
         else:
             start_date = now.replace(year=now.year - 1, month=4, day=1, hour=0, minute=0, second=0, microsecond=0)
             end_date = now.replace(month=4, day=1, hour=0, minute=0, second=0, microsecond=0)
-            
-        total_paid = Payment.objects.filter(
+
+        non_cheque_qs = Payment.objects.filter(
             student__admission__bank_account=self,
             payment_date__gte=start_date.date(),
             payment_date__lt=end_date.date(),
-            status='verified'
-        ).aggregate(total=Sum('amount'))['total'] or Decimal('0')
-        
-        return (Decimal(total_paid) + Decimal(amount)) <= self.max_payment_amount
+            status__in=FINAL_APPROVED_PAYMENT_STATUSES,
+        ).exclude(
+            deposit_bank_account=self,
+            status='credited',
+        )
+        if self.last_reset_at:
+            non_cheque_qs = non_cheque_qs.filter(created_at__gte=self.last_reset_at)
+
+        non_cheque_paid = non_cheque_qs.aggregate(total=Sum('amount'))['total'] or Decimal('0')
+
+        total_used = Decimal(str(non_cheque_paid)) + Decimal(str(self.credited_amount or 0))
+        return (total_used + Decimal(str(amount))) <= Decimal(str(self.max_payment_amount))

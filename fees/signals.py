@@ -24,7 +24,7 @@ def payment_status_changed(sender, instance, created, **kwargs):
     """
     payment_status = getattr(instance, 'status', None)
 
-    if payment_status in ('approval_pending', 'level_1_approved') and instance.student_fee_id:
+    if payment_status in ('approval_pending', 'received', 'collected', 'deposited', 'level_1_approved') and instance.student_fee_id:
         try:
             from students.models import CourseUpgrade
             CourseUpgrade.objects.filter(
@@ -35,7 +35,7 @@ def payment_status_changed(sender, instance, created, **kwargs):
             logger.error(f"CourseUpgrade payment_submitted update error: {e}")
         return
 
-    if payment_status not in ('verified', 'approved'):
+    if payment_status not in ('verified', 'approved', 'credited'):
         return
 
     try:
