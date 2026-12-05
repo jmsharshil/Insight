@@ -148,17 +148,8 @@ class StudentService:
         except Exception as exc:
             logger.error(f"ID card generation failed for student {student.id}: {exc}")
 
-        # Delegate fee logic (StudentFee + InstallmentPlan + verified Payment if applicable)
-        # to fees.services to avoid duplication with admission approval flow.
-        try:
-            from fees.services import create_student_fee
-            create_student_fee(student, acting_user)
-        except Exception as exc:
-            logger.error(
-                f"Fee creation failed for student {student.admission_number} "
-                f"(admission {admission.id}): {exc}. Student profile created successfully; "
-                "fees can be assigned manually."
-            )
+        # Auto-assign batch BEFORE creating student fee/receipt so the generated
+        # payment receipt immediately includes the student's assigned batch name.
         try:
             from batches.services import auto_assign_batch
             auto_assign_batch(student)
@@ -177,6 +168,18 @@ class StudentService:
             logger.error(
                 f"Combo future batch assignment failed for student {student.admission_number} "
                 f"(admission {admission.id}): {exc}"
+            )
+
+        # Delegate fee logic (StudentFee + InstallmentPlan + verified Payment if applicable)
+        # to fees.services to avoid duplication with admission approval flow.
+        try:
+            from fees.services import create_student_fee
+            create_student_fee(student, acting_user)
+        except Exception as exc:
+            logger.error(
+                f"Fee creation failed for student {student.admission_number} "
+                f"(admission {admission.id}): {exc}. Student profile created successfully; "
+                "fees can be assigned manually."
             )
 
         # Notify staff and admins about new admission completed / student created

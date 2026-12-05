@@ -15,7 +15,7 @@ class AuthUserConfig(AppConfig):
         import os
         import sys
 
-        if any(cmd in sys.argv for cmd in ('test', 'migrate', 'makemigrations', 'collectstatic')):
+        if any(cmd in sys.argv for cmd in ('test', 'migrate', 'makemigrations', 'collectstatic', 'generate_form_qrs')):
             return
 
         is_main_process = (

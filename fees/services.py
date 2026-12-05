@@ -75,7 +75,9 @@ def create_student_fee(student, acting_user=None):
         logger.warning(f"StudentFee already existed for student {student.admission_number}")
         return student_fee
 
-    # Create InstallmentPlan + default 1 item (lumpsum)
+    # Create InstallmentPlan + default 1 item (lumpsum).
+    # Do NOT auto-assign FeeStructure installment_1..4_amount plans here;
+    # installments are opt-in via POST /api/v1/installments/create/ (e.g. if SchoFee finance is rejected).
     level_name = getattr(fs.level, 'name', '') or getattr(fs.course, 'name', '') or admission.course
     num_items = 1
     plan_status = get_installment_plan_status(level_name, num_items)
@@ -107,7 +109,7 @@ def create_student_fee(student, acting_user=None):
             existing_payment.installment_item = item
         existing_payment.save(update_fields=['student', 'student_fee', 'installment_item', 'updated_at'])
 
-        if existing_payment.status == 'verified':
+        if existing_payment.status in ('verified', 'approved', 'credited'):
             if plan.status == 'pending_approval':
                 plan.status = 'approved'
                 plan.approved_by = acting_user
@@ -481,20 +483,16 @@ def send_payment_receipt(payment, force_regenerate=False, resend_notifications=T
         if not pdf_attachment:
             try:
                 logger.info(f"Direct ReportLab fallback triggered for payment {payment.id}")
-                from .pdf_services import _reportlab_receipt_pdf
+                from .pdf_services import (
+                    _reportlab_receipt_pdf,
+                    resolve_receipt_batch_name,
+                    resolve_receipt_payment_type_and_installment,
+                )
                 from core.number_utils import num2words
-                rl_batch = 'N/A'
-                try:
-                    if (
-                        getattr(payment, 'student_fee', None)
-                        and getattr(payment.student_fee, 'fee_structure', None)
-                        and getattr(payment.student_fee.fee_structure, 'batch', None)
-                    ):
-                        rl_batch = payment.student_fee.fee_structure.batch.name
-                    elif adm and getattr(adm, 'course', None):
-                        rl_batch = str(adm.course)
-                except Exception:
-                    pass
+                rl_batch = resolve_receipt_batch_name(payment=payment, admission=adm)
+                rl_payment_type, rl_inst_info = resolve_receipt_payment_type_and_installment(
+                    payment, admission=adm
+                )
 
                 rl_context = {
                     'receipt_no': payment.receipt_number or f"REC-{payment.id}",
@@ -503,7 +501,11 @@ def send_payment_receipt(payment, force_regenerate=False, resend_notifications=T
                     'amount': f"Rs. {payment.amount:,.2f}",
                     'amount_words': num2words(payment.amount),
                     'batch_name': rl_batch,
-                    'payment_type': getattr(adm, 'payment_type', 'installment') if adm else 'installment',
+                    'payment_type': rl_payment_type,
+                    'installment_number': rl_inst_info['installment_number'],
+                    'total_installments': rl_inst_info['total_installments'],
+                    'installment_ordinal': rl_inst_info['installment_ordinal'],
+                    'installment_label': rl_inst_info['installment_label'],
                     'payment_mode': payment.payment_mode or 'N/A',
                     'transaction_ref': payment.transaction_ref or 'N/A',
                     'transaction_date': template_context.get('payment_date', ''),

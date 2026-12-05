@@ -191,8 +191,11 @@ class SalesDailyActivityView(APIView):
         activity_date = serializer.validated_data.get('activity_date') or timezone.localdate()
         name = serializer.validated_data.get('name', '')
 
-        # Auto-link to the day's plan if one exists (first matching plan for the date)
-        plan = SalesDailyPlan.objects.filter(user=request.user, plan_date=activity_date).first()
+        # Auto-link to the day's active plan if one exists (first matching non-cancelled plan for the date)
+        plan = SalesDailyPlan.objects.filter(
+            user=request.user,
+            plan_date=activity_date,
+        ).exclude(status='cancelled').first()
 
         # Always create NEW activity to support multiple per user per day (name helps distinguish them)
         activity = SalesDailyActivity.objects.create(
@@ -445,35 +448,46 @@ class SalesDailyPlanView(APIView):
         return Response(serializer.data)
 
     def post(self, request):
-        serializer = SalesDailyPlanSerializer(data=request.data, context={'request': request})
+        plan_id = request.data.get('id') or request.data.get('plan_id')
+        existing_plan = None
+        if plan_id:
+            try:
+                existing_plan = SalesDailyPlan.objects.get(id=plan_id, user=request.user)
+            except SalesDailyPlan.DoesNotExist:
+                return Response({'detail': 'Plan with specified ID not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        serializer = SalesDailyPlanSerializer(
+            existing_plan,
+            data=request.data,
+            partial=bool(existing_plan),
+            context={'request': request},
+        )
         serializer.is_valid(raise_exception=True)
-        plan_date = serializer.validated_data.get('plan_date') or timezone.localdate()
-        description = serializer.validated_data.get('description', '')
-        event_type = serializer.validated_data.get('type', '')
-        start_time = serializer.validated_data.get('start_time')
-        end_time = serializer.validated_data.get('end_time')
-        place = serializer.validated_data.get('place', '')
-        self_vehicle = request.data.get('self_vehicle', False)
+        plan_date = serializer.validated_data.get('plan_date') or (existing_plan.plan_date if existing_plan else timezone.localdate())
+        description = serializer.validated_data.get('description', existing_plan.description if existing_plan else '')
+        event_type = serializer.validated_data.get('type', existing_plan.type if existing_plan else '')
+        start_time = serializer.validated_data.get('start_time', existing_plan.start_time if existing_plan else None)
+        end_time = serializer.validated_data.get('end_time', existing_plan.end_time if existing_plan else None)
+        place = serializer.validated_data.get('place', existing_plan.place if existing_plan else '')
+        plan_status = serializer.validated_data.get('status', existing_plan.status if existing_plan else 'scheduled')
+        self_vehicle = request.data.get('self_vehicle', existing_plan.self_vehicle if existing_plan else False)
         
         # Parse self_vehicle to boolean if it comes as string
         if isinstance(self_vehicle, str):
             self_vehicle = self_vehicle.lower() in ('true', 'yes', '1')
 
-        plan_id = request.data.get('id') or request.data.get('plan_id')
-        if plan_id:
-            try:
-                plan = SalesDailyPlan.objects.get(id=plan_id, user=request.user)
-                plan.plan_date = plan_date
-                plan.description = description
-                plan.type = event_type
-                plan.start_time = start_time
-                plan.end_time = end_time
-                plan.place = place
-                plan.self_vehicle = self_vehicle
-                plan.save()
-                created = False
-            except SalesDailyPlan.DoesNotExist:
-                return Response({'detail': 'Plan with specified ID not found.'}, status=status.HTTP_404_NOT_FOUND)
+        if existing_plan:
+            plan = existing_plan
+            plan.plan_date = plan_date
+            plan.description = description
+            plan.type = event_type
+            plan.start_time = start_time
+            plan.end_time = end_time
+            plan.place = place
+            plan.status = plan_status
+            plan.self_vehicle = self_vehicle
+            plan.save()
+            created = False
         else:
             plan = SalesDailyPlan.objects.create(
                 user=request.user,
@@ -483,6 +497,7 @@ class SalesDailyPlanView(APIView):
                 start_time=start_time,
                 end_time=end_time,
                 place=place,
+                status=plan_status,
                 self_vehicle=self_vehicle,
             )
             created = True
@@ -1197,62 +1212,7 @@ class SalesActivityPhotoView(APIView):
             else:
                 reading.save()
 
-            # If both start and end odometer photos exist, notify approvers
-            if (
-                start_photo
-                and end_photo
-                and start_photo.odometer_kms is not None
-                and end_photo.odometer_kms is not None
-            ):
-                try:
-                    staff_name = activity.user.name or activity.user.email
-                    vtype_label = reading.get_vehicle_type_display()
-                    title = 'New Odometer Reading for Approval'
-                    body = (
-                        f"{staff_name} submitted an odometer reading for {activity.activity_date} "
-                        f"({reading.total_kms} km, {vtype_label} @ ₹{reading.expense_per_km}/km "
-                        f"= ₹{reading.total_expense})."
-                    )
-                    metadata = {
-                        'odometer_reading_id': str(reading.id),
-                        'sales_activity_id': str(activity.id),
-                        'type': 'odometer_submitted',
-                    }
-                    from django.contrib.auth import get_user_model
-
-                    approver_roles = ['super_admin', 'accountant']
-                    approver_filter = get_role_filter_q(approver_roles)
-                    if activity.user.branch_id:
-                        approver_filter |= (
-                            get_role_filter_q(['branch_manager'])
-                            & Q(branch_id=activity.user.branch_id)
-                        )
-                    User = get_user_model()
-                    approvers = list(User.objects.filter(
-                        approver_filter,
-                        is_active=True,
-                    ).distinct())
-                    from auth_user.models import NotificationHistory
-
-                    already_notified = set(
-                        NotificationHistory.objects.filter(
-                            notification_type='sales',
-                            data__odometer_reading_id=str(reading.id),
-                            user_id__in=[approver.id for approver in approvers],
-                        ).values_list('user_id', flat=True)
-                    )
-                    for approver in approvers:
-                        if approver.id in already_notified:
-                            continue
-                        send_system_notification(
-                            user_id=str(approver.id),
-                            title=title,
-                            body=body,
-                            metadata=metadata,
-                            notification_type='sales',
-                        )
-                except Exception as e:
-                    logger.error(f"Failed to notify approvers for odometer reading {reading.id}: {e}")
+            # Odometer reading approval submission notification disabled per user request.
 
         resp_data = SalesActivityPhotoSerializer(photo, context={'request': request}).data
         if attendance_info:

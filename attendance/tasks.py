@@ -471,6 +471,9 @@ def detect_missing_scans_all_branches():
         
         # Also run EOD staff absentees check for target_date
         auto_mark_staff_absentees_eod(target_date=target_date)
+
+        # Also notify any pending dynamic employee/sales violations
+        notify_pending_employee_violations(lookback_days=2)
         
         return "\n".join(results)
     except Exception as exc:
@@ -541,6 +544,19 @@ def auto_mark_staff_absentees_eod(target_date=None):
         if records_to_create:
             EmployeeAttendanceRecord.objects.bulk_create(records_to_create, ignore_conflicts=True)
             logger.info(f"Auto-marked {len(records_to_create)} staff members for {today}.")
+            absent_user_ids = [r.user_id for r in records_to_create if r.status == 'absent']
+            if absent_user_ids:
+                from .notifications import notify_employee_attendance_violation
+                absent_recs = EmployeeAttendanceRecord.objects.filter(
+                    date=today,
+                    user_id__in=absent_user_ids,
+                    status='absent',
+                ).select_related('user', 'branch', 'branch__organization')
+                for rec in absent_recs:
+                    try:
+                        notify_employee_attendance_violation(rec, today=today)
+                    except Exception as ne:
+                        logger.error(f"Failed to notify absent violation for user {rec.user_id}: {ne}")
             
         # For staff who applied for half-day leave but never checked out:
         # they did not complete 5 hours of check-in check-out, so mark as absent
@@ -553,24 +569,127 @@ def auto_mark_staff_absentees_eod(target_date=None):
             ).values_list('applied_by_id', flat=True)
         )
         if half_day_leave_user_ids:
-            EmployeeAttendanceRecord.objects.filter(
-                date=today,
-                user_id__in=half_day_leave_user_ids,
-                checked_in_at__isnull=False,
-                checked_out_at__isnull=True,
-            ).update(status='absent')
+            half_day_absent_ids = list(
+                EmployeeAttendanceRecord.objects.filter(
+                    date=today,
+                    user_id__in=half_day_leave_user_ids,
+                    checked_in_at__isnull=False,
+                    checked_out_at__isnull=True,
+                ).values_list('id', flat=True)
+            )
+            if half_day_absent_ids:
+                EmployeeAttendanceRecord.objects.filter(id__in=half_day_absent_ids).update(status='absent')
+                from .notifications import notify_employee_attendance_violation
+                for rec in EmployeeAttendanceRecord.objects.filter(
+                    id__in=half_day_absent_ids
+                ).select_related('user', 'branch', 'branch__organization'):
+                    try:
+                        notify_employee_attendance_violation(
+                            rec, today=today, allow_today_missing_checkout=True
+                        )
+                    except Exception as ne:
+                        logger.error(f"Failed to notify half-day missing-checkout violation for user {rec.user_id}: {ne}")
 
         # Mark other missing checkouts as half-day
-        updated_count = EmployeeAttendanceRecord.objects.filter(
-            date=today,
-            checked_in_at__isnull=False,
-            checked_out_at__isnull=True,
-        ).exclude(user_id__in=half_day_leave_user_ids).update(status='half_day')
+        missing_checkout_ids = list(
+            EmployeeAttendanceRecord.objects.filter(
+                date=today,
+                checked_in_at__isnull=False,
+                checked_out_at__isnull=True,
+            ).exclude(user_id__in=half_day_leave_user_ids).values_list('id', flat=True)
+        )
+        updated_count = 0
+        if missing_checkout_ids:
+            updated_count = EmployeeAttendanceRecord.objects.filter(
+                id__in=missing_checkout_ids
+            ).update(status='half_day')
+            from .notifications import notify_employee_attendance_violation
+            for rec in EmployeeAttendanceRecord.objects.filter(
+                id__in=missing_checkout_ids
+            ).select_related('user', 'branch', 'branch__organization'):
+                try:
+                    notify_employee_attendance_violation(
+                        rec, today=today, allow_today_missing_checkout=True
+                    )
+                except Exception as ne:
+                    logger.error(f"Failed to notify missing_checkout violation for user {rec.user_id}: {ne}")
         if updated_count > 0:
             logger.info(f"Auto-marked {updated_count} staff members as half_day for missing checkout on {today}.")
             
     except Exception as exc:
         logger.error(f"auto_mark_staff_absentees_eod error: {exc}")
+
+
+def notify_pending_employee_violations(lookback_days=2):
+    """
+    Periodic task to detect and notify any recent unnotified employee violations
+    matching GET /api/v1/attendance/employee/violations/:
+      1. EmployeeAttendanceRecord violations: late, absent (working days), and
+         past-date missing check-outs (date < today).
+      2. SalesDailyActivity violations (sales_check_in_selfie, sales_missing_photo)
+         whose 30-minute grace period after end_time has elapsed.
+
+    Deduplication is handled inside notify_employee_violation() via violation_key
+    in NotificationHistory.data.
+    """
+    try:
+        from datetime import timedelta
+        from django.db.models import Q
+        from .models import EmployeeAttendanceRecord
+        from .notifications import (
+            notify_employee_attendance_violation,
+            notify_sales_activity_violations,
+        )
+        from leads.models import SalesDailyActivity
+        from leads.serializers import SalesDailyActivitySerializer
+
+        today = timezone.localtime(timezone.now()).date()
+        cutoff_date = today - timedelta(days=max(0, int(lookback_days)))
+
+        attendance_notifs = 0
+        sales_notifs = 0
+
+        # 1. Recent EmployeeAttendanceRecord violations
+        att_qs = EmployeeAttendanceRecord.objects.filter(
+            date__gte=cutoff_date,
+        ).filter(
+            Q(status__in=['late', 'absent'])
+            | (Q(status='checkout_pending') & Q(date__lt=today))
+            | (Q(checked_out_at__isnull=True, checked_in_at__isnull=False) & Q(date__lt=today))
+        ).select_related('user', 'branch', 'branch__organization')
+
+        for rec in att_qs:
+            try:
+                attendance_notifs += notify_employee_attendance_violation(rec, today=today)
+            except Exception as ne:
+                logger.error(f"[notify_pending_employee_violations] Attendance rec {rec.id} failed: {ne}")
+
+        # 2. Recent SalesDailyActivity violations (grace period elapsed)
+        sales_qs = SalesDailyActivity.objects.filter(
+            Q(activity_date__gte=cutoff_date) | Q(to_date__gte=cutoff_date)
+        ).select_related('user', 'user__branch', 'user__organization', 'plan').prefetch_related('photos', 'timings')
+
+        sales_serializer = SalesDailyActivitySerializer()
+        for act in sales_qs:
+            try:
+                act_violations = sales_serializer.get_violations(act)
+                if act_violations:
+                    sales_notifs += notify_sales_activity_violations(act, violations=act_violations)
+            except Exception as se:
+                logger.error(f"[notify_pending_employee_violations] Sales activity {act.id} failed: {se}")
+
+        if attendance_notifs or sales_notifs:
+            logger.info(
+                f"[notify_pending_employee_violations] Created {attendance_notifs} attendance "
+                f"and {sales_notifs} sales violation notifications."
+            )
+        return {
+            'attendance_notifications': attendance_notifs,
+            'sales_notifications': sales_notifs,
+        }
+    except Exception as exc:
+        logger.error(f"notify_pending_employee_violations error: {exc}", exc_info=True)
+        return {'error': str(exc)}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

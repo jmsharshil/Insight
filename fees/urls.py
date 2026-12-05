@@ -3,7 +3,7 @@ from .views import (
     FeeStructureListView, FeeStructureDetailView,
     StudentFeeListView, StudentFeeDetailView, StudentFeeByStudentView,
     InstallmentPlanListView, InstallmentPlanCreateView, InstallmentPlanApproveView,
-    PaymentListView, PaymentDetailView, PaymentVerifyView, PaymentReceiptRegenerateView,
+    PaymentListView, StudentPaymentDetailView, PaymentDetailView, PaymentVerifyView, PaymentReceiptRegenerateView,
     RefundListView, RefundCreateView, RefundUpdateView,
     BankAccountListView, BankAccountDetailView,
     FeeReportView,
@@ -38,6 +38,7 @@ urlpatterns = [
 
     # ── Payments ───────────────────────────────────────────────────────────
     path('payments/', PaymentListView.as_view(), name='payment-list'),
+    path('payments/<int:admission_id>/', StudentPaymentDetailView.as_view(), name='admission-payment-detail'),
     path('payments/<uuid:pk>/', PaymentDetailView.as_view(), name='payment-detail'),
     path('payments/<uuid:pk>/verify/', PaymentVerifyView.as_view(), name='payment-verify'),
     path('payments/<uuid:pk>/regenerate-receipt/', PaymentReceiptRegenerateView.as_view(), name='payment-regenerate-receipt'),

@@ -14,7 +14,7 @@ class AuditlogConfig(AppConfig):
         import sys
 
         # Prevent during tests and migrations
-        if any(cmd in sys.argv for cmd in ('test', 'migrate', 'makemigrations', 'collectstatic')):
+        if any(cmd in sys.argv for cmd in ('test', 'migrate', 'makemigrations', 'collectstatic', 'generate_form_qrs')):
             return
 
         # Prevent duplicate starts

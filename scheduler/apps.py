@@ -16,7 +16,7 @@ class SchedulerConfig(AppConfig):
 
     def ready(self):
         # Prevent during tests or management commands that run before DB is ready
-        if any(cmd in sys.argv for cmd in ("test", "makemigrations", "migrate", "check", "showmigrations")):
+        if any(cmd in sys.argv for cmd in ("test", "makemigrations", "migrate", "check", "showmigrations", "generate_form_qrs")):
             return
 
         # Prevent duplicate starts
@@ -88,6 +88,7 @@ class SchedulerConfig(AppConfig):
         from attendance.tasks import (
             detect_missing_scans_all_branches,
             auto_mark_student_absentees,
+            notify_pending_employee_violations,
         )
         TaskScheduler.register(
             "accrue_monthly_leaves",
@@ -101,6 +102,7 @@ class SchedulerConfig(AppConfig):
         TaskScheduler.register("cleanup_old_notifications", cleanup_old_notifications)
         TaskScheduler.register("detect_missing_scans_all_branches", detect_missing_scans_all_branches)
         TaskScheduler.register("auto_mark_student_absentees", auto_mark_student_absentees)
+        TaskScheduler.register("notify_pending_employee_violations", notify_pending_employee_violations)
         from leads.tasks import send_sales_plan_reminders, send_custom_sales_plan_reminders, auto_start_sales_activities
         TaskScheduler.register("send_sales_plan_reminders", send_sales_plan_reminders)
         TaskScheduler.register("send_custom_sales_plan_reminders", send_custom_sales_plan_reminders)
@@ -228,6 +230,12 @@ class SchedulerConfig(AppConfig):
                 "task_type": "auto_mark_student_absentees",
                 "interval_seconds": 600,         # every 10 minutes
                 "delay_seconds": 120,            # 2 min after startup (let DB settle first)
+                "max_retries": 3,
+            },
+            {
+                "task_type": "notify_pending_employee_violations",
+                "interval_seconds": 600,         # every 10 minutes
+                "delay_seconds": 180,            # 3 min after startup
                 "max_retries": 3,
             },
             {
