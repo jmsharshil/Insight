@@ -151,14 +151,14 @@ ROLE_PERMISSIONS = {
     },
     'exam_supervisor': {
         'default_modules': ['support', 
-            'attendance', 'exams', 'notifications', 'payroll', 'settings', 'leave', 'reimbursements',
+            'attendance', 'exams', 'leave','notifications', 'payroll', 'settings', 'leave', 'reimbursements',
         ],
         'canDelete': False,
         'canExport': False,
     },
     'paper_checker': {
         'default_modules': ['support', 
-            'exams', 'notifications', 'payroll', 'settings', 'leave', 'reimbursements',
+            'exams', 'leave','notifications', 'payroll', 'settings', 'leave', 'reimbursements',
         ],
         'canDelete': False,
         'canExport': False,

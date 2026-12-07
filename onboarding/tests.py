@@ -1373,7 +1373,7 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
             _setup_payment_bank_and_notify(admission)
 
         admission.refresh_from_db()
-        self.assertEqual(admission.total_fees, Decimal('45000'))
+        self.assertEqual(admission.total_fees, Decimal('50000'))
         self.assertEqual(admission.payment_amount, Decimal('50000'))
         self.assertEqual(mock_create_link.call_args.kwargs['amount'], Decimal('50000'))
 
@@ -1387,7 +1387,7 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
         with patch('fees.services.send_payment_receipt'):
             student = StudentService.create_from_admission(admission, student_user)
         student_fee = StudentFee.objects.get(student=student)
-        self.assertEqual(student_fee.total_amount, Decimal('45000'))
+        self.assertEqual(student_fee.total_amount, Decimal('50000'))
 
         institute_paid_admission = _make_admission(
             email='icsi_through_institute@example.com',
@@ -1396,6 +1396,37 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
             icsi_fees_payment='pay_through_institute',
         )
         self.assertEqual(institute_paid_admission.total_fees, Decimal('50000'))
+
+        # CSEET full syllabus token payment ignores ICSI fees for both choices
+        cseet_fs = FeeStructure.objects.create(
+            name='CSEET_JUNE_27_TEST',
+            course=self.course,
+            level=self.level,
+            attempt='june',
+            year=2027,
+            institute_fees_all_modules=50000,
+            total_amount=50000,
+            icsi_registration_fees=7500,
+            icsi_exam_fees=1500,
+            token_amount=10000,
+            is_active=True,
+        )
+        for icsi_choice in ('pay_yourself', 'pay_through_institute'):
+            cseet_adm = _make_admission(
+                email=f'cseet_{icsi_choice}@example.com',
+                phone_student='9876543240',
+                course='cseet',
+                batch_attempt='june',
+                attempt_year=2027,
+                fee_structure=cseet_fs,
+                group_module='full',
+                payment_type='token',
+                payment_choice='online',
+                icsi_fees_payment=icsi_choice,
+                status='form_pending',
+            )
+            self.assertEqual(cseet_adm.total_fees, Decimal('50000'))
+            self.assertEqual(cseet_adm.remaining_fees, Decimal('40000'))
 
     def test_payment_history_token_fee_details(self):
         admission = _make_admission(

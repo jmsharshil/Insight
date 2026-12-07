@@ -23,23 +23,19 @@
             overflow: hidden;
         }
 
-        .watermark {
+        .watermark-logo {
             position: absolute;
-            top: 50%;
+            top: 52%;
             left: 50%;
-            transform: rotate(-38deg) translate(-50%, -50%);
-            font-size: 110px;
-            font-weight: 900;
-            color: rgba(237, 124, 49, 0.12);
+            transform: translate(-50%, -50%) rotate(-35deg);
+            width: 380px;
+            max-width: 70%;
+            max-height: 380px;
+            object-fit: contain;
+            opacity: 0.12;
             z-index: -1;
             pointer-events: none;
-            letter-spacing: 12px;
-            border: 8px solid rgba(237, 124, 49, 0.18);
-            padding: 10px 60px;
-            text-transform: uppercase;
-            opacity: 0.85;
-            text-shadow: 0 0 15px rgba(237, 124, 49, 0.25);
-            /* Playwright compatibility tweaks */
+            user-select: none;
             -webkit-print-color-adjust: exact;
             print-color-adjust: exact;
         }
@@ -142,7 +138,9 @@
 
 <body>
     <div class="receipt-container">
-        <div class="watermark">PAID</div>
+        {% if logo_url %}
+        <img src="{{ logo_url }}" alt="" class="watermark-logo">
+        {% endif %}
         <div class="header">
             <div class="contact-info">
                 <div style="font-size: 15px; font-weight: bold; color: #ed7c31; letter-spacing: 0.3px;">

@@ -3294,6 +3294,68 @@ class FeeStructureInstallmentLinkTest(TestCase):
         self.assertIsNone(info_full['installment_number'])
         self.assertEqual(info_full['installment_label'], '')
 
+    def test_receipt_background_logo_watermark_reportlab_and_html(self):
+        import base64
+        from io import BytesIO
+        from PIL import Image
+        from django.template.loader import get_template
+        from fees.pdf_services import (
+            _get_watermark_logo_png_bytes,
+            _reportlab_receipt_pdf,
+        )
+
+        # Build a tiny in-memory logo PNG (white bg + orange center square)
+        img = Image.new('RGB', (40, 40), (255, 255, 255))
+        for x in range(10, 30):
+            for y in range(10, 30):
+                img.putpixel((x, y), (237, 124, 49))
+        buf = BytesIO()
+        img.save(buf, format='PNG')
+        logo_data_uri = 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode('utf-8')
+
+        wm_bytes = _get_watermark_logo_png_bytes(logo_data_uri, opacity=0.12)
+        self.assertIsNotNone(wm_bytes)
+        wm_img = Image.open(BytesIO(wm_bytes)).convert('RGBA')
+        center_px = wm_img.getpixel((wm_img.width // 2, wm_img.height // 2))
+        # Alpha should be scaled to ~12% (int(255 * 0.12) == 30)
+        self.assertGreater(center_px[3], 0)
+        self.assertLessEqual(center_px[3], 35)
+
+        pdf_buf = _reportlab_receipt_pdf({
+            'receipt_no': 'RCT-202612-0001',
+            'receipt_date': '07 Dec, 2026',
+            'student_name': 'Test Student',
+            'amount': 'Rs. 10,000.00',
+            'amount_words': 'Ten Thousand Rupees Only',
+            'batch_name': 'CSEET_JUNE_27_101',
+            'payment_type': 'full',
+            'payment_mode': 'online',
+            'transaction_ref': 'TXN-WM-01',
+            'transaction_date': '07 Dec, 2026',
+            'logo_url': logo_data_uri,
+        })
+        pdf_bytes = pdf_buf.getvalue()
+        self.assertTrue(pdf_bytes.startswith(b'%PDF'))
+        self.assertIn(b'/Subtype /Image', pdf_bytes)
+
+        # HTML template renders logo watermark and no longer has PAID text watermark
+        html = get_template('fees/receipt.html').render({
+            'receipt_no': 'RCT-202612-0001',
+            'receipt_date': '07 Dec, 2026',
+            'student_name': 'Test Student',
+            'amount': '₹10,000.00',
+            'amount_words': 'Ten Thousand Rupees Only',
+            'batch_name': 'CSEET_JUNE_27_101',
+            'payment_type': 'full',
+            'payment_mode': 'online',
+            'transaction_ref': 'TXN-WM-01',
+            'transaction_date': '07 Dec, 2026',
+            'logo_url': logo_data_uri,
+        })
+        self.assertIn('class="watermark-logo"', html)
+        self.assertNotIn('<div class="watermark">PAID</div>', html)
+
+
 
 
 

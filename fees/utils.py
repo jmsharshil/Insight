@@ -127,15 +127,11 @@ def create_installment_plan_from_fee_structure(
     return plan, created_items
 
 
-def select_bank_accounts_for_payment(amount, limit=None):
+def select_bank_accounts_for_payment(amount, limit=None, require_razorpay_linked_account=False):
     """Return a shuffled list of active BankAccount objects that either have no limit
     enabled (has_limit=False / max_payment_amount is None) or whose max_payment_amount
     is greater than or equal to the total payments received in the current financial year
     plus the given amount.
-def select_bank_accounts_for_payment(amount, limit=None, require_razorpay_linked_account=False):
-    """Return a shuffled list of active BankAccount objects whose max_payment_amount
-    is either unset (None) or greater than or equal to the total payments received
-    in the current financial year plus the given amount.
 
     Args:
         amount (Decimal): The payment amount to compare against thresholds.

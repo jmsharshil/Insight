@@ -247,8 +247,8 @@ def _assign_fee_structure(admission):
 def _get_module_fee(fee_structure, group_module, icsi_fees_payment=None):
     """
     Resolves the fee component from the fee structure matching the student's group_module selection.
-    Falls back to institute_fees_all_modules or total_amount if specific module fee is not set.
-    Adjusts payable amount based on icsi_fees_payment ('pay_yourself' vs 'pay_through_institute').
+    Falls back to total_amount or institute_fees_all_modules if a specific module fee is not set.
+    Does not add or deduct ICSI fees regardless of icsi_fees_payment.
     """
     return get_module_fee(fee_structure, group_module, icsi_fees_payment=icsi_fees_payment)
 

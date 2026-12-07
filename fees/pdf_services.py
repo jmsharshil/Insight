@@ -20,6 +20,71 @@ if sys.version_info < (3, 9):
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_RECEIPT_LOGO_URL = 'https://insightsinstitutes.blob.core.windows.net/media/insight.png'
+_WATERMARK_LOGO_CACHE = {}
+
+
+def _get_watermark_logo_png_bytes(logo_url=None, opacity: float = 0.12):
+    """
+    Fetch (or decode) the institute logo and return translucent PNG bytes suitable
+    for drawing as a centered background watermark on PDF receipts.
+    Results are cached in memory per (source, opacity). Returns None on failure.
+    """
+    source = (logo_url or DEFAULT_RECEIPT_LOGO_URL or '').strip()
+    if not source:
+        return None
+
+    cache_key = (source, round(float(opacity), 3))
+    if cache_key in _WATERMARK_LOGO_CACHE:
+        return _WATERMARK_LOGO_CACHE[cache_key]
+
+    try:
+        import os
+        import base64
+        from PIL import Image
+
+        raw_bytes = None
+        if source.startswith('data:image/') and ';base64,' in source:
+            raw_bytes = base64.b64decode(source.split(';base64,', 1)[1])
+        elif source.startswith(('http://', 'https://')):
+            import requests
+            resp = requests.get(source, timeout=3)
+            if resp.status_code == 200 and resp.content:
+                raw_bytes = resp.content
+        elif os.path.isfile(source):
+            with open(source, 'rb') as f:
+                raw_bytes = f.read()
+
+        if not raw_bytes:
+            return None
+
+        img = Image.open(BytesIO(raw_bytes)).convert('RGBA')
+        pixels = list(img.getdata())
+
+        # If image has no transparency (e.g. solid white background), strip near-white background
+        has_transparency = any(p[3] < 250 for p in pixels)
+        alpha_factor = max(0.0, min(1.0, float(opacity)))
+        faded = []
+        for r, g, b, a in pixels:
+            if not has_transparency and r > 245 and g > 245 and b > 245:
+                faded.append((255, 255, 255, 0))
+            else:
+                faded.append((r, g, b, int(a * alpha_factor)))
+        img.putdata(faded)
+
+        bbox = img.getbbox()
+        if bbox:
+            img = img.crop(bbox)
+
+        out = BytesIO()
+        img.save(out, format='PNG')
+        png_bytes = out.getvalue()
+        _WATERMARK_LOGO_CACHE[cache_key] = png_bytes
+        return png_bytes
+    except Exception as exc:
+        logger.warning(f"Failed to prepare receipt watermark logo from '{source[:80]}': {exc}")
+        return None
+
 
 def resolve_receipt_batch_name(payment=None, admission=None, student=None):
     """
@@ -485,7 +550,40 @@ def _reportlab_receipt_pdf(context):
     ]))
     elements.append(footer_table)
 
-    doc.build(elements)
+    # Background institute logo watermark (drawn before page flowables)
+    wm_bytes = _get_watermark_logo_png_bytes(
+        context.get('logo_url') or DEFAULT_RECEIPT_LOGO_URL,
+        opacity=0.12,
+    )
+
+    def _draw_logo_watermark(canvas_obj, doc_obj):
+        if not wm_bytes:
+            return
+        try:
+            from reportlab.lib.utils import ImageReader
+            page_w, page_h = doc_obj.pagesize
+            max_box = 12.5 * cm
+            cx = page_w / 2.0
+            # Center in the main receipt body area (slightly below the header)
+            cy = page_h * 0.48
+            canvas_obj.saveState()
+            canvas_obj.translate(cx, cy)
+            canvas_obj.rotate(35)
+            canvas_obj.drawImage(
+                ImageReader(BytesIO(wm_bytes)),
+                -max_box / 2.0,
+                -max_box / 2.0,
+                width=max_box,
+                height=max_box,
+                mask='auto',
+                preserveAspectRatio=True,
+                anchor='c',
+            )
+            canvas_obj.restoreState()
+        except Exception as wm_err:
+            logger.warning(f"Failed to draw receipt watermark logo: {wm_err}")
+
+    doc.build(elements, onFirstPage=_draw_logo_watermark, onLaterPages=_draw_logo_watermark)
     buffer.seek(0)
     return buffer
 
@@ -611,7 +709,7 @@ def generate_payment_receipt_pdf(payment):
             ),
             # 'school_name': getattr(settings, 'SCHOOL_NAME', 'Your School Name'),
             # 'school_address': getattr(settings, 'SCHOOL_ADDRESS', ''),
-            'logo_url': 'https://insightsinstitutes.blob.core.windows.net/media/insight.png',
+            'logo_url': DEFAULT_RECEIPT_LOGO_URL,
             'signature_url': processed_sig_url,
         }
         
