@@ -52,3 +52,21 @@ def sync_payslip_on_employee_attendance_change(sender, instance, **kwargs):
         )
     except Exception as e:
         logger.error(f"[ATTENDANCE SIGNAL] Error syncing payslip for employee {getattr(instance, 'user_id', None)}: {e}")
+
+
+@receiver(post_save, sender='attendance.EmployeeAttendanceRecord')
+def notify_on_employee_attendance_violation(sender, instance, created, **kwargs):
+    """
+    Whenever an EmployeeAttendanceRecord is created or updated into a violation
+    state (late, absent on a working day, or past-date missing check-out),
+    send a deduplicated in-app + FCM notification to the employee and relevant
+    admins / branch managers.
+    """
+    try:
+        from attendance.notifications import notify_employee_attendance_violation
+        notify_employee_attendance_violation(instance)
+    except Exception as e:
+        logger.error(
+            f"[ATTENDANCE SIGNAL] Error notifying violation for employee "
+            f"{getattr(instance, 'user_id', None)}: {e}"
+        )

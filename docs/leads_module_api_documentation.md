@@ -142,7 +142,6 @@ Leads list with filters for conversion rate tracking. Lost leads with reasons.
   "street": "123 MG Road",
   "city": "Ahmedabad",
   "state": "Gujarat",
-  "qualification": "appearing_12",
   "reference": "google",
   "reference_name": "Friend Referral",
   "consent": true,
@@ -169,7 +168,7 @@ Leads list with filters for conversion rate tracking. Lost leads with reasons.
 ```
 
 #### Qualification-Based Validation Rules:
-- If `qualification != 'appearing_12'`, 12th education details are required: `twelfth_medium`, `twelfth_school`, `twelfth_percentage`, `twelfth_percentile`.
+- `qualification` is optional. If supplied as anything other than `'appearing_12'`, 12th education details are required: `twelfth_medium`, `twelfth_school`, `twelfth_percentage`, `twelfth_percentile`.
 - If `qualification` is in `['pass_12', 'cseet_pass', 'post_graduate']`, graduation details are required: `grad_university`, `grad_college`, `grad_last_sem`.
 
 ---

@@ -1,6 +1,21 @@
 from rest_framework import serializers
 
 from .models import (Student,ParentLink,BatchHistory,InventoryIssue,DigitalIDCard,StudentStatusHistory,STUDENT_STATUS_CHOICES,CourseUpgrade,)
+from fees.serializers import StudentFeeDetailSerializer
+from onboarding.models import Admission
+from onboarding.serializers import AdmissionDetailSerializer
+
+
+class AdmissionAcademicUpdateSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Admission
+        fields = [
+            'twelfth_percentage',
+            'twelfth_percentile',
+            'cseet_percentage',
+            'cs_executive_percentage',
+            'cs_professional_percentage',
+        ]
 
 
 class IssuedInventoryItemSerializer(serializers.Serializer):
@@ -155,6 +170,8 @@ class StudentDetailSerializer(serializers.ModelSerializer):
     id_card_ready = serializers.BooleanField(read_only=True)
     branch_name = serializers.CharField(source='branch.name', default=None)
     issued_items = serializers.SerializerMethodField()
+    admission = AdmissionDetailSerializer(read_only=True)
+    fees = StudentFeeDetailSerializer(source='student_fees', many=True, read_only=True)
 
 
     gender_display = serializers.CharField(source="get_gender_display", read_only=True)

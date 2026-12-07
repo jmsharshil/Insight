@@ -2244,8 +2244,21 @@ class EmployeeViolationsAPIView(SafeAPIView):
         qs = qs.exclude(status__in=NON_WORKING_STATUS_CHOICES)
 
         # Convert to violation-style response (consistent with student violations)
+        from datetime import timedelta
+        from attendance.notifications import (
+            notify_employee_attendance_violation,
+            notify_sales_activity_violations,
+        )
+        recent_notif_cutoff = today - timedelta(days=2)
+
         violation_list = []
         for rec in qs:
+            if rec.date and rec.date >= recent_notif_cutoff:
+                try:
+                    notify_employee_attendance_violation(rec, today=today)
+                except Exception as ne:
+                    logger.warning(f"Employee violation notification failed for record {rec.id}: {ne}")
+
             v_type = 'late_entry' if rec.status == 'late' else \
                      'no_show' if rec.status == 'absent' else \
                      'missing_checkout'
@@ -2304,6 +2317,12 @@ class EmployeeViolationsAPIView(SafeAPIView):
             sales_serializer = SalesDailyActivitySerializer(context={'request': request})
             for act in sales_qs:
                 act_violations = sales_serializer.get_violations(act)
+                act_end_date = act.to_date or act.activity_date
+                if act_violations and act_end_date and act_end_date >= recent_notif_cutoff:
+                    try:
+                        notify_sales_activity_violations(act, violations=act_violations)
+                    except Exception as se:
+                        logger.warning(f"Sales violation notification failed for activity {act.id}: {se}")
                 for i, v in enumerate(act_violations):
                     violation_list.append({
                         'id': f"sales_viol_{act.id}_{i}",

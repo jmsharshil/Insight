@@ -4,6 +4,7 @@ from decimal import Decimal
 from datetime import datetime, date, time, timedelta
 from django.db import models
 from django.utils import timezone
+from django.utils.dateparse import parse_date
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
@@ -32,11 +33,70 @@ LEAVE_APPROVE_ROLES = ['branch_manager', 'cmo', 'head_coordinator', 'super_admin
 POLICY_EDIT_ROLES = ['super_admin', 'branch_manager']
 LATE_ENTRY_ADMIN = ['branch_manager', 'admin_senior_executive']
 HOLIDAY_EDIT_ROLES = ['branch_manager', 'super_admin']
+FRIDAY_CUTOFF_ROLES = {'faculty', 'exam_supervisor', 'paper_checker'}
 
 
 def _user_role(user):
     from core.utils import get_user_role
     return get_user_role(user)
+
+
+def _is_friday_cutoff_user(user):
+    """
+    Friday 12:00 PM weekly cutoff applies to any user who has
+    faculty, exam_supervisor, or paper_checker as a primary or secondary (additional) role.
+    """
+    if hasattr(user, 'get_all_roles'):
+        return bool(user.get_all_roles().intersection(FRIDAY_CUTOFF_ROLES))
+    roles = set()
+    primary_role = getattr(user, 'role', None)
+    if primary_role:
+        roles.add(primary_role)
+    additional = getattr(user, 'additional_roles', None)
+    if additional and isinstance(additional, (list, tuple, set)):
+        roles.update(additional)
+    return bool(roles.intersection(FRIDAY_CUTOFF_ROLES))
+
+
+def _validate_leave_submission_window(user, leave_type, from_date, policy=None, now=None):
+    """
+    Enforce leave submission timing rules:
+    - Sick leave: can be applied anytime (bypasses Friday cutoff and notice period).
+    - Primary or secondary role in {faculty, exam_supervisor, paper_checker}:
+      Casual/Paid leave for any week (Mon-Sun) must be applied before 12:00 PM
+      on the Friday of the preceding week.
+    - Other staff (excluding student/parents):
+      Must apply at least `min_advance_days` (default 3) days in advance.
+    """
+    if leave_type == 'sick':
+        return None
+
+    now = timezone.localtime(now or timezone.now())
+    today = now.date()
+    primary_role = getattr(user, 'role', None)
+
+    if _is_friday_cutoff_user(user):
+        # Monday of the week in which the requested leave starts
+        leave_monday = from_date - timedelta(days=from_date.weekday())
+        prev_friday = leave_monday - timedelta(days=3)
+        deadline = timezone.make_aware(
+            datetime.combine(prev_friday, time(12, 0)),
+            timezone.get_current_timezone(),
+        )
+        if now >= deadline:
+            return (
+                'Casual and paid leave applications must be submitted before '
+                '12:00 PM on the Friday of the preceding week.'
+            )
+        return None
+
+    if primary_role not in ['student', 'parents']:
+        advance = (from_date - today).days
+        min_advance_days = policy.min_advance_days if policy else 3
+        if advance < min_advance_days:
+            return f"Leave must be requested at least {min_advance_days} days in advance."
+
+    return None
 
 
 def notify(recipient_user_id, title, body, metadata=None, email_template=None, email_context=None, email_subject=None):
@@ -124,10 +184,12 @@ class LeaveListCreateView(APIView):
             return Response({'success': False, 'message': 'Validation failed.', 'errors': ser.errors}, status=status.HTTP_400_BAD_REQUEST)
 
         d = ser.validated_data
-        today = timezone.now().date()
+        now = timezone.localtime(timezone.now())
+        today = now.date()
+        is_friday_cutoff_role = _is_friday_cutoff_user(request.user)
 
-        # Peak months restriction (April, May, June) for paid/sick leave, except for faculty
-        if role != 'faculty' and d.get('leave_type') in ['paid', 'sick']:
+        # Peak months restriction (April, May, June) for paid leave, except for faculty
+        if role != 'faculty' and d.get('leave_type') == 'paid':
             curr = d['from_date']
             has_restricted = False
             while curr <= d.get('to_date', d['from_date']):
@@ -139,36 +201,21 @@ class LeaveListCreateView(APIView):
             if has_restricted:
                 return Response({
                     'success': False,
-                    'message': 'Paid and Sick leave applications are blocked during April, May, and June for your role. You can only apply for Unpaid/Casual leave.'
+                    'message': 'Paid leave applications are blocked during April, May, and June for your role. You can only apply for Unpaid/Casual leave.'
                 }, status=status.HTTP_400_BAD_REQUEST)
-
-        # Friday 12 PM deadline — only blocks leaves for the strictly NEXT calendar week
-        # (Mon–Sun). Current-week and 2+ week-out leaves are not affected.
-        if role not in ['student', 'parents'] and d['leave_type'] != 'sick':
-            now = timezone.now()
-            today_local = timezone.localtime(now).date()
-            leave_start = d['from_date']
-
-            # Monday of the week the leave falls in
-            leave_monday = leave_start - timedelta(days=leave_start.weekday())
-
-            # Monday of next calendar week relative to today
-            days_to_next_monday = (7 - today_local.weekday()) % 7 or 7
-            next_monday = today_local + timedelta(days=days_to_next_monday)
-
-            # Only enforce the Friday 12 PM cutoff for next week's leaves
-            if leave_monday == next_monday:
-                prev_friday = leave_monday - timedelta(days=3)
-                deadline = timezone.make_aware(datetime.combine(prev_friday, time(12, 0)))
-                if now > deadline:
-                    return Response({
-                        'success': False,
-                        'message': 'Leave applications for the upcoming week must be submitted before 12:00 PM on Friday of the preceding week.'
-                    }, status=status.HTTP_400_BAD_REQUEST)
 
         # Past date check (except sick leave or students)
         if d['leave_type'] != 'sick' and d['from_date'] < today and role not in ['student', 'parents']:
             return Response({'success': False, 'message': 'Leave date cannot be in the past.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Friday noon deadline applies to users with faculty, exam_supervisor,
+        # or paper_checker as a primary or secondary role (for casual and paid leave).
+        if is_friday_cutoff_role:
+            cutoff_error = _validate_leave_submission_window(
+                request.user, d['leave_type'], d['from_date'], now=now
+            )
+            if cutoff_error:
+                return Response({'success': False, 'message': cutoff_error}, status=status.HTTP_400_BAD_REQUEST)
 
         # Get branch and policy
         bid = request.data.get('branch_id') or get_user_branch_id(request.user)
@@ -205,14 +252,13 @@ class LeaveListCreateView(APIView):
 
         policy = LeavePolicy.objects.filter(branch_id=bid, leave_type=d.get('leave_type'), is_active=True).first() if bid and d.get('leave_type') else None
 
-        # Advance notice check (except sick leave or students)
-        if policy and d['leave_type'] != 'sick' and role not in ['student', 'parents']:
-            advance = (d['from_date'] - today).days
-            if advance < policy.min_advance_days:
-                return Response({
-                    'success': False,
-                    'message': f"Leave must be requested at least {policy.min_advance_days} days in advance.",
-                }, status=status.HTTP_400_BAD_REQUEST)
+        # Other staff need at least the configured notice period (3 days by default).
+        if not is_friday_cutoff_role:
+            notice_error = _validate_leave_submission_window(
+                request.user, d['leave_type'], d['from_date'], policy=policy, now=now
+            )
+            if notice_error:
+                return Response({'success': False, 'message': notice_error}, status=status.HTTP_400_BAD_REQUEST)
 
         # Calculate total days
         sandwich = policy.sandwich_rule if policy else False
@@ -235,11 +281,11 @@ class LeaveListCreateView(APIView):
                 'message': "Maximum 3 days of leave allowed at once for this leave type."
             }, status=status.HTTP_400_BAD_REQUEST)
 
-        # Sick leave > 2 days: require supporting_document (FRD §4.9.1)
-        if d['leave_type'] == 'sick' and total_days > 2 and not d.get('supporting_document'):
+        # Require proof for all sick leave requests, regardless of duration.
+        if d['leave_type'] == 'sick' and not d.get('supporting_document'):
             return Response({
                 'success': False,
-                'message': "Doctor's certificate required for sick leave > 2 days.",
+                'message': "Supporting proof is required for sick leave.",
             }, status=status.HTTP_400_BAD_REQUEST)
 
         # Club leave cap
@@ -366,9 +412,53 @@ class LeaveDetailView(APIView):
             return Response({'success': False, 'message': 'Can only edit pending applications.'}, status=status.HTTP_400_BAD_REQUEST)
 
         allowed_fields = ['from_date', 'to_date', 'is_half_day', 'half_day_session', 'reason']
+        updates = {}
         for key, val in request.data.items():
             if key in allowed_fields:
-                setattr(app, key, val)
+                if key in ('from_date', 'to_date'):
+                    parsed = val if isinstance(val, date) and not isinstance(val, datetime) else parse_date(str(val))
+                    if parsed is None:
+                        return Response(
+                            {'success': False, 'message': f'Invalid date format for {key}. Use YYYY-MM-DD.'},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                    updates[key] = parsed
+                else:
+                    updates[key] = val
+
+        if 'from_date' in updates or 'to_date' in updates:
+            new_from_date = updates.get('from_date', app.from_date)
+            new_to_date = updates.get('to_date', app.to_date)
+            if new_from_date > new_to_date:
+                return Response(
+                    {'success': False, 'message': 'to_date must be >= from_date.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            now = timezone.localtime(timezone.now())
+            today = now.date()
+            role = _user_role(request.user)
+            if app.leave_type != 'sick' and new_from_date < today and role not in ['student', 'parents']:
+                return Response(
+                    {'success': False, 'message': 'Leave date cannot be in the past.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            policy = (
+                LeavePolicy.objects.filter(
+                    branch_id=app.branch_id, leave_type=app.leave_type, is_active=True
+                ).first()
+                if app.branch_id and app.leave_type
+                else None
+            )
+            timing_error = _validate_leave_submission_window(
+                request.user, app.leave_type, new_from_date, policy=policy, now=now
+            )
+            if timing_error:
+                return Response({'success': False, 'message': timing_error}, status=status.HTTP_400_BAD_REQUEST)
+
+        for key, val in updates.items():
+            setattr(app, key, val)
         app.save()
         return Response({'success': True, 'message': 'Leave updated.', 'data': LeaveApplicationDetailSerializer(app, context={'request': request}).data})
 

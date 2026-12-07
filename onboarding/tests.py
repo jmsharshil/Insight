@@ -62,6 +62,43 @@ def _make_admission(fee_structure=None, **overrides):
     return Admission.objects.create(**defaults)
 
 
+class AdmissionPhoneUniquenessTests(TestCase):
+    def test_distinct_numbers_with_matching_last_ten_digits_are_not_duplicates(self):
+        from onboarding.serializers import validate_admission_phone_uniqueness
+
+        validate_admission_phone_uniqueness(
+            '+1 415 555 2671',
+            '4155552671',
+            '9876543210',
+        )
+
+    def test_admission_form_accepts_distinct_numbers_with_matching_last_ten_digits(self):
+        from onboarding.serializers import AdmissionUpdateSerializer
+
+        admission = _make_admission(
+            phone_student='4155552671',
+            phone_father='9876543210',
+        )
+        serializer = AdmissionUpdateSerializer(
+            admission,
+            data={'phone_father': '+1 415 555 2671'},
+            partial=True,
+        )
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+
+    def test_indian_country_and_trunk_prefixes_are_normalized(self):
+        from onboarding.serializers import validate_admission_phone_uniqueness
+        from rest_framework.exceptions import ValidationError
+
+        with self.assertRaises(ValidationError):
+            validate_admission_phone_uniqueness(
+                '9876543210',
+                '+91 98765 43210',
+                '09876543211',
+            )
+
+
 class AdmissionBankAssignmentTest(TestCase):
     def test_existing_bank_assignment_is_preserved(self):
         first_bank = BankAccount.objects.create(
@@ -338,6 +375,7 @@ class AdmissionFeeStructureSelectionTest(TestCase):
             bank_name='Test Bank',
             account_number='123456789',
             ifsc_code='TEST0000001',
+            razorpay_account_id='acc_test_token',
         )
 
         with (
@@ -593,6 +631,7 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
             bank_name='Test Bank',
             account_number='999988887777',
             ifsc_code='TEST0009999',
+            razorpay_account_id='acc_test_destination',
             is_active=True,
         )
         self.fee_structure = FeeStructure.objects.create(
@@ -669,6 +708,45 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
         self.assertEqual(history[0]['razorpay_payment_link'], 'https://razorpay.test/plink_123')
         mock_whatsapp.assert_called_once()
         self.assertEqual(mock_whatsapp.call_args.kwargs['template_name'], 'razorpay_link')
+
+    def test_online_payment_setup_allows_bank_without_route_linked_account(self):
+        from onboarding.views import _setup_payment_bank_and_notify
+
+        unlinked_bank = BankAccount.objects.create(
+            name='Unlinked Test Bank',
+            bank_name='Test Bank',
+            account_number='888877776666',
+            ifsc_code='TEST0008888',
+            is_active=True,
+        )
+        self.bank.is_active = False
+        self.bank.save(update_fields=['is_active'])
+        admission = _make_admission(
+            email='missing_route_account@example.com',
+            fee_structure=self.fee_structure,
+            payment_type='full_payment',
+            payment_choice='online',
+            status='form_pending',
+        )
+
+        with (
+            patch('fees.utils.select_bank_accounts_for_payment', return_value=[]),
+            patch(
+                'fees.razorpay_service.create_payment_link',
+                return_value={
+                    'success': True,
+                    'data': {'short_url': 'https://razorpay.test/unlinked', 'id': 'plink_unlinked'},
+                },
+            ) as mock_create_link,
+            patch('core.sender.send_email'),
+            patch('chat.notifications.send_whatsapp_with_fallback'),
+        ):
+            _setup_payment_bank_and_notify(admission)
+
+        mock_create_link.assert_called_once()
+        admission.refresh_from_db()
+        self.assertEqual(admission.razorpay_payment_link, 'https://razorpay.test/unlinked')
+        self.assertEqual(admission.bank_account, unlinked_bank)
 
     def test_full_payment_link_uses_fee_structure_total_amount(self):
         from onboarding.views import _setup_payment_bank_and_notify
@@ -997,6 +1075,7 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
             payment_type='full_payment',
             payment_choice='online',
             status='enrolled',
+            bank_account=self.bank,
         )
         payload = {
             'event': 'payment_link.paid',
@@ -1019,13 +1098,18 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
             patch('onboarding.utils.send_parent_login_credentials'),
             patch('fees.services.send_payment_receipt'),
             patch('fees.razorpay_service.send_admission_payment_notification'),
-            patch('fees.razorpay_service.transfer_payment_to_linked_account'),
+            patch('fees.razorpay_service.transfer_payment_to_linked_account') as mock_transfer,
         ):
-            first_result = process_payment_link_paid_event(payload)
-            retry_result = process_payment_link_paid_event(payload)
+            first_result = process_payment_link_paid_event(payload, async_dispatch=False)
+            retry_result = process_payment_link_paid_event(payload, async_dispatch=False)
 
         self.assertTrue(first_result['success'])
         self.assertTrue(retry_result['success'])
+        mock_transfer.assert_called_once_with(
+            'pay_rzp_recovery',
+            Decimal('40000'),
+            'acc_test_destination',
+        )
         admission.refresh_from_db()
         student = Student.objects.get(admission=admission)
         payment = Payment.objects.get(admission=admission, transaction_ref='pay_rzp_recovery')
@@ -1337,7 +1421,7 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
             _setup_payment_bank_and_notify(admission)
 
         admission.refresh_from_db()
-        self.assertEqual(admission.total_fees, Decimal('45000'))
+        self.assertEqual(admission.total_fees, Decimal('50000'))
         self.assertEqual(admission.payment_amount, Decimal('50000'))
         self.assertEqual(mock_create_link.call_args.kwargs['amount'], Decimal('50000'))
 
@@ -1351,7 +1435,7 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
         with patch('fees.services.send_payment_receipt'):
             student = StudentService.create_from_admission(admission, student_user)
         student_fee = StudentFee.objects.get(student=student)
-        self.assertEqual(student_fee.total_amount, Decimal('45000'))
+        self.assertEqual(student_fee.total_amount, Decimal('50000'))
 
         institute_paid_admission = _make_admission(
             email='icsi_through_institute@example.com',
@@ -1360,6 +1444,37 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
             icsi_fees_payment='pay_through_institute',
         )
         self.assertEqual(institute_paid_admission.total_fees, Decimal('50000'))
+
+        # CSEET full syllabus token payment ignores ICSI fees for both choices
+        cseet_fs = FeeStructure.objects.create(
+            name='CSEET_JUNE_27_TEST',
+            course=self.course,
+            level=self.level,
+            attempt='june',
+            year=2027,
+            institute_fees_all_modules=50000,
+            total_amount=50000,
+            icsi_registration_fees=7500,
+            icsi_exam_fees=1500,
+            token_amount=10000,
+            is_active=True,
+        )
+        for icsi_choice in ('pay_yourself', 'pay_through_institute'):
+            cseet_adm = _make_admission(
+                email=f'cseet_{icsi_choice}@example.com',
+                phone_student='9876543240',
+                course='cseet',
+                batch_attempt='june',
+                attempt_year=2027,
+                fee_structure=cseet_fs,
+                group_module='full',
+                payment_type='token',
+                payment_choice='online',
+                icsi_fees_payment=icsi_choice,
+                status='form_pending',
+            )
+            self.assertEqual(cseet_adm.total_fees, Decimal('50000'))
+            self.assertEqual(cseet_adm.remaining_fees, Decimal('40000'))
 
     def test_payment_history_token_fee_details(self):
         admission = _make_admission(

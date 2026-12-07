@@ -143,8 +143,8 @@ Combined in reports module or via student list filters (`status`, `current_batch
 
 ### Student List & Detail
 - **GET** `/api/v1/students/` — Paginated. Filters: `status`, `course`, `branch`, `current_batch_name`; search on name/admission_number/email/phone. `StudentListSerializer`.
-- **GET** `/api/v1/students/<id>/` — Full detail (prefetches history, inventory, parents, id_card). `StudentDetailSerializer`. Supports fallback to user_id.
-- **PATCH** `/api/v1/students/<id>/` — Update profile fields. `StudentUpdateSerializer`.
+- **GET** `/api/v1/students/<id>/` — Full detail including the linked admission form (`admission`) and student fee records (`fees`), with payment and installment details. `StudentDetailSerializer`. Supports fallback to user_id.
+- **PATCH** `/api/v1/students/<id>/` — Update profile fields. Academic admission percentages can be edited in the nested `admission` object: `twelfth_percentage`, `twelfth_percentile`, `cseet_percentage`, `cs_executive_percentage`, and `cs_professional_percentage`.
 - **DELETE** `/api/v1/students/<id>/` — Soft or hard delete.
 
 **Example Detail Response (abridged):**
@@ -165,10 +165,40 @@ Combined in reports module or via student list filters (`status`, `current_batch
     "parent_links": [...],
     "status_history": [...],
     "batch_history": [...],
-    "inventory_issues": [...]
+    "inventory_issues": [...],
+    "admission": {
+      "twelfth_percentage": "88.00",
+      "twelfth_percentile": "92.00",
+      "cseet_percentage": null,
+      "cs_executive_percentage": null,
+      "cs_professional_percentage": null
+    },
+    "fees": [
+      {
+        "total_amount": "50000.00",
+        "amount_paid": "15000.00",
+        "amount_due": "35000.00",
+        "payments": [...],
+        "installment_plans": [...]
+      }
+    ]
   }
 }
 ```
+
+**Update academic percentages:**
+```json
+{
+  "admission": {
+    "twelfth_percentage": 88.5,
+    "twelfth_percentile": 92,
+    "cseet_percentage": 76.25,
+    "cs_executive_percentage": null,
+    "cs_professional_percentage": null
+  }
+}
+```
+All supplied percentages must be between 0 and 100. Only the listed admission percentage fields are editable through this nested PATCH payload.
 
 ### Self Profile & QR
 - **GET** `/api/v1/students/<id>/profile/` — Student-facing (lighter serializer).

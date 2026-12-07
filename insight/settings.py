@@ -236,6 +236,7 @@ DEFAULT_FROM_EMAIL = EMAIL_HOST_USER
 
 BASE_URL = os.getenv('BASE_URL', 'http://localhost:8000')
 FRONTEND_BASE_URL = os.getenv('FRONTEND_BASE_URL', 'http://localhost:5173')
+PUBLIC_FORMS_BASE_URL = os.getenv('PUBLIC_FORMS_BASE_URL', 'https://crm.insightinstitute.co')
 
 # Firebase Cloud Messaging (v1 API) — set path to your service account JSON in .env
 # Download from: Firebase Console → Project Settings → Service accounts → Generate new private key

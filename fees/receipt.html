@@ -196,14 +196,16 @@
         }
 
         /* ── Watermark ────────────────────────────── */
-        .watermark {
+        .watermark-logo {
             position: fixed;
-            top: 38%;
-            left: 22%;
-            transform: rotate(-35deg);
-            font-size: 80pt;
-            color: rgba(10, 61, 98, 0.06);
-            font-weight: bold;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%) rotate(-35deg);
+            width: 380px;
+            max-width: 70%;
+            max-height: 380px;
+            object-fit: contain;
+            opacity: 0.12;
             pointer-events: none;
             z-index: -1;
             user-select: none;
@@ -255,7 +257,9 @@
 </head>
 
 <body>
-    <div class="watermark">PAID</div>
+    {% if logo_url %}
+    <img src="{{ logo_url }}" alt="" class="watermark-logo">
+    {% endif %}
 
     <div class="header">
         <div class="header-left">
@@ -307,6 +311,13 @@
             <div class="col"><span class="dotted-line">{{ amount_words }}</span></div>
         </div>
 
+        {% if installment_label %}
+        <div class="row">
+            <div class="col col-label">Installment&nbsp;</div>
+            <div class="col"><span class="dotted-line">{{ installment_label }}</span></div>
+        </div>
+        {% endif %}
+
         <!-- ── Payment Category Checkboxes ── -->
         <div class="checkbox-section">
             <div class="checkbox-row">
@@ -322,7 +333,7 @@
                     </span>
                     <span class="cb-item">
                         <span class="cb-box {% if payment_type == 'installment' %}ticked{% endif %}"></span>
-                        <span class="cb-label">Installment</span>
+                        <span class="cb-label">Installment{% if payment_type == 'installment' and installment_ordinal %} ({{ installment_ordinal }}){% endif %}</span>
                     </span>
                 </div>
             </div>

@@ -166,7 +166,7 @@ class AdmissionService:
                         note='Auto-created on enrollment via WhatsApp/Status update.',
                     )
                 else:
-                    if payment.status != 'verified':
+                    if payment.status not in ('verified', 'approved', 'credited'):
                         payment.status = 'verified'
                         if not payment.verified_at:
                             payment.verified_at = timezone.now()
@@ -693,65 +693,35 @@ def is_icsi_pay_through_institute(choice):
 def get_module_fee(fee_structure, group_module, icsi_fees_payment=None):
     """
     Resolves the fee component from the fee structure matching the student's group_module selection.
-    Falls back to institute_fees_all_modules or total_amount if specific module fee is not set.
-    Adjusts payable amount based on icsi_fees_payment:
-      - If 'pay_yourself' / by self: ICSI fees are removed from the payable amount to IIPS.
-      - If 'pay_through_institute': ICSI fees are included in the payable amount to IIPS.
+    Falls back to total_amount or institute_fees_all_modules when no per-module fee applies.
+    ICSI fees are never added to or deducted from the fee structure amount regardless of icsi_fees_payment.
     """
     from decimal import Decimal
     if not fee_structure:
         return Decimal('0')
 
-    icsi_fee = get_icsi_fee(fee_structure)
-    by_self = is_icsi_pay_by_self(icsi_fees_payment)
-    through_inst = is_icsi_pay_through_institute(icsi_fees_payment)
-
     gm = (group_module or '').strip().lower()
-    inst_fee = None
     if gm == 'module_1' and getattr(fee_structure, 'institute_fees_module_1', None):
-        inst_fee = Decimal(str(fee_structure.institute_fees_module_1))
-    elif gm == 'module_2' and getattr(fee_structure, 'institute_fees_module_2', None):
-        inst_fee = Decimal(str(fee_structure.institute_fees_module_2))
-    elif gm == 'module_3' and getattr(fee_structure, 'institute_fees_module_3', None):
-        inst_fee = Decimal(str(fee_structure.institute_fees_module_3))
-    elif gm == 'module_4' and getattr(fee_structure, 'institute_fees_module_4', None):
-        inst_fee = Decimal(str(fee_structure.institute_fees_module_4))
-    elif gm == 'module_5' and getattr(fee_structure, 'institute_fees_module_5', None):
-        inst_fee = Decimal(str(fee_structure.institute_fees_module_5))
-    elif gm in ('all', 'both', 'full') and getattr(fee_structure, 'institute_fees_all_modules', None):
-        inst_fee = Decimal(str(fee_structure.institute_fees_all_modules))
-    elif getattr(fee_structure, 'institute_fees_all_modules', None):
-        inst_fee = Decimal(str(fee_structure.institute_fees_all_modules))
+        return Decimal(str(fee_structure.institute_fees_module_1))
+    if gm == 'module_2' and getattr(fee_structure, 'institute_fees_module_2', None):
+        return Decimal(str(fee_structure.institute_fees_module_2))
+    if gm == 'module_3' and getattr(fee_structure, 'institute_fees_module_3', None):
+        return Decimal(str(fee_structure.institute_fees_module_3))
+    if gm == 'module_4' and getattr(fee_structure, 'institute_fees_module_4', None):
+        return Decimal(str(fee_structure.institute_fees_module_4))
+    if gm == 'module_5' and getattr(fee_structure, 'institute_fees_module_5', None):
+        return Decimal(str(fee_structure.institute_fees_module_5))
 
     total_amount = Decimal(str(getattr(fee_structure, 'total_amount', 0) or 0))
-    has_per_module_fees = any(
-        Decimal(str(getattr(fee_structure, attr, 0) or 0)) > Decimal('0')
-        for attr in (
-            'institute_fees_module_1',
-            'institute_fees_module_2',
-            'institute_fees_module_3',
-            'institute_fees_module_4',
-            'institute_fees_module_5',
-        )
-    )
+    inst_all = Decimal(str(getattr(fee_structure, 'institute_fees_all_modules', 0) or 0))
 
-    if inst_fee is not None:
-        base_fee = inst_fee
-        if through_inst:
-            if not has_per_module_fees and total_amount > 0 and base_fee >= total_amount:
-                return base_fee
-            return base_fee + icsi_fee
-        elif by_self:
-            if not has_per_module_fees and total_amount > 0 and base_fee >= total_amount and icsi_fee > 0:
-                return max(Decimal('0'), base_fee - icsi_fee)
-            return base_fee
-        else:
-            if total_amount > 0 and (gm in ('all', 'both', 'full') or not gm):
-                return total_amount
-            return base_fee
+    if gm in ('all', 'both', 'full') or not gm:
+        if total_amount > Decimal('0'):
+            return total_amount
+        return inst_all
 
-    if by_self and icsi_fee > 0 and not has_per_module_fees:
-        return max(Decimal('0'), total_amount - icsi_fee)
+    if inst_all > Decimal('0'):
+        return inst_all
     return total_amount
 
 

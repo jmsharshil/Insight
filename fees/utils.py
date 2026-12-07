@@ -1,6 +1,6 @@
 from django.db import transaction
 from django.db.models import Q, Sum
-from .models import StudentFee, Payment, InstallmentItem, Refund, InstallmentPlan, BankAccount
+from .models import StudentFee, Payment, InstallmentItem, Refund, InstallmentPlan, BankAccount, FINAL_APPROVED_PAYMENT_STATUSES
 from decimal import Decimal
 import logging
 import random
@@ -32,18 +32,118 @@ def get_installment_plan_status(level_or_course, num_installments):
     return 'pending_approval' if num_installments > 4 else 'approved'
 
 
-def select_bank_accounts_for_payment(amount, limit=None):
-    """Return a shuffled list of active BankAccount objects whose max_payment_amount
-    is either unset (None) or greater than or equal to the total payments received
-    in the current financial year plus the given amount.
+def get_fee_structure_installment_items(fee_structure, base_date=None):
+    """
+    Build installment schedule dicts from FeeStructure.installment_1_amount..installment_4_amount.
+
+    - Only non-null positive amounts (> 0) are included, in order (1st -> 4th).
+    - Due dates are spaced 30 days apart from `base_date` (default: today):
+      +30, +60, +90, +120 days.
+    - Returns an empty list if no installment amounts are configured.
+    """
+    if not fee_structure:
+        return []
+
+    start_date = base_date or timezone.now().date()
+    fields = (
+        'installment_1_amount',
+        'installment_2_amount',
+        'installment_3_amount',
+        'installment_4_amount',
+    )
+    items = []
+    for field_name in fields:
+        raw_amount = getattr(fee_structure, field_name, None)
+        if raw_amount is None:
+            continue
+        amount = Decimal(str(raw_amount))
+        if amount <= Decimal('0'):
+            continue
+        idx = len(items) + 1
+        items.append({
+            'amount': amount,
+            'due_date': start_date + timedelta(days=30 * idx),
+        })
+    return items
+
+
+def create_installment_plan_from_fee_structure(
+    student_fee,
+    created_by=None,
+    base_date=None,
+    fallback_lumpsum=True,
+    lumpsum_due_date=None,
+):
+    """
+    Create an InstallmentPlan + InstallmentItems for `student_fee` using the linked
+    FeeStructure's installment_1_amount..installment_4_amount when configured.
+
+    - If the FeeStructure defines one or more positive installment amounts, creates
+      one InstallmentItem per configured installment (+30, +60, +90, +120 days).
+    - Otherwise, if `fallback_lumpsum=True`, creates a single lumpsum InstallmentItem
+      for `student_fee.total_amount`.
+    - Returns `(plan, created_items)` or `(None, [])` when nothing was created.
+    """
+    fee_structure = getattr(student_fee, 'fee_structure', None)
+    items_data = get_fee_structure_installment_items(fee_structure, base_date=base_date)
+
+    if not items_data:
+        if not fallback_lumpsum:
+            return None, []
+        due_date = lumpsum_due_date or student_fee.due_date or (
+            (base_date or timezone.now().date()) + timedelta(days=30)
+        )
+        items_data = [{
+            'amount': student_fee.total_amount,
+            'due_date': due_date,
+        }]
+
+    level_name = (
+        getattr(getattr(fee_structure, 'level', None), 'name', '')
+        or getattr(getattr(fee_structure, 'course', None), 'name', '')
+        or ''
+    )
+    if not level_name and getattr(student_fee, 'student', None):
+        level_name = getattr(student_fee.student, 'course', '') or ''
+
+    plan_status = get_installment_plan_status(level_name, len(items_data))
+    approved_at = timezone.now() if plan_status == 'approved' else None
+
+    plan = InstallmentPlan.objects.create(
+        student_fee=student_fee,
+        created_by=created_by,
+        status=plan_status,
+        approved_at=approved_at,
+    )
+    created_items = [
+        InstallmentItem.objects.create(
+            plan=plan,
+            amount=item['amount'],
+            due_date=item['due_date'],
+            is_paid=False,
+        )
+        for item in items_data
+    ]
+    return plan, created_items
+
+
+def select_bank_accounts_for_payment(amount, limit=None, require_razorpay_linked_account=False):
+    """Return a shuffled list of active BankAccount objects that either have no limit
+    enabled (has_limit=False / max_payment_amount is None) or whose max_payment_amount
+    is greater than or equal to the total payments received in the current financial year
+    plus the given amount.
 
     Args:
         amount (Decimal): The payment amount to compare against thresholds.
         limit (int, optional): Maximum number of accounts to return. If None, returns all.
+        require_razorpay_linked_account (bool): Only include accounts configured for
+            Razorpay Route transfers.
     Returns:
         list[BankAccount]: Shuffled list of eligible bank accounts.
     """
     bank_accounts = BankAccount.objects.filter(is_active=True)
+    if require_razorpay_linked_account:
+        bank_accounts = bank_accounts.filter(razorpay_account_id__startswith='acc_')
     eligible_accounts = [acc for acc in bank_accounts if acc.is_under_threshold(amount)]
     random.shuffle(eligible_accounts)
     if limit is not None:
@@ -64,10 +164,10 @@ def update_student_fee_status(student_fee_id):
         logger.warning(f"StudentFee {student_fee_id} not found during status update.")
         return None
 
-    # Sum of verified payments (note: only 'verified' count toward paid)
+    # Sum of verified/approved payments (only final-approved payments count toward paid)
     paid_sum = Payment.objects.filter(
         student_fee=student_fee,
-        status='verified',
+        status__in=FINAL_APPROVED_PAYMENT_STATUSES,
     ).aggregate(total=Sum('amount'))['total'] or Decimal('0')
 
     # Subtract completed refunds
@@ -117,7 +217,7 @@ def mark_installment_paid(installment_item_id):
     item = InstallmentItem.objects.select_related('plan').get(id=installment_item_id)
     paid_sum = Payment.objects.filter(
         installment_item=item,
-        status='verified',
+        status__in=FINAL_APPROVED_PAYMENT_STATUSES,
     ).aggregate(total=Sum('amount'))['total'] or Decimal('0')
 
     # Ensure Decimal (handles both None/0 from aggregate and SQLite quirks)

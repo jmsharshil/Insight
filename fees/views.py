@@ -1,5 +1,7 @@
 import logging
-from core.pagination import paginate_queryset
+from datetime import date as dt_date, datetime as dt_datetime, timezone as dt_timezone
+from decimal import Decimal
+from core.pagination import paginate_queryset, StandardPagination
 
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -9,6 +11,7 @@ from rest_framework.permissions import AllowAny
 from django_filters.rest_framework import DjangoFilterBackend
 from core.utils import apply_filters
 
+from django.db import transaction
 from django.db.models import Sum, Count, Q
 from django.utils import timezone
 
@@ -16,21 +19,22 @@ from .models import (
     FeeStructure, StudentFee,
     InstallmentPlan, InstallmentItem,
     Payment, Refund, BankAccount,
-    FEE_STATUS_CHOICES,
+    FEE_STATUS_CHOICES, FINAL_APPROVED_PAYMENT_STATUSES,
 )
 from .serializers import (
     FeeStructureListSerializer, FeeStructureDetailSerializer, FeeStructureCreateUpdateSerializer,
     StudentFeeListSerializer, StudentFeeDetailSerializer, StudentFeeCreateUpdateSerializer,
     InstallmentPlanListSerializer, InstallmentPlanCreateSerializer, InstallmentPlanApproveSerializer,
     InstallmentItemSerializer,
-    PaymentListSerializer, PaymentDetailSerializer, PaymentCreateSerializer, PaymentVerifySerializer,
+    PaymentListSerializer, GroupedStudentPaymentSummarySerializer, GroupedStudentPaymentSerializer,
+    PaymentDetailSerializer, PaymentCreateSerializer, PaymentVerifySerializer,
     RefundListSerializer, RefundCreateSerializer,
     BankAccountListSerializer, BankAccountCreateUpdateSerializer,
     FeeReportSerializer,
 )
 from .utils import (
     update_student_fee_status, mark_installment_paid, get_installment_plan_status,
-    get_recipient_emails,
+    get_recipient_emails, get_fee_structure_installment_items,
 )
 from .services import send_payment_receipt
 
@@ -330,16 +334,34 @@ class InstallmentPlanCreateView(APIView):
 
         data = serializer.validated_data
         student_fee_id = data['student_fee_id']
-        items_data = data['items']
+        items_data = data.get('items')
+        start_date = data.get('start_date')
+        using_fee_structure_defaults = not items_data
 
         try:
-            student_fee = StudentFee.objects.get(id=student_fee_id)
+            student_fee = StudentFee.objects.select_related(
+                'fee_structure', 'fee_structure__level', 'fee_structure__course'
+            ).get(id=student_fee_id)
         except StudentFee.DoesNotExist:
             return Response({'success': False, 'message': 'Student fee not found.'}, status=status.HTTP_404_NOT_FOUND)
 
+        fee_structure = student_fee.fee_structure
+        if using_fee_structure_defaults:
+            items_data = get_fee_structure_installment_items(fee_structure, base_date=start_date)
+            if not items_data:
+                return Response(
+                    {
+                        'success': False,
+                        'message': (
+                            'No installment items provided and the linked fee structure '
+                            'does not have installment amounts configured.'
+                        ),
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
         # Determine initial status using utility (CSEET >2 or others >4 items → pending_approval).
         # Uses level.name (replaces deprecated course_type).
-        fee_structure = student_fee.fee_structure
         level_name = (
             getattr(getattr(fee_structure, 'level', None), 'name', '')
             or getattr(getattr(fee_structure, 'course', None), 'name', '')
@@ -354,14 +376,15 @@ class InstallmentPlanCreateView(APIView):
             # approved_by = request.user if request.user.is_authenticated else None
             approved_at = timezone.now()
 
-        # Validate total amounts match
-        items_total = sum(float(item['amount']) for item in items_data)
-        if abs(items_total - float(student_fee.amount_due)) > 0.01:
-            return Response(
-                {'success': False,
-                 'message': f'Sum of installment items (₹{items_total}) must equal amount due (₹{student_fee.amount_due}).'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        # Validate total amounts match when custom items are supplied
+        if not using_fee_structure_defaults:
+            items_total = sum(float(item['amount']) for item in items_data)
+            if abs(items_total - float(student_fee.amount_due)) > 0.01:
+                return Response(
+                    {'success': False,
+                     'message': f'Sum of installment items (₹{items_total}) must equal amount due (₹{student_fee.amount_due}).'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
         plan = InstallmentPlan.objects.create(
             student_fee=student_fee,
@@ -430,16 +453,243 @@ class InstallmentPlanApproveView(APIView):
 #  Payment Views
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _base_payment_queryset(include_refunds=False):
+    qs = Payment.objects.select_related(
+        'student',
+        'student__admission',
+        'student__admission__branch',
+        'student__admission__fee_structure',
+        'student__admission__fee_structure__course',
+        'student__admission__fee_structure__batch',
+        'student__batch',
+        'student__batch__course',
+        'student_fee',
+        'student_fee__fee_structure',
+        'student_fee__fee_structure__course',
+        'student_fee__fee_structure__batch',
+        'admission',
+        'admission__branch',
+        'admission__fee_structure',
+        'admission__fee_structure__course',
+        'admission__fee_structure__batch',
+        'admission__student_profile',
+        'admission__student_profile__batch',
+        'admission__student_profile__batch__course',
+        'deposit_bank_account',
+    )
+    prefetches = [
+        'student__student_fees__fee_structure__course',
+        'student__student_fees__fee_structure__batch',
+        'admission__student_profile__student_fees__fee_structure__course',
+        'admission__student_profile__student_fees__fee_structure__batch',
+    ]
+    if include_refunds:
+        prefetches.insert(0, 'refunds')
+    return qs.prefetch_related(*prefetches).all()
+
+
+def _resolve_grouped_course_name(student, admission, student_fees):
+    for sf in student_fees:
+        fs = getattr(sf, 'fee_structure', None)
+        if fs and getattr(fs, 'course', None) and fs.course.name:
+            return fs.course.name
+    if admission:
+        fs = getattr(admission, 'fee_structure', None)
+        if fs and getattr(fs, 'course', None) and fs.course.name:
+            return fs.course.name
+        if getattr(admission, 'course', None):
+            return admission.get_course_display() if hasattr(admission, 'get_course_display') else str(admission.course)
+    if student:
+        if getattr(student, 'batch', None) and getattr(student.batch, 'course', None) and student.batch.course.name:
+            return student.batch.course.name
+        if getattr(student, 'course', None):
+            return student.get_course_display() if hasattr(student, 'get_course_display') else str(student.course)
+    return None
+
+
+def _resolve_grouped_batch_name(student, admission, student_fees):
+    for sf in student_fees:
+        fs = getattr(sf, 'fee_structure', None)
+        if fs and getattr(fs, 'batch', None) and fs.batch.name:
+            return fs.batch.name
+    if student:
+        if getattr(student, 'batch', None) and student.batch.name:
+            return student.batch.name
+        if getattr(student, 'current_batch_name', None):
+            return student.current_batch_name
+    if admission:
+        fs = getattr(admission, 'fee_structure', None)
+        if fs and getattr(fs, 'batch', None) and fs.batch.name:
+            return fs.batch.name
+        if hasattr(admission, 'get_batch_attempt_display') and admission.batch_attempt:
+            return f"{admission.get_batch_attempt_display()} {admission.attempt_year or ''}".strip()
+        if getattr(admission, 'batch_attempt', None):
+            return str(admission.batch_attempt)
+    return None
+
+
+def _resolve_grouped_fee_structure_name(admission, student_fees):
+    for sf in student_fees:
+        fs = getattr(sf, 'fee_structure', None)
+        if fs and fs.name:
+            return fs.name
+    if admission and getattr(admission, 'fee_structure', None) and admission.fee_structure.name:
+        return admission.fee_structure.name
+    return None
+
+
+def _build_grouped_payment_payloads(page_entries, include_payments=True):
+    """Build grouped summary (and optionally nested payments) payloads with bulk verified lookup."""
+    page_admission_ids = {
+        e['admission'].id for e in page_entries if e['admission'] is not None
+    }
+    page_student_ids = {
+        e['student'].id for e in page_entries if e['student'] is not None
+    }
+    verified_by_group = {}
+    if page_admission_ids or page_student_ids:
+        verified_q = Q()
+        if page_admission_ids:
+            verified_q |= Q(admission_id__in=page_admission_ids) | Q(student__admission_id__in=page_admission_ids)
+        if page_student_ids:
+            verified_q |= Q(student_id__in=page_student_ids)
+
+        verified_rows = Payment.objects.filter(
+            status__in=FINAL_APPROVED_PAYMENT_STATUSES
+        ).filter(verified_q).values(
+            'id', 'admission_id', 'student_id', 'student__admission_id', 'student_fee_id', 'amount'
+        ).distinct()
+
+        for row in verified_rows:
+            row_adm_id = row['admission_id'] or row['student__admission_id']
+            if row_adm_id is not None:
+                r_key = ('admission', row_adm_id)
+            elif row['student_id'] is not None:
+                r_key = ('student', str(row['student_id']))
+            else:
+                r_key = ('payment', str(row['id']))
+            verified_by_group.setdefault(r_key, []).append(row)
+
+    payloads = []
+    min_dt = dt_datetime.min.replace(tzinfo=dt_timezone.utc)
+    for entry in page_entries:
+        admission = entry['admission']
+        student = entry['student']
+        group_payments = entry['payments']
+        g_key = entry['key']
+
+        # Collect unique StudentFee instances for this student/group
+        sf_map = {}
+        if student is not None:
+            for sf in student.student_fees.all():
+                sf_map[sf.id] = sf
+        for p in group_payments:
+            if p.student_fee_id and p.student_fee:
+                sf_map[p.student_fee_id] = p.student_fee
+        student_fees = list(sf_map.values())
+
+        # Calculate fee totals
+        if student_fees:
+            sf_ids = set(sf_map.keys())
+            total_billed = sum((Decimal(str(sf.total_amount or 0)) for sf in student_fees), Decimal('0'))
+            total_discount = sum((Decimal(str(sf.discount or 0)) for sf in student_fees), Decimal('0'))
+            net_total = max(Decimal('0'), total_billed - total_discount)
+            sf_paid = sum((Decimal(str(sf.amount_paid or 0)) for sf in student_fees), Decimal('0'))
+            unlinked_verified = sum(
+                (
+                    Decimal(str(r['amount'] or 0))
+                    for r in verified_by_group.get(g_key, [])
+                    if r['student_fee_id'] not in sf_ids
+                ),
+                Decimal('0'),
+            )
+            total_fees = total_billed
+            total_paid = sf_paid + unlinked_verified
+            remaining_fees = max(Decimal('0'), net_total - total_paid)
+        elif admission is not None:
+            total_fees = Decimal(str(admission.total_fees or 0))
+            verified_sum = sum(
+                (Decimal(str(r['amount'] or 0)) for r in verified_by_group.get(g_key, [])),
+                Decimal('0'),
+            )
+            if verified_sum > Decimal('0'):
+                total_paid = verified_sum
+            elif getattr(admission, 'is_razorpay_paid', False) or getattr(admission, 'is_paid', False):
+                total_paid = Decimal(str(admission.payment_amount or total_fees or 0))
+            else:
+                total_paid = Decimal('0')
+            remaining_fees = max(Decimal('0'), total_fees - total_paid)
+        else:
+            total_fees = sum(
+                (Decimal(str(p.amount or 0)) for p in group_payments if p.status != 'rejected'),
+                Decimal('0'),
+            )
+            total_paid = sum(
+                (Decimal(str(p.amount or 0)) for p in group_payments if p.status in FINAL_APPROVED_PAYMENT_STATUSES),
+                Decimal('0'),
+            )
+            remaining_fees = max(Decimal('0'), total_fees - total_paid)
+
+        sorted_payments = sorted(
+            group_payments,
+            key=lambda p: (
+                p.payment_date or dt_date.min,
+                p.created_at or min_dt,
+            ),
+        )
+        dates = [p.payment_date for p in sorted_payments if p.payment_date]
+        latest_payment_date = max(dates) if dates else None
+
+        if student is not None:
+            student_name = student.full_name
+            student_email = getattr(student, 'email', None) or (admission.email if admission else '') or ''
+            student_phone = getattr(student, 'phone_student', None) or (admission.phone_student if admission else '') or ''
+        elif admission is not None:
+            student_name = f"{admission.first_name} {admission.surname}".strip()
+            student_email = admission.email or ''
+            student_phone = admission.phone_student or ''
+        else:
+            student_name = ''
+            student_email = ''
+            student_phone = ''
+
+        payload = {
+            'admission_id': admission.id if admission is not None else None,
+            'admission_code': getattr(admission, 'admission_code', None) if admission is not None else None,
+            'student_id': student.id if student is not None else None,
+            'admission_number': getattr(student, 'admission_number', None) if student is not None else None,
+            'student_name': student_name,
+            'student_email': student_email,
+            'student_phone': student_phone,
+            'course_name': _resolve_grouped_course_name(student, admission, student_fees),
+            'batch_name': _resolve_grouped_batch_name(student, admission, student_fees),
+            'fee_structure_name': _resolve_grouped_fee_structure_name(admission, student_fees),
+            'total_fees': total_fees,
+            'total_paid': total_paid,
+            'remaining_fees': remaining_fees,
+            'payment_count': len(sorted_payments),
+            'latest_payment_date': latest_payment_date,
+        }
+        if include_payments:
+            payload['payments'] = sorted_payments
+        payloads.append(payload)
+
+    return payloads
+
+
 class PaymentListView(APIView):
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
-    filterset_fields = ['student', 'admission', 'status', 'payment_mode']
-    search_fields = ['student__first_name', 'student__surname', 'admission__first_name', 'admission__surname', 'transaction_ref', 'receipt_number']
+    filterset_fields = ['status', 'payment_mode']
+    search_fields = [
+        'student__first_name', 'student__surname', 'student__admission_number',
+        'student__admission__admission_code',
+        'admission__first_name', 'admission__surname', 'admission__admission_code',
+        'transaction_ref', 'receipt_number',
+    ]
     ordering_fields = '__all__'
 
     def get(self, request):
-        queryset = Payment.objects.select_related(
-            'student', 'student_fee', 'admission', 'admission__branch', 'admission__fee_structure'
-        ).prefetch_related('refunds').all()
+        queryset = _base_payment_queryset(include_refunds=False)
 
         if getattr(request.user, 'organization', None):
             queryset = queryset.filter(
@@ -447,7 +697,7 @@ class PaymentListView(APIView):
                 Q(admission__branch__organization=request.user.organization)
             )
 
-        student_id = request.GET.get('student_id')
+        student_id = request.GET.get('student_id') or request.GET.get('student')
         admission_id = request.GET.get('admission_id') or request.GET.get('admission')
         payment_status = request.GET.get('status')
         payment_mode = request.GET.get('payment_mode')
@@ -455,16 +705,24 @@ class PaymentListView(APIView):
         date_to = request.GET.get('date_to')
 
         if student_id:
-            queryset = queryset.filter(student_id=student_id)
+            queryset = queryset.filter(
+                Q(student_id=student_id) | Q(admission__student_profile__id=student_id)
+            )
         if admission_id:
             clean_adm = str(admission_id).strip()
-            lookup = Q(admission__admission_code__iexact=clean_adm)
+            lookup = (
+                Q(admission__admission_code__iexact=clean_adm)
+                | Q(student__admission__admission_code__iexact=clean_adm)
+                | Q(student__admission_number__iexact=clean_adm)
+            )
             if clean_adm.isdigit():
-                lookup |= Q(admission_id=int(clean_adm))
+                adm_pk = int(clean_adm)
+                lookup |= Q(admission_id=adm_pk) | Q(student__admission_id=adm_pk)
             elif clean_adm.upper().startswith('IIPS-'):
                 num_part = clean_adm.split('-')[-1].lstrip('0')
                 if num_part.isdigit():
-                    lookup |= Q(admission_id=int(num_part))
+                    adm_pk = int(num_part)
+                    lookup |= Q(admission_id=adm_pk) | Q(student__admission_id=adm_pk)
             queryset = queryset.filter(lookup)
         if payment_status:
             queryset = queryset.filter(status=payment_status)
@@ -477,7 +735,73 @@ class PaymentListView(APIView):
 
         queryset = apply_filters(self, request, queryset)
 
-        return paginate_queryset(queryset, request, PaymentListSerializer)
+        # Group payments by student / admission while preserving queryset ordering
+        grouped_map = {}
+        for payment in queryset:
+            admission = payment.admission
+            if admission is None and payment.student_id and getattr(payment.student, 'admission_id', None):
+                admission = payment.student.admission
+
+            student = payment.student
+            if student is None and admission is not None:
+                try:
+                    student = admission.student_profile
+                except Exception:
+                    student = None
+
+            if admission is not None:
+                group_key = ('admission', admission.id)
+            elif student is not None:
+                group_key = ('student', str(student.id))
+            else:
+                group_key = ('payment', str(payment.id))
+
+            entry = grouped_map.get(group_key)
+            if entry is None:
+                entry = {
+                    'key': group_key,
+                    'admission': admission,
+                    'student': student,
+                    'payments': [],
+                }
+                grouped_map[group_key] = entry
+            else:
+                if entry['admission'] is None and admission is not None:
+                    entry['admission'] = admission
+                if entry['student'] is None and student is not None:
+                    entry['student'] = student
+
+            entry['payments'].append(payment)
+
+        grouped_entries = list(grouped_map.values())
+
+        paginator = StandardPagination()
+        page = paginator.paginate_queryset(grouped_entries, request)
+        page_entries = page if page is not None else grouped_entries
+
+        payloads = _build_grouped_payment_payloads(page_entries, include_payments=False)
+        serializer = GroupedStudentPaymentSummarySerializer(
+            payloads, many=True, context={'request': request}
+        )
+
+        if page is not None:
+            return Response({
+                'success': True,
+                'count': paginator.page.paginator.count,
+                'next': paginator.get_next_link(),
+                'previous': paginator.get_previous_link(),
+                'page_size': paginator.get_page_size(request),
+                'data': serializer.data,
+            }, status=status.HTTP_200_OK)
+
+        return Response({
+            'success': True,
+            'count': len(grouped_entries),
+            'next': None,
+            'previous': None,
+            'page_size': len(serializer.data),
+            'data': serializer.data,
+        }, status=status.HTTP_200_OK)
 
     def post(self, request):
         serializer = PaymentCreateSerializer(data=request.data)
@@ -535,6 +859,74 @@ class PaymentListView(APIView):
         )
 
 
+class StudentPaymentDetailView(APIView):
+    """
+    Returns detailed payment summary and full nested `payments` array for a single
+    admission identified by `admission_id` (GET /api/v1/payments/<admission_id>/).
+    """
+
+    def get(self, request, admission_id):
+        from onboarding.models import Admission
+
+        user_org = getattr(request.user, 'organization', None)
+        adm_qs = Admission.objects.select_related(
+            'branch',
+            'fee_structure',
+            'fee_structure__course',
+            'fee_structure__batch',
+            'student_profile',
+            'student_profile__batch',
+            'student_profile__batch__course',
+        ).prefetch_related(
+            'student_profile__student_fees__fee_structure__course',
+            'student_profile__student_fees__fee_structure__batch',
+        ).filter(id=admission_id)
+        if user_org:
+            adm_qs = adm_qs.filter(branch__organization=user_org)
+
+        admission = adm_qs.first()
+        if admission is None:
+            return Response(
+                {'success': False, 'message': 'Admission payment record not found.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        try:
+            student = admission.student_profile
+        except Exception:
+            student = None
+
+        payment_q = Q(admission=admission) | Q(student__admission=admission)
+        if student is not None:
+            payment_q |= Q(student=student)
+
+        payments_qs = _base_payment_queryset(include_refunds=True).filter(payment_q).distinct()
+
+        payment_status = request.GET.get('status')
+        payment_mode = request.GET.get('payment_mode')
+        date_from = request.GET.get('date_from')
+        date_to = request.GET.get('date_to')
+        if payment_status:
+            payments_qs = payments_qs.filter(status=payment_status)
+        if payment_mode:
+            payments_qs = payments_qs.filter(payment_mode=payment_mode)
+        if date_from:
+            payments_qs = payments_qs.filter(payment_date__gte=date_from[:10])
+        if date_to:
+            payments_qs = payments_qs.filter(payment_date__lte=date_to[:10])
+
+        entry = {
+            'key': ('admission', admission.id),
+            'admission': admission,
+            'student': student,
+            'payments': list(payments_qs),
+        }
+
+        payload = _build_grouped_payment_payloads([entry], include_payments=True)[0]
+        serializer = GroupedStudentPaymentSerializer(payload, context={'request': request})
+        return Response({'success': True, 'data': serializer.data}, status=status.HTTP_200_OK)
+
+
 class PaymentDetailView(APIView):
 
     def _get(self, request, pk):
@@ -560,21 +952,25 @@ class PaymentVerifyView(APIView):
 
     def post(self, request, pk):
         role = getattr(request.user, 'role', '') if (request.user and request.user.is_authenticated) else ''
-        level1_approver_roles = ('accountant',)
-        authorized_verifier_roles = ('accountant', 'super_admin')
         from onboarding.notifications import user_has_payment_role
-        if not user_has_payment_role(request.user, authorized_verifier_roles):
+
+        is_super_admin = user_has_payment_role(request.user, {'super_admin'})
+        is_accountant = user_has_payment_role(request.user, {'accountant'})
+        is_front_desk = user_has_payment_role(request.user, {'front_desk'})
+
+        if not (is_super_admin or is_accountant or is_front_desk):
             return Response(
                 {
                     'success': False,
-                    'message': 'Permission denied. Only Accountant (Level 1) or Super Admin (Level 2) can verify payments.',
+                    'message': 'Permission denied. Only Front Desk, Accountant, or Super Admin can verify payments.',
                 },
                 status=status.HTTP_403_FORBIDDEN,
             )
 
         try:
             queryset = Payment.objects.select_related(
-                'installment_item__plan', 'student_fee', 'student', 'admission', 'admission__branch'
+                'installment_item__plan', 'student_fee', 'student',
+                'admission', 'admission__branch', 'deposit_bank_account',
             ).all()
             if getattr(request.user, 'organization', None):
                 queryset = queryset.filter(
@@ -585,7 +981,21 @@ class PaymentVerifyView(APIView):
         except Payment.DoesNotExist:
             return Response({'success': False, 'message': 'Payment not found.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        if payment.status not in ('approval_pending', 'level_1_approved'):
+        mode_lower = (payment.payment_mode or '').strip().lower()
+        is_cash = mode_lower == 'cash'
+        is_cheque = mode_lower in ('cheque', 'check')
+
+        # Front Desk is only authorized to handle cash payments
+        if not is_cash and not (is_super_admin or is_accountant):
+            return Response(
+                {
+                    'success': False,
+                    'message': 'Permission denied. Front Desk can only process cash payments; cheque and other payments require Accountant or Super Admin.',
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if payment.status not in ('approval_pending', 'received', 'collected', 'deposited', 'level_1_approved'):
             return Response(
                 {'success': False, 'message': f'Payment is already {payment.status}.'},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -601,16 +1011,7 @@ class PaymentVerifyView(APIView):
                 payment.student.admission if getattr(payment, 'student', None) and hasattr(payment.student, 'admission') else None
             )
         )
-        is_level1_role = (user_has_payment_role(request.user, level1_approver_roles) and not user_has_payment_role(request.user, {'super_admin'}))
-
-        if admission and is_level1_role and payment.status == 'level_1_approved':
-            return Response(
-                {
-                    'success': False,
-                    'message': 'Level 1 approval is already completed. Pending Level 2 (final) approval by Super Admin.',
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        is_level1_role = (is_accountant and not is_super_admin)
 
         # Prevent approving/verifying payments linked to pending_approval installment plans.
         if payment.installment_item and payment.installment_item.plan.status == 'pending_approval':
@@ -643,17 +1044,609 @@ class PaymentVerifyView(APIView):
             if (request.user and request.user.is_authenticated)
             else 'Admin/Accountant'
         )
+        role_label = (
+            getattr(request.user, 'get_role_display', lambda: role)()
+            if (request.user and request.user.is_authenticated)
+            else role.replace('_', ' ').title()
+        )
 
-        if new_status == 'verified':
+        # ── CASH PAYMENT 2-STAGE FLOW: approval_pending -> received (Front Desk / Accountant) -> approved (Super Admin only)
+        if is_cash:
+            if new_status in ('collected', 'deposited', 'credited', 'bounced'):
+                return Response(
+                    {'success': False, 'message': f"'{new_status}' status is only applicable to cheque payments."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if new_status == 'received':
+                if payment.status == 'received':
+                    return Response(
+                        {
+                            'success': False,
+                            'message': 'Cash payment is already marked as received. Pending final approval by Super Admin.',
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                payment.status = 'received'
+                payment.verified_by = request.user if request.user.is_authenticated else None
+                payment.verified_at = timezone.now()
+                if note:
+                    payment.note = note
+                payment.save(update_fields=['status', 'verified_by', 'verified_at', 'note'])
+
+                received_note = note or f'Cash payment marked as received by {role_label} via Payment Tab.'
+                if admission:
+                    from onboarding.utils import AdmissionService
+                    if admission.status in ('approval_pending', 'payment_submitted', 'payment_pending'):
+                        AdmissionService.update_status(
+                            admission=admission,
+                            new_status='approved',
+                            note=received_note,
+                            user=request.user,
+                        )
+
+                    admission.update_current_payment_history_entry('payment_received', {
+                        'payment_choice': payment.payment_mode,
+                        'payment_type': getattr(admission, 'payment_type', 'full'),
+                        'payment_type_display': admission.get_payment_type_display() if hasattr(admission, 'get_payment_type_display') else '',
+                        'amount': float(payment.amount),
+                        'total_fees': float(getattr(admission, 'total_fees', 0) or 0),
+                        'remaining_fees': float(getattr(admission, 'remaining_fees', 0) or 0),
+                        'transaction_id': payment.transaction_ref,
+                        'receipt_number': payment.receipt_number,
+                        'status': 'received',
+                        'level': 1,
+                        'approver_role': role,
+                        'verified_by': verifier_name,
+                        'verified_at': timezone.now().isoformat(),
+                        'date': timezone.now().date().isoformat(),
+                        'payment_screenshot': proof_url,
+                        'payment_proof': proof_url,
+                        'note': received_note,
+                    })
+
+                    try:
+                        from onboarding.notifications import send_payment_verification_whatsapp
+                        send_payment_verification_whatsapp(admission, level=2)
+                    except Exception as exc:
+                        logger.error(f"Failed to dispatch Level 2 WhatsApp: {exc}")
+
+                # Notify Super Admins via in-app/email
+                try:
+                    from core.utils import notify_users_by_role
+                    target_name = (
+                        f"{admission.first_name} {admission.surname}".strip()
+                        if admission
+                        else (payment.student.full_name if payment.student else 'Student')
+                    )
+                    target_branch = (
+                        getattr(admission, 'branch', None)
+                        or getattr(payment.student, 'branch', None)
+                    )
+                    target_org = getattr(target_branch, 'organization', None) if target_branch else None
+                    notify_users_by_role(
+                        roles=['super_admin'],
+                        title='Cash Payment Received — Approval Required',
+                        body=f"Cash payment of ₹{payment.amount} for {target_name} was marked as received by {role_label} and requires Super Admin approval.",
+                        organization=target_org,
+                        branch=target_branch,
+                        email_subject=f'Cash Payment Approval Required: {target_name}',
+                    )
+                except Exception as exc:
+                    logger.error(f"Failed to notify super_admin: {exc}")
+
+                return Response({
+                    'success': True,
+                    'message': f'Cash payment marked as received by {role_label}. Pending final approval by Super Admin.',
+                    'data': PaymentDetailSerializer(payment).data,
+                }, status=status.HTTP_200_OK)
+
+            elif new_status in ('approved', 'verified'):
+                if not is_super_admin:
+                    return Response(
+                        {
+                            'success': False,
+                            'message': "Permission denied. Only Super Admin can approve cash payments. Front Desk and Accountant can mark cash payments as 'received' or 'rejected'.",
+                        },
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+
+                # Super Admin can approve directly from approval_pending OR after received — no second approval needed
+                payment.status = 'approved'
+                payment.verified_by = request.user if request.user.is_authenticated else None
+                payment.verified_at = timezone.now()
+                if note:
+                    payment.note = note
+                payment.save(update_fields=['status', 'verified_by', 'verified_at', 'note'])
+
+                final_note = note or 'Cash payment approved by Super Admin via Payment Tab.'
+                if admission:
+                    from onboarding.utils import AdmissionService
+                    if admission.status != 'enrolled':
+                        AdmissionService.update_status(
+                            admission=admission,
+                            new_status='enrolled',
+                            note=final_note,
+                            user=request.user,
+                        )
+
+                        from auth_user.models import User
+                        student_user = User.objects.filter(
+                            email__iexact=admission.email, role='student'
+                        ).first()
+
+                        if student_user and not payment.student:
+                            try:
+                                from students.utils import StudentService
+                                student = StudentService.create_from_admission(
+                                    admission=admission,
+                                    user=student_user,
+                                    acting_user=request.user,
+                                )
+                                payment.student = student
+                                if not payment.student_fee and hasattr(student, 'student_fees'):
+                                    payment.student_fee = student.student_fees.first()
+                                payment.save(update_fields=['student', 'student_fee'])
+                            except Exception as exc:
+                                logger.error(f"Failed to auto-create student from admission in PaymentVerifyView: {exc}")
+
+                if not payment.student_fee and payment.student and hasattr(payment.student, 'student_fees'):
+                    payment.student_fee = payment.student.student_fees.first()
+                    payment.save(update_fields=['student_fee'])
+
+                if admission:
+                    admission.update_current_payment_history_entry('payment_approved', {
+                        'payment_choice': payment.payment_mode,
+                        'payment_type': getattr(admission, 'payment_type', 'full'),
+                        'payment_type_display': admission.get_payment_type_display() if hasattr(admission, 'get_payment_type_display') else '',
+                        'amount': float(payment.amount),
+                        'total_fees': float(getattr(admission, 'total_fees', 0) or 0),
+                        'remaining_fees': float(getattr(admission, 'remaining_fees', 0) or 0),
+                        'transaction_id': payment.transaction_ref,
+                        'receipt_number': payment.receipt_number,
+                        'status': 'approved',
+                        'level': 2,
+                        'approver_role': 'super_admin',
+                        'verified_by': verifier_name,
+                        'verified_at': timezone.now().isoformat(),
+                        'date': timezone.now().date().isoformat(),
+                        'payment_screenshot': proof_url,
+                        'payment_proof': proof_url,
+                        'note': final_note,
+                    })
+
+                if payment.student_fee_id:
+                    update_student_fee_status(payment.student_fee_id)
+
+                if payment.installment_item_id:
+                    try:
+                        mark_installment_paid(payment.installment_item_id)
+                    except Exception as e:
+                        logger.error(f'Failed to mark installment paid: {e}')
+
+                send_payment_receipt(payment)
+
+                return Response({
+                    'success': True,
+                    'message': 'Cash payment approved successfully.',
+                    'data': PaymentDetailSerializer(payment).data,
+                }, status=status.HTTP_200_OK)
+
+            elif new_status == 'rejected':
+                if payment.status == 'received' and not is_super_admin:
+                    return Response(
+                        {
+                            'success': False,
+                            'message': 'Cash payment is already marked as received. Only Super Admin can approve or reject it now.',
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                # Fall through to shared rejection handler below
+
+        # ── CHEQUE PAYMENT FLOW: approval_pending -> collected -> deposited -> credited / bounced (Accountant & Super Admin)
+        if is_cheque:
+            if new_status in ('received', 'approved', 'verified'):
+                return Response(
+                    {
+                        'success': False,
+                        'message': "Cheque payments use statuses: 'collected', 'deposited', 'credited', 'bounced', or 'rejected'.",
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if new_status == 'collected':
+                if payment.status != 'approval_pending':
+                    return Response(
+                        {'success': False, 'message': f"Cheque cannot be marked as 'collected' from '{payment.status}'."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                now_ts = timezone.now()
+                payment.status = 'collected'
+                payment.collected_at = now_ts
+                payment.verified_by = request.user if request.user.is_authenticated else None
+                payment.verified_at = now_ts
+                if note:
+                    payment.note = note
+                payment.save(update_fields=['status', 'collected_at', 'verified_by', 'verified_at', 'note'])
+
+                collected_note = note or f'Cheque collected by {role_label}.'
+                if admission:
+                    admission.update_current_payment_history_entry('payment_collected', {
+                        'payment_choice': payment.payment_mode,
+                        'payment_type': getattr(admission, 'payment_type', 'full'),
+                        'payment_type_display': admission.get_payment_type_display() if hasattr(admission, 'get_payment_type_display') else '',
+                        'amount': float(payment.amount),
+                        'total_fees': float(getattr(admission, 'total_fees', 0) or 0),
+                        'remaining_fees': float(getattr(admission, 'remaining_fees', 0) or 0),
+                        'transaction_id': payment.transaction_ref,
+                        'receipt_number': payment.receipt_number,
+                        'status': 'collected',
+                        'approver_role': role,
+                        'verified_by': verifier_name,
+                        'collected_at': now_ts.isoformat(),
+                        'date': now_ts.date().isoformat(),
+                        'payment_screenshot': proof_url,
+                        'payment_proof': proof_url,
+                        'note': collected_note,
+                    })
+
+                return Response({
+                    'success': True,
+                    'message': 'Cheque marked as collected successfully.',
+                    'data': PaymentDetailSerializer(payment, context={'request': request}).data,
+                }, status=status.HTTP_200_OK)
+
+            elif new_status == 'deposited':
+                if payment.status != 'collected':
+                    return Response(
+                        {'success': False, 'message': "Cheque must be marked as 'collected' before it can be marked as 'deposited'."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                vdata = serializer.validated_data
+                payer_bank_name = (vdata.get('payer_bank_name') or '').strip()
+                cheque_number = (vdata.get('cheque_number') or '').strip()
+                name_on_cheque = (vdata.get('name_on_cheque') or '').strip()
+                cheque_date = vdata.get('cheque_date')
+                deposited_amount = vdata.get('deposited_amount') if vdata.get('deposited_amount') is not None else vdata.get('amount')
+                deposit_bank_id = vdata.get('deposit_bank_account') or vdata.get('bank_account')
+                deposit_date = vdata.get('deposit_date') or timezone.now().date()
+                deposit_slip = vdata.get('deposit_slip')
+
+                missing_errors = {}
+                if not payer_bank_name:
+                    missing_errors['payer_bank_name'] = 'Payer bank name is required when marking cheque as deposited.'
+                if not cheque_number:
+                    missing_errors['cheque_number'] = 'Cheque number is required when marking cheque as deposited.'
+                if not name_on_cheque:
+                    missing_errors['name_on_cheque'] = 'Name on cheque is required when marking cheque as deposited.'
+                if not cheque_date:
+                    missing_errors['cheque_date'] = 'Cheque date is required when marking cheque as deposited.'
+                if deposited_amount is None or Decimal(str(deposited_amount)) <= Decimal('0'):
+                    missing_errors['deposited_amount'] = 'A valid deposited amount (> 0) is required.'
+                if not deposit_bank_id:
+                    missing_errors['deposit_bank_account'] = 'Deposit bank account ID is required.'
+
+                bank_account_obj = None
+                if deposit_bank_id:
+                    try:
+                        bank_account_obj = BankAccount.objects.get(pk=deposit_bank_id, is_active=True)
+                    except BankAccount.DoesNotExist:
+                        missing_errors['deposit_bank_account'] = 'Selected bank account does not exist or is inactive.'
+                    else:
+                        if not bank_account_obj.is_available_for_credit:
+                            missing_errors['deposit_bank_account'] = (
+                                f"Bank account '{bank_account_obj.name}' has reached its payment limit "
+                                f"(₹{bank_account_obj.max_payment_amount}). Please select another bank account."
+                            )
+
+                if missing_errors:
+                    return Response(
+                        {'success': False, 'message': 'Please fill all required cheque deposit details.', 'errors': missing_errors},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                now_ts = timezone.now()
+                deposited_amount = Decimal(str(deposited_amount))
+                payment.status = 'deposited'
+                payment.payer_bank_name = payer_bank_name
+                payment.cheque_number = cheque_number
+                payment.transaction_ref = cheque_number
+                payment.name_on_cheque = name_on_cheque
+                payment.cheque_date = cheque_date
+                payment.deposited_amount = deposited_amount
+                payment.amount = deposited_amount
+                payment.deposit_bank_account = bank_account_obj
+                payment.deposit_date = deposit_date
+                if deposit_slip:
+                    payment.deposit_slip = deposit_slip
+                payment.deposited_at = now_ts
+                payment.verified_by = request.user if request.user.is_authenticated else None
+                payment.verified_at = now_ts
+                if note:
+                    payment.note = note
+                payment.save()
+
+                deposit_note = note or f"Cheque #{cheque_number} deposited into {bank_account_obj.name} ({bank_account_obj.bank_name}) by {role_label}."
+                if admission:
+                    admission.update_current_payment_history_entry('payment_deposited', {
+                        'payment_choice': payment.payment_mode,
+                        'payment_type': getattr(admission, 'payment_type', 'full'),
+                        'payment_type_display': admission.get_payment_type_display() if hasattr(admission, 'get_payment_type_display') else '',
+                        'amount': float(deposited_amount),
+                        'total_fees': float(getattr(admission, 'total_fees', 0) or 0),
+                        'remaining_fees': float(getattr(admission, 'remaining_fees', 0) or 0),
+                        'transaction_id': cheque_number,
+                        'cheque_number': cheque_number,
+                        'payer_bank_name': payer_bank_name,
+                        'name_on_cheque': name_on_cheque,
+                        'cheque_date': cheque_date.isoformat(),
+                        'deposit_date': deposit_date.isoformat(),
+                        'deposit_bank_account_id': str(bank_account_obj.id),
+                        'deposit_bank_account_name': f"{bank_account_obj.name} — {bank_account_obj.bank_name}",
+                        'receipt_number': payment.receipt_number,
+                        'status': 'deposited',
+                        'approver_role': role,
+                        'verified_by': verifier_name,
+                        'deposited_at': now_ts.isoformat(),
+                        'date': deposit_date.isoformat(),
+                        'payment_screenshot': proof_url,
+                        'payment_proof': proof_url,
+                        'note': deposit_note,
+                    })
+
+                return Response({
+                    'success': True,
+                    'message': 'Cheque marked as deposited successfully.',
+                    'data': PaymentDetailSerializer(payment, context={'request': request}).data,
+                }, status=status.HTTP_200_OK)
+
+            elif new_status == 'credited':
+                if payment.status != 'deposited':
+                    return Response(
+                        {'success': False, 'message': "Cheque must be marked as 'deposited' before it can be marked as 'credited'."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                now_ts = timezone.now()
+                credit_amt = Decimal(str(payment.deposited_amount or payment.amount or 0))
+                updated_bank = None
+                cycle_reset = False
+
+                with transaction.atomic():
+                    if payment.deposit_bank_account_id:
+                        bank = BankAccount.objects.select_for_update().get(pk=payment.deposit_bank_account_id)
+                        if not bank.is_available_for_credit:
+                            return Response(
+                                {
+                                    'success': False,
+                                    'message': (
+                                        f"Bank account '{bank.name}' has reached its payment limit "
+                                        f"(₹{bank.max_payment_amount}) and cannot be credited."
+                                    ),
+                                    'errors': {
+                                        'deposit_bank_account': (
+                                            f"Bank account '{bank.name}' has reached its payment limit."
+                                        ),
+                                    },
+                                },
+                                status=status.HTTP_400_BAD_REQUEST,
+                            )
+                        bank.credited_amount = Decimal(str(bank.credited_amount or 0)) + credit_amt
+                        bank.total_credited_amount = Decimal(str(bank.total_credited_amount or 0)) + credit_amt
+                        bank.save()
+                        cycle_reset = BankAccount.reset_all_limited_accounts_if_exhausted()
+                        if cycle_reset:
+                            bank.refresh_from_db()
+                        updated_bank = bank
+
+                    payment.status = 'credited'
+                    payment.credited_at = now_ts
+                    payment.verified_by = request.user if request.user.is_authenticated else None
+                    payment.verified_at = now_ts
+                    if note:
+                        payment.note = note
+                    payment.save(update_fields=['status', 'credited_at', 'verified_by', 'verified_at', 'note'])
+
+                final_note = note or f'Cheque #{payment.cheque_number or payment.transaction_ref} credited by {role_label}.'
+                if admission:
+                    from onboarding.utils import AdmissionService
+                    if admission.status != 'enrolled':
+                        AdmissionService.update_status(
+                            admission=admission,
+                            new_status='enrolled',
+                            note=final_note,
+                            user=request.user,
+                        )
+
+                    from auth_user.models import User
+                    student_user = User.objects.filter(
+                        email__iexact=admission.email, role='student'
+                    ).first()
+
+                    if student_user and not payment.student:
+                        try:
+                            from students.utils import StudentService
+                            existing_student = getattr(admission, 'student_profile', None)
+                            if existing_student:
+                                student = existing_student
+                            else:
+                                student = StudentService.create_from_admission(
+                                    admission=admission,
+                                    user=student_user,
+                                    acting_user=request.user,
+                                )
+                            payment.student = student
+                            if not payment.student_fee and hasattr(student, 'student_fees'):
+                                payment.student_fee = student.student_fees.first()
+                            payment.save(update_fields=['student', 'student_fee'])
+                        except Exception as exc:
+                            logger.error(f"Failed to auto-create student from admission on cheque credit: {exc}")
+
+                if not payment.student_fee and payment.student and hasattr(payment.student, 'student_fees'):
+                    payment.student_fee = payment.student.student_fees.first()
+                    payment.save(update_fields=['student_fee'])
+
+                if admission:
+                    admission.update_current_payment_history_entry('payment_approved', {
+                        'payment_choice': payment.payment_mode,
+                        'payment_type': getattr(admission, 'payment_type', 'full'),
+                        'payment_type_display': admission.get_payment_type_display() if hasattr(admission, 'get_payment_type_display') else '',
+                        'amount': float(credit_amt),
+                        'total_fees': float(getattr(admission, 'total_fees', 0) or 0),
+                        'remaining_fees': float(getattr(admission, 'remaining_fees', 0) or 0),
+                        'transaction_id': payment.cheque_number or payment.transaction_ref,
+                        'cheque_number': payment.cheque_number,
+                        'payer_bank_name': payment.payer_bank_name,
+                        'name_on_cheque': payment.name_on_cheque,
+                        'receipt_number': payment.receipt_number,
+                        'status': 'credited',
+                        'approver_role': role,
+                        'verified_by': verifier_name,
+                        'credited_at': now_ts.isoformat(),
+                        'verified_at': now_ts.isoformat(),
+                        'date': now_ts.date().isoformat(),
+                        'payment_screenshot': proof_url,
+                        'payment_proof': proof_url,
+                        'note': final_note,
+                    })
+
+                if payment.student_fee_id:
+                    update_student_fee_status(payment.student_fee_id)
+
+                if payment.installment_item_id:
+                    try:
+                        mark_installment_paid(payment.installment_item_id)
+                    except Exception as e:
+                        logger.error(f'Failed to mark installment paid: {e}')
+
+                send_payment_receipt(payment)
+
+                resp_payload = {
+                    'success': True,
+                    'message': (
+                        'Cheque credited successfully. All limited bank accounts reached capacity and have been reset.'
+                        if cycle_reset
+                        else 'Cheque credited successfully. Bank account updated and student enrolled.'
+                    ),
+                    'data': PaymentDetailSerializer(payment, context={'request': request}).data,
+                    'bank_cycle_reset': cycle_reset,
+                }
+                if updated_bank is not None:
+                    resp_payload['bank_account'] = BankAccountListSerializer(updated_bank).data
+                return Response(resp_payload, status=status.HTTP_200_OK)
+
+            elif new_status == 'bounced':
+                if payment.status != 'deposited':
+                    return Response(
+                        {'success': False, 'message': "Cheque must be marked as 'deposited' before it can be marked as 'bounced'."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                now_ts = timezone.now()
+                bounce_reason = (serializer.validated_data.get('bounce_reason') or note or '').strip()
+                payment.status = 'bounced'
+                payment.bounced_at = now_ts
+                payment.bounce_reason = bounce_reason
+                if note or bounce_reason:
+                    payment.note = note or bounce_reason
+                payment.verified_by = request.user if request.user.is_authenticated else None
+                payment.verified_at = now_ts
+                payment.save(update_fields=['status', 'bounced_at', 'bounce_reason', 'note', 'verified_by', 'verified_at'])
+
+                if admission:
+                    admission.update_current_payment_history_entry('payment_bounced', {
+                        'payment_choice': payment.payment_mode,
+                        'payment_type': getattr(admission, 'payment_type', 'full'),
+                        'payment_type_display': admission.get_payment_type_display() if hasattr(admission, 'get_payment_type_display') else '',
+                        'amount': float(payment.deposited_amount or payment.amount),
+                        'total_fees': float(getattr(admission, 'total_fees', 0) or 0),
+                        'remaining_fees': float(getattr(admission, 'remaining_fees', 0) or 0),
+                        'transaction_id': payment.cheque_number or payment.transaction_ref,
+                        'cheque_number': payment.cheque_number,
+                        'payer_bank_name': payment.payer_bank_name,
+                        'name_on_cheque': payment.name_on_cheque,
+                        'receipt_number': payment.receipt_number,
+                        'status': 'bounced',
+                        'bounced_at': now_ts.isoformat(),
+                        'bounce_reason': bounce_reason,
+                        'verified_by': verifier_name,
+                        'date': now_ts.date().isoformat(),
+                        'payment_screenshot': proof_url,
+                        'payment_proof': proof_url,
+                        'note': bounce_reason or 'Cheque bounced.',
+                    })
+
+                recipients = []
+                if payment.student:
+                    recipients = get_recipient_emails(payment.student)
+                elif payment.admission and getattr(payment.admission, 'email', None):
+                    recipients = [payment.admission.email]
+
+                if recipients:
+                    try:
+                        from core.sender import send_email
+                        student_name = (
+                            getattr(payment.student, 'first_name', None)
+                            or (payment.admission.first_name if payment.admission else 'Student')
+                        )
+                        reason_text = bounce_reason or 'Cheque was returned/bounced by the bank.'
+                        send_email(
+                            to_email=recipients,
+                            subject=f"Cheque Bounced - {payment.cheque_number or payment.receipt_number}",
+                            text_body=(
+                                f"Dear {student_name},\n\n"
+                                f"Your cheque payment of ₹{payment.deposited_amount or payment.amount} "
+                                f"(Cheque No: {payment.cheque_number or 'N/A'}) has bounced.\n"
+                                f"Reason: {reason_text}\n\n"
+                                f"Please contact the institute office to arrange an alternate payment.\n\n"
+                                f"Best regards,\nInsight Institute"
+                            ),
+                        )
+                    except Exception as mail_exc:
+                        logger.error(f"Failed to send cheque bounce email: {mail_exc}")
+
+                return Response({
+                    'success': True,
+                    'message': 'Cheque marked as bounced.',
+                    'data': PaymentDetailSerializer(payment, context={'request': request}).data,
+                }, status=status.HTTP_200_OK)
+
+            elif new_status == 'rejected':
+                if payment.status == 'deposited':
+                    return Response(
+                        {'success': False, 'message': "Deposited cheque cannot be rejected; mark it as 'credited' or 'bounced'."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                # Fall through to shared rejection handler below
+
+        # ── OTHER NON-CASH / NON-CHEQUE PAYMENT FLOW (existing Accountant Level 1 -> Super Admin Level 2) ──
+        if not is_cash and not is_cheque:
+            if new_status in ('received', 'collected', 'deposited', 'credited', 'bounced'):
+                return Response(
+                    {'success': False, 'message': f"'{new_status}' status is not applicable to {payment.payment_mode} payments."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if admission and is_level1_role and payment.status == 'level_1_approved':
+                return Response(
+                    {
+                        'success': False,
+                        'message': 'Level 1 approval is already completed. Pending Level 2 (final) approval by Super Admin.',
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        if not is_cash and not is_cheque and new_status in ('verified', 'approved'):
             if admission and is_level1_role:
-                # ── LEVEL 1 APPROVAL (Accountant / Branch Manager / Admin Executive) ─────────────────────────────
+                # ── LEVEL 1 APPROVAL (Accountant) ─────────────────────────────
                 payment.status = 'level_1_approved'
                 payment.verified_by = request.user if request.user.is_authenticated else None
                 payment.verified_at = timezone.now()
                 payment.save(update_fields=['status', 'verified_by', 'verified_at'])
 
                 from onboarding.utils import AdmissionService
-                role_label = getattr(request.user, 'get_role_display', lambda: role)() if (request.user and request.user.is_authenticated) else role.replace('_', ' ').title()
                 level1_note = note or f'Level 1 payment approval completed by {role_label} via Payment Tab.'
                 if admission.status in ('approval_pending', 'payment_submitted', 'payment_pending'):
                     AdmissionService.update_status(
@@ -717,9 +1710,9 @@ class PaymentVerifyView(APIView):
                 payment.verified_at = timezone.now()
                 payment.save(update_fields=['status', 'verified_by', 'verified_at'])
 
+                final_note = note or 'Level 2 final payment approval completed by Super Admin via Payment Tab.'
                 if admission:
                     from onboarding.utils import AdmissionService
-                    final_note = note or 'Level 2 final payment approval completed by Super Admin via Payment Tab.'
                     if admission.status != 'enrolled':
                         AdmissionService.update_status(
                             admission=admission,
@@ -752,6 +1745,7 @@ class PaymentVerifyView(APIView):
                     payment.student_fee = payment.student.student_fees.first()
                     payment.save(update_fields=['student_fee'])
 
+                if admission:
                     admission.update_current_payment_history_entry('payment_approved', {
                         'payment_choice': payment.payment_mode,
                         'payment_type': getattr(admission, 'payment_type', 'full'),
@@ -1235,7 +2229,7 @@ class RefundUpdateView(APIView):
 
 class BankAccountListView(APIView):
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
-    filterset_fields = ['is_active']
+    filterset_fields = ['is_active', 'has_limit']
     search_fields = ['name', 'bank_name', 'account_number', 'ifsc_code']
     ordering_fields = '__all__'
 
@@ -1244,7 +2238,19 @@ class BankAccountListView(APIView):
         is_active = request.GET.get('is_active')
         if is_active is not None:
             queryset = queryset.filter(is_active=is_active.lower() == 'true')
-            
+
+        available_for_credit = request.GET.get('available_for_credit')
+        if available_for_credit is not None:
+            open_q = Q(is_active=True) & (
+                Q(has_limit=False)
+                | Q(max_payment_amount__isnull=True)
+                | Q(remaining_capacity__gt=Decimal('0.00'))
+            )
+            if available_for_credit.lower() == 'true':
+                queryset = queryset.filter(open_q)
+            elif available_for_credit.lower() == 'false':
+                queryset = queryset.exclude(open_q)
+
         queryset = apply_filters(self, request, queryset)
         
         serializer = BankAccountListSerializer(queryset, many=True)
@@ -1283,8 +2289,13 @@ class BankAccountDetailView(APIView):
         serializer = BankAccountCreateUpdateSerializer(obj, data=request.data, partial=True)
         if not serializer.is_valid():
             return Response({'success': False, 'errors': serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
-        serializer.save()
+        with transaction.atomic():
+            serializer.save()
+            cycle_reset = BankAccount.reset_all_limited_accounts_if_exhausted()
+            if cycle_reset:
+                obj.refresh_from_db()
         return Response({'success': True, 'message': 'Bank account updated.',
+                         'bank_cycle_reset': cycle_reset,
                          'data': BankAccountListSerializer(obj).data})
 
     def delete(self, request, pk):
@@ -1340,7 +2351,7 @@ class FeeReportView(APIView):
         total_approval_pending = max(0, total_approval_pending)
 
         # Collection by payment mode
-        payment_qs = Payment.objects.filter(status='verified')
+        payment_qs = Payment.objects.filter(status__in=FINAL_APPROVED_PAYMENT_STATUSES)
         if getattr(request.user, 'organization', None):
             payment_qs = payment_qs.filter(student__branch__organization=request.user.organization)
         if month:
@@ -1616,7 +2627,7 @@ class MyFeesAPIView(APIView):
                     except Exception:
                         p_proof = str(p.payment_proof)
                 payment_history.append({
-                    'event': 'payment_approved' if p.status == 'verified' else ('payment_rejected' if p.status == 'rejected' else 'payment_approval_pending'),
+                    'event': 'payment_approved' if p.status in FINAL_APPROVED_PAYMENT_STATUSES else ('payment_rejected' if p.status == 'rejected' else ('payment_received' if p.status == 'received' else 'payment_approval_pending')),
                     'payment_choice': p.payment_mode,
                     'payment_choice_display': p.payment_mode.title() if p.payment_mode else 'N/A',
                     'amount': float(p.amount),
@@ -2057,9 +3068,10 @@ class RazorpayGeneratePaymentLinkView(APIView):
     """
 
     def post(self, request):
-        student_fee_id  = request.data.get('student_fee_id')
-        payment_type    = request.data.get('payment_type', 'token_full')
-        override_amount = request.data.get('amount')
+        student_fee_id      = request.data.get('student_fee_id')
+        payment_type        = request.data.get('payment_type', 'token_full')
+        override_amount     = request.data.get('amount')
+        installment_item_id = request.data.get('installment_item_id')
 
         if not student_fee_id:
             return Response({'success': False, 'message': 'student_fee_id is required.'}, status=400)
@@ -2071,9 +3083,21 @@ class RazorpayGeneratePaymentLinkView(APIView):
 
         student, fee_structure = sf.student, sf.fee_structure
 
+        installment_item = None
+        if installment_item_id:
+            try:
+                installment_item = InstallmentItem.objects.select_related('plan').get(
+                    pk=installment_item_id,
+                    plan__student_fee=sf,
+                )
+            except InstallmentItem.DoesNotExist:
+                return Response({'success': False, 'message': 'Installment item not found for this student fee.'}, status=404)
+
         # Resolve amount
         if override_amount:
             amount = float(override_amount)
+        elif installment_item is not None:
+            amount = float(installment_item.amount)
         elif payment_type == 'token_full':
             amount = float(sf.amount_due)
         else:
@@ -2096,6 +3120,8 @@ class RazorpayGeneratePaymentLinkView(APIView):
             'student_id': str(student.id),
             'payment_type': str(payment_type),
         }
+        if installment_item is not None:
+            notes['installment_item_id'] = str(installment_item.id)
 
         result = create_payment_link(
             amount               = amount,

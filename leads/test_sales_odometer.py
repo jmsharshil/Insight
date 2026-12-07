@@ -259,31 +259,12 @@ class SalesActivityAndOdometerTests(TestCase):
         )
         self.assertEqual(res.status_code, status.HTTP_201_CREATED)
 
-        # A user matching both approver groups should only get one notification.
-        admin_notifications = NotificationHistory.objects.filter(
-            user=self.admin,
+        # Odometer reading approval submission notification is disabled.
+        approval_notifications = NotificationHistory.objects.filter(
             notification_type='sales',
             title='New Odometer Reading for Approval',
         )
-        self.assertEqual(admin_notifications.count(), 1)
-        admin_notif = admin_notifications.first()
-        self.assertIsNotNone(admin_notif)
-        self.assertIn('55.0', admin_notif.body)
-
-        # admin_executive and admin_senior_executive must NOT receive odometer notifications
-        admin_exec_notifs = NotificationHistory.objects.filter(
-            user=self.admin_exec,
-            notification_type='sales',
-            title='New Odometer Reading for Approval',
-        )
-        self.assertEqual(admin_exec_notifs.count(), 0)
-
-        admin_snr_notifs = NotificationHistory.objects.filter(
-            user=self.admin_senior_exec,
-            notification_type='sales',
-            title='New Odometer Reading for Approval',
-        )
-        self.assertEqual(admin_snr_notifs.count(), 0)
+        self.assertEqual(approval_notifications.count(), 0)
 
     def test_odometer_approve_and_reject_flow(self):
         """Test approving with editable expense_per_km and rejecting with reason."""

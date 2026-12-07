@@ -328,7 +328,7 @@ class SalesDailyPlan(models.Model):
     def clean(self):
         """
         Validate that this event's time slot does not overlap with any other
-        event for the same user on the same date.
+        active (non-cancelled) event for the same user on the same date.
         Overlap condition: existing.start_time < self.end_time AND existing.end_time > self.start_time
         Only checked when both start_time and end_time are provided.
         """
@@ -342,6 +342,8 @@ class SalesDailyPlan(models.Model):
                 raise ValidationError(
                     "end_time must be after start_time."
                 )
+            if self.status == 'cancelled':
+                return
             conflicting_qs = SalesDailyPlan.objects.filter(
                 user_id=self.user_id,
                 plan_date=self.plan_date,
@@ -349,7 +351,7 @@ class SalesDailyPlan(models.Model):
                 end_time__isnull=False,
                 start_time__lt=self.end_time,
                 end_time__gt=self.start_time,
-            )
+            ).exclude(status='cancelled')
             if self.pk:
                 conflicting_qs = conflicting_qs.exclude(pk=self.pk)
             if conflicting_qs.exists():
