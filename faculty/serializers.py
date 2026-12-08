@@ -559,16 +559,34 @@ class SessionReportSerializer(serializers.ModelSerializer):
     batch_name = serializers.SerializerMethodField()
     subject_name = serializers.SerializerMethodField()
     status_display = serializers.CharField(source='get_status_display', read_only=True)
+    duration_hours = serializers.SerializerMethodField()
+    chapter_ids = serializers.SerializerMethodField()
+    chapter_planned_duration_hours = serializers.SerializerMethodField()
+    chapter_completion_duration_hours = serializers.SerializerMethodField()
+    chapter_completion_delay_hours = serializers.SerializerMethodField()
+    is_delayed = serializers.SerializerMethodField()
+    chapter_progress = serializers.SerializerMethodField()
 
     class Meta:
         model = SessionReport
         fields = [
             'id', 'faculty', 'faculty_name', 'batch', 'batch_name',
             'subject', 'subject_name', 'session_date',
-            'chapter_covered', 'topics_covered', 'completion_percentage',
-            'status', 'status_display', 'start_time', 'end_time', 'duration_minutes', 'notes',
+            'chapter_covered', 'chapter_ids',
+            'status', 'status_display', 'start_time', 'end_time',
+            'duration_minutes', 'duration_hours',
+            'chapter_planned_duration_hours',
+            'chapter_completion_duration_hours',
+            'chapter_completion_delay_hours',
+            'is_delayed',
+            'chapter_progress',
+            'notes',
             'created_at', 'updated_at',
         ]
+
+    def _get_chapter_metrics(self, obj):
+        from .utils import get_session_report_chapter_metrics
+        return get_session_report_chapter_metrics(obj)
 
     def get_faculty_name(self, obj):
         return obj.faculty.user.name if obj.faculty and obj.faculty.user else ''
@@ -579,6 +597,27 @@ class SessionReportSerializer(serializers.ModelSerializer):
     def get_subject_name(self, obj):
         return obj.subject.name if obj.subject else ''
 
+    def get_duration_hours(self, obj):
+        return round((obj.duration_minutes or 0) / 60.0, 2)
+
+    def get_chapter_ids(self, obj):
+        return self._get_chapter_metrics(obj)['chapter_ids']
+
+    def get_chapter_planned_duration_hours(self, obj):
+        return self._get_chapter_metrics(obj)['chapter_planned_duration_hours']
+
+    def get_chapter_completion_duration_hours(self, obj):
+        return self._get_chapter_metrics(obj)['chapter_completion_duration_hours']
+
+    def get_chapter_completion_delay_hours(self, obj):
+        return self._get_chapter_metrics(obj)['chapter_completion_delay_hours']
+
+    def get_is_delayed(self, obj):
+        return self._get_chapter_metrics(obj)['is_delayed']
+
+    def get_chapter_progress(self, obj):
+        return self._get_chapter_metrics(obj)['chapter_progress']
+
 
 class SessionReportCreateSerializer(serializers.Serializer):
     faculty_id = serializers.UUIDField(required=False, allow_null=True)
@@ -586,16 +625,17 @@ class SessionReportCreateSerializer(serializers.Serializer):
     subject_id = serializers.UUIDField()
     timetable_slot_id = serializers.UUIDField(required=False, allow_null=True)
     session_date = serializers.DateField(input_formats=['iso-8601', '%Y-%m-%d', '%d-%m-%Y'], required=False, allow_null=True)
+    chapter_ids = serializers.ListField(
+        child=serializers.UUIDField(), required=False, allow_empty=True, default=list
+    )
     chapter_covered = serializers.JSONField(required=False, allow_null=True)
-    topics_covered = serializers.JSONField(required=False, allow_null=True)
-    completion_percentage = serializers.IntegerField(default=100, min_value=0, max_value=100, required=False)
     status = serializers.ChoiceField(choices=['in_progress', 'completed'], default='completed', required=False)
     start_time = serializers.TimeField(input_formats=['iso-8601', '%H:%M:%S', '%H:%M'], required=False, allow_null=True)
     end_time = serializers.TimeField(input_formats=['iso-8601', '%H:%M:%S', '%H:%M'], required=False, allow_null=True)
     notes = serializers.CharField(required=False, default='', allow_blank=True)
 
     def to_internal_value(self, data):
-        data = data.copy() if hasattr(data, 'copy') else data
+        data = data.copy() if hasattr(data, 'copy') else dict(data)
         
         # Ensure chapter_covered is string
         cc = data.get('chapter_covered')
@@ -603,18 +643,12 @@ class SessionReportCreateSerializer(serializers.Serializer):
             data['chapter_covered'] = ", ".join(str(x) for x in cc)
         elif isinstance(cc, dict):
             data['chapter_covered'] = str(cc.get('id', cc.get('name', '')))
-            
-        # Ensure topics_covered is string
-        tc = data.get('topics_covered')
-        if isinstance(tc, list):
-            data['topics_covered'] = ", ".join(str(x) for x in tc)
-        elif not tc:
-            data['topics_covered'] = "General"
-            
+
         return super().to_internal_value(data)
 
     def validate(self, data):
         from django.utils import timezone
+        from .utils import resolve_chapters_for_subject
         
         if not data.get('session_date'):
             data['session_date'] = timezone.now().date()
@@ -649,18 +683,59 @@ class SessionReportCreateSerializer(serializers.Serializer):
             
         if data['end_time'] <= data['start_time']:
             data['end_time'] = (timezone.now() + timezone.timedelta(hours=1)).time()
-            
+
+        resolved_chapters = resolve_chapters_for_subject(
+            subject_id=data.get('subject_id'),
+            chapter_ids=data.get('chapter_ids'),
+            chapter_covered=data.get('chapter_covered'),
+        )
+        data['_resolved_chapters'] = resolved_chapters
         if not data.get('chapter_covered'):
-            data['chapter_covered'] = "General"
+            if resolved_chapters:
+                data['chapter_covered'] = ", ".join(ch.name for ch in resolved_chapters)
+            else:
+                data['chapter_covered'] = "General"
             
         return data
 
 
 class SessionReportUpdateSerializer(serializers.ModelSerializer):
     status_display = serializers.CharField(source='get_status_display', read_only=True)
+    chapter_ids = serializers.ListField(
+        child=serializers.UUIDField(), required=False, write_only=True
+    )
+
     class Meta:
         model = SessionReport
         fields = [
-            'chapter_covered', 'topics_covered', 'completion_percentage',
+            'chapter_covered', 'chapter_ids',
             'status', 'status_display', 'start_time', 'end_time', 'notes',
         ]
+
+    def update(self, instance, validated_data):
+        from .utils import resolve_chapters_for_subject
+
+        chapter_ids = validated_data.pop('chapter_ids', None)
+        chapter_covered_provided = 'chapter_covered' in validated_data
+        instance = super().update(instance, validated_data)
+
+        if chapter_ids is not None:
+            resolved = resolve_chapters_for_subject(
+                subject_id=instance.subject_id,
+                chapter_ids=chapter_ids,
+            )
+            instance.chapters.set(resolved)
+            if not chapter_covered_provided and resolved:
+                instance.chapter_covered = ", ".join(ch.name for ch in resolved)
+                instance.save(update_fields=['chapter_covered'])
+        elif chapter_covered_provided:
+            resolved = resolve_chapters_for_subject(
+                subject_id=instance.subject_id,
+                chapter_covered=instance.chapter_covered,
+            )
+            if resolved:
+                instance.chapters.set(resolved)
+
+        if hasattr(instance, '_cached_chapter_metrics'):
+            delattr(instance, '_cached_chapter_metrics')
+        return instance

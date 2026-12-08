@@ -1790,7 +1790,12 @@ class AdmissionPaymentSubmitView(APIView):
                 status=status.HTTP_200_OK,
             )
 
-        if admission.status not in ('payment_pending', 'form_pending', 'approval_pending'):
+        has_bounced_unpaid = (
+            admission.status != 'enrolled'
+            and admission.payments.filter(status='bounced').exists()
+            and not admission.payments.filter(status__in=('verified', 'approved', 'credited')).exists()
+        )
+        if admission.status not in ('payment_pending', 'form_pending', 'approval_pending') and not has_bounced_unpaid:
             return Response(
                 {
                     'success': False,
@@ -1815,6 +1820,19 @@ class AdmissionPaymentSubmitView(APIView):
             )
 
         from django.utils import timezone
+        raw_choice = request.data.get('payment_choice')
+        update_submit_fields = [
+            'payment_screenshot', 'transaction_id', 'payment_note',
+            'payment_submitted_at', 'status', 'updated_at', 'payment_amount',
+        ]
+        if raw_choice:
+            choice = str(raw_choice).strip().lower()
+            if choice in ('check', 'cheque'):
+                choice = 'cheque'
+            if choice in ('online', 'cash', 'cheque'):
+                admission.payment_choice = choice
+                update_submit_fields.append('payment_choice')
+
         admission.payment_screenshot   = serializer.validated_data['payment_screenshot']
         admission.transaction_id       = serializer.validated_data['transaction_id']
         admission.payment_note         = serializer.validated_data.get('payment_note', '')
@@ -1852,10 +1870,7 @@ class AdmissionPaymentSubmitView(APIView):
                 submitted_amount = admission.total_fees
         admission.payment_amount = submitted_amount
         admission.status               = 'approval_pending'
-        admission.save(update_fields=[
-            'payment_screenshot', 'transaction_id', 'payment_note',
-            'payment_submitted_at', 'status', 'updated_at', 'payment_amount',
-        ])
+        admission.save(update_fields=update_submit_fields)
 
         from .utils import sync_admission_payment
         sync_admission_payment(admission, request=request, force=True, new_payment=True)

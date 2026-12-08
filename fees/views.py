@@ -1577,6 +1577,18 @@ class PaymentVerifyView(APIView):
                         'payment_proof': proof_url,
                         'note': bounce_reason or 'Cheque bounced.',
                     })
+                    if admission.status != 'enrolled':
+                        from onboarding.utils import AdmissionService
+                        AdmissionService.update_status(
+                            admission=admission,
+                            new_status='payment_pending',
+                            note=bounce_reason or f'Cheque #{payment.cheque_number or payment.transaction_ref} bounced. Awaiting fresh payment.',
+                            user=request.user,
+                        )
+                        admission.payment_screenshot = None
+                        admission.transaction_id = ''
+                        admission.payment_submitted_at = None
+                        admission.save(update_fields=['payment_screenshot', 'transaction_id', 'payment_submitted_at', 'updated_at'])
 
                 recipients = []
                 if payment.student:

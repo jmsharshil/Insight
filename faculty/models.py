@@ -1,7 +1,6 @@
 import uuid
 from django.db import models
 from django.conf import settings
-from django.core.validators import MinValueValidator, MaxValueValidator
 
 
 LEVEL_CHOICES = [('executive', 'Executive'), ('professional', 'Professional')]
@@ -120,7 +119,7 @@ class FacultyQRScanLog(models.Model):
 class SessionReport(models.Model):
     """
     FRD §4.8.3: Faculty submits session report via mobile app after each teaching session.
-    Fields: subject, topic/chapter covered, completion_percentage, remarks.
+    Fields: subject, chapter covered, remarks.
     Admin Senior Executive and Branch Manager can review submitted session reports.
     """
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -136,12 +135,6 @@ class SessionReport(models.Model):
     session_date = models.DateField()
     chapter_covered = models.CharField(max_length=300)
     chapters = models.ManyToManyField('batches.Chapter', blank=True, related_name='session_reports')
-    topics_covered = models.TextField()
-    completion_percentage = models.IntegerField(
-        default=100,
-        validators=[MinValueValidator(0), MaxValueValidator(100)],
-    )
-    # NEW (FRD §4.8.3): % of planned session content covered
     status = models.CharField(max_length=20, choices=SESSION_STATUS_CHOICES, default='completed')
     start_time = models.TimeField()
     end_time = models.TimeField()

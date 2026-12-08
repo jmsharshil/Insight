@@ -2,7 +2,7 @@ from datetime import timedelta
 import logging
 from core.pagination import paginate_queryset
 from django.utils import timezone
-from django.db.models import Q, Count, Sum, Avg
+from django.db.models import Q, Count, Sum
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
@@ -557,9 +557,7 @@ def build_faculty_checkout_autofill_data(fp, request=None):
             'existing_report': {
                 'id': str(matched_sr.id),
                 'chapter_covered': matched_sr.chapter_covered,
-                'topics_covered': matched_sr.topics_covered,
                 'status': matched_sr.status,
-                'completion_percentage': matched_sr.completion_percentage,
                 'start_time': matched_sr.start_time.strftime('%H:%M') if matched_sr.start_time else '',
                 'end_time': matched_sr.end_time.strftime('%H:%M') if matched_sr.end_time else '',
                 'duration_minutes': matched_sr.duration_minutes,
@@ -594,10 +592,10 @@ def build_faculty_checkout_autofill_data(fp, request=None):
         current_slot = slots[-1]
         current_slot_item = today_slots_data[-1]
 
-    # Helper to resolve chapters & suggested topics for a given batch & subject
+    # Helper to resolve chapters for a given batch & subject
     def get_chapters_and_suggestion(batch, subject, slot=None):
         if not subject:
-            return [], [], [], "", ""
+            return [], [], [], ""
 
         chapters_qs = Chapter.objects.filter(subject=subject, is_active=True).order_by('order')
         all_chapters_data = [
@@ -614,7 +612,7 @@ def build_faculty_checkout_autofill_data(fp, request=None):
             ).exclude(session_date=today, id__in=used_report_ids).order_by('-session_date', '-start_time').first()
 
             if prev_sr:
-                if prev_sr.completion_percentage < 100:
+                if prev_sr.status == 'in_progress':
                     suggested_chapters = list(prev_sr.chapters.all())
                 else:
                     prev_last_ch = prev_sr.chapters.order_by('-order').first()
@@ -633,18 +631,12 @@ def build_faculty_checkout_autofill_data(fp, request=None):
         suggested_names = [c.name for c in suggested_chapters]
         chapter_str = ", ".join(suggested_names)
 
-        topics = ""
-        if slot and slot.session_name:
-            topics = slot.session_name
-        elif suggested_names:
-            topics = f"Covered {chapter_str}"
-
-        return all_chapters_data, suggested_ids, suggested_names, chapter_str, topics
+        return all_chapters_data, suggested_ids, suggested_names, chapter_str
 
     # Build pre-filled session reports for all pending slots
     prefilled_reports = []
     for s, s_item in pending_slots:
-        all_ch, ch_ids, ch_names, ch_str, topics = get_chapters_and_suggestion(s.batch, s.subject, slot=s)
+        all_ch, ch_ids, ch_names, ch_str = get_chapters_and_suggestion(s.batch, s.subject, slot=s)
 
         is_cur = bool(current_slot and s.id == current_slot.id)
         st_time = s.start_time.strftime('%H:%M') if s.start_time else (check_in_short_str or '09:00')
@@ -671,8 +663,6 @@ def build_faculty_checkout_autofill_data(fp, request=None):
             'chapter_ids': ch_ids,
             'chapter_names': ch_names,
             'chapter_covered': ch_str,
-            'topics_covered': topics,
-            'completion_percentage': 100,
             'status': 'completed',
             'notes': '',
             'already_submitted': False,
@@ -689,7 +679,7 @@ def build_faculty_checkout_autofill_data(fp, request=None):
                 current_session = pr
                 break
         if not current_session:
-            all_ch, ch_ids, ch_names, ch_str, topics = get_chapters_and_suggestion(current_slot.batch, current_slot.subject, slot=current_slot)
+            all_ch, ch_ids, ch_names, ch_str = get_chapters_and_suggestion(current_slot.batch, current_slot.subject, slot=current_slot)
             current_session = {
                 'timetable_slot_id': str(current_slot.id),
                 'batch_id': str(current_slot.batch.id) if current_slot.batch else None,
@@ -710,8 +700,6 @@ def build_faculty_checkout_autofill_data(fp, request=None):
                 'chapter_ids': ch_ids,
                 'chapter_names': ch_names,
                 'chapter_covered': ch_str,
-                'topics_covered': topics,
-                'completion_percentage': 100,
                 'status': 'completed',
                 'notes': '',
                 'already_submitted': current_slot_item['already_submitted'] if current_slot_item else False,
@@ -723,7 +711,7 @@ def build_faculty_checkout_autofill_data(fp, request=None):
         bf = BatchFaculty.objects.filter(faculty=fp, batch__is_active=True).select_related('batch', 'subject').first()
         b = bf.batch if bf else None
         s = bf.subject if bf else None
-        all_ch, ch_ids, ch_names, ch_str, topics = get_chapters_and_suggestion(b, s)
+        all_ch, ch_ids, ch_names, ch_str = get_chapters_and_suggestion(b, s)
 
         st_time = check_in_short_str or '09:00'
         et_time = check_out_short_str or '10:00'
@@ -749,8 +737,6 @@ def build_faculty_checkout_autofill_data(fp, request=None):
             'chapter_ids': ch_ids,
             'chapter_names': ch_names,
             'chapter_covered': ch_str,
-            'topics_covered': topics,
-            'completion_percentage': 100,
             'status': 'completed',
             'notes': '',
             'already_submitted': False,
@@ -830,8 +816,6 @@ def build_faculty_checkout_autofill_data(fp, request=None):
         'chapter_ids': current_session['chapter_ids'] if current_session else [],
         'chapter_names': current_session['chapter_names'] if current_session else [],
         'chapter_covered': current_session['chapter_covered'] if current_session else '',
-        'topics_covered': current_session['topics_covered'] if current_session else '',
-        'completion_percentage': current_session['completion_percentage'] if current_session else 100,
         'status': current_session['status'] if current_session else 'completed',
         'available_chapters': current_session['available_chapters'] if current_session else [],
 
@@ -865,7 +849,7 @@ class FacultyCheckoutSessionReportView(APIView):
     GET /api/v1/faculty/session-reports/autofill/
 
     Auto-fills and returns session report data on checkout for faculty:
-    - batch_id, batch_name, subject_id, subject_name, chapter_ids, topics_covered
+    - batch_id, batch_name, subject_id, subject_name, chapter_ids
     - faculty profile details
     - attendance record & check-in timing
     - current_session: pre-filled session report for the session being checked out right now
@@ -1178,15 +1162,21 @@ class FacultyQRCheckinView(APIView):
                                 batch=batch, subject=subject,
                                 session_date=now.date(),
                                 chapter_covered=chapter_covered_val,
-                                topics_covered=rdata.get('topics_covered', ''),
                                 status=status_val,
                                 start_time=start_time,
                                 end_time=end_time,
-                                completion_percentage=rdata.get('completion_percentage', 100),
                                 notes=rdata.get('notes', ''),
                             )
                             if chapter_ids and chapters_qs:
                                 sr.chapters.set(chapters_qs)
+                            else:
+                                from .utils import resolve_chapters_for_subject
+                                fallback_chapters = resolve_chapters_for_subject(
+                                    subject_id=subject.id,
+                                    chapter_covered=chapter_covered_val,
+                                )
+                                if fallback_chapters:
+                                    sr.chapters.set(fallback_chapters)
 
         if scan_type == 'check_in':
             EmployeeAttendanceRecord.objects.filter(
@@ -1260,7 +1250,7 @@ class SessionListCreateView(APIView):
     # permission_classes = [IsAuthenticated]
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
     filterset_fields = ['batch_id', 'subject_id', 'status']
-    search_fields = ['chapter_covered', 'topics_covered', 'notes']
+    search_fields = ['chapter_covered', 'notes']
     ordering_fields = '__all__'
 
     def get(self, request):
@@ -1301,6 +1291,7 @@ class SessionListCreateView(APIView):
             except (ValueError, AttributeError):
                 pass
 
+        qs = qs.select_related('faculty__user', 'batch', 'subject').prefetch_related('chapters')
         qs = apply_filters(self, request, qs)
 
         return paginate_queryset(qs, request, SessionReportSerializer)
@@ -1335,11 +1326,12 @@ class SessionListCreateView(APIView):
             faculty=fp, branch=fp.branch,
             batch_id=d['batch_id'], subject_id=d['subject_id'],
             session_date=d['session_date'], chapter_covered=d['chapter_covered'],
-            topics_covered=d['topics_covered'],
-            completion_percentage=d.get('completion_percentage', 100),
             status=d['status'],
             start_time=d['start_time'], end_time=d['end_time'], notes=d.get('notes', ''),
         )
+        resolved_chapters = d.get('_resolved_chapters') or []
+        if resolved_chapters:
+            sr.chapters.set(resolved_chapters)
 
         return Response({
             'success': True, 'message': 'Session report created.',
@@ -1356,7 +1348,7 @@ class SessionDetailView(APIView):
 
     def get(self, request, session_id):
         try:
-            qs = SessionReport.objects.all()
+            qs = SessionReport.objects.select_related('faculty__user', 'batch', 'subject').prefetch_related('chapters')
             if getattr(request.user, 'organization', None):
                 qs = qs.filter(branch__organization=request.user.organization)
             sr = qs.get(id=session_id)
@@ -1447,11 +1439,9 @@ class SessionSummaryView(APIView):
         completed = qs.filter(status='completed').count()
         in_progress = qs.filter(status='in_progress').count()
         total_minutes = sum(s.duration_minutes for s in qs)
-        avg_completion = qs.aggregate(avg=Avg('completion_percentage'))['avg'] or 0
 
         by_subject = list(qs.values('subject__name').annotate(
             sessions=Count('id'), minutes=Sum('duration_minutes'),
-            avg_completion=Avg('completion_percentage'),
         ))
         by_batch = list(qs.values('batch__name').annotate(sessions=Count('id')))
 
@@ -1462,12 +1452,10 @@ class SessionSummaryView(APIView):
                 'completed_sessions': completed,
                 'in_progress_sessions': in_progress,
                 'total_hours': round(total_minutes / 60, 2),
-                'avg_completion_percentage': round(avg_completion, 1),
                 'by_subject': [{
                     'subject_name': s['subject__name'],
                     'sessions': s['sessions'],
                     'hours': round((s['minutes'] or 0) / 60, 2),
-                    'avg_completion': round(s['avg_completion'] or 0, 1),
                 } for s in by_subject],
                 'by_batch': [{'batch_name': b['batch__name'], 'sessions': b['sessions']} for b in by_batch],
             },
@@ -1482,7 +1470,7 @@ class FacultySessionsView(APIView):
     # permission_classes = [IsAuthenticated]
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
     filterset_fields = ['batch_id', 'subject_id', 'status']
-    search_fields = ['chapter_covered', 'topics_covered']
+    search_fields = ['chapter_covered']
     ordering_fields = '__all__'
 
     def get(self, request, faculty_id):
@@ -1515,6 +1503,7 @@ class FacultySessionsView(APIView):
             except (ValueError, AttributeError):
                 pass
 
+        qs = qs.select_related('faculty__user', 'batch', 'subject').prefetch_related('chapters')
         qs = apply_filters(self, request, qs)
 
         return paginate_queryset(qs, request, SessionReportSerializer)

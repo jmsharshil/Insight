@@ -821,8 +821,22 @@ def sync_admission_payment(admission, request=None, force=False, new_payment=Fal
     if not has_payment_data and not force:
         return None
 
-    # Find or create Payment
-    payment = Payment.objects.filter(admission=admission).first()
+    has_failed_prior = Payment.objects.filter(
+        admission=admission, status__in=('bounced', 'rejected')
+    ).exists()
+
+    # Do not create a manual approval_pending Payment when retrying via Online/Razorpay
+    # after a bounced/rejected payment — Razorpay webhook/sync creates the verified Payment.
+    if mapped_mode == 'online' and has_failed_prior and not force:
+        return None
+
+    # Find an active (non-bounced, non-rejected) Payment so failed attempts remain preserved in history
+    payment = (
+        Payment.objects.filter(admission=admission)
+        .exclude(status__in=('bounced', 'rejected'))
+        .order_by('-created_at')
+        .first()
+    )
     created = False
     if not payment:
         payment = Payment.objects.create(
@@ -853,6 +867,16 @@ def sync_admission_payment(admission, request=None, force=False, new_payment=Fal
             payment.save()
             logger.info(f"Updated pending Payment {payment.receipt_number} for admission #{admission.id}")
 
+    # Resolve payment proof URL for history
+    proof_field = (payment.payment_proof if payment and payment.payment_proof else None) or admission.payment_screenshot
+    proof_url = None
+    if proof_field:
+        try:
+            raw_url = proof_field.url
+            proof_url = request.build_absolute_uri(raw_url) if request else raw_url
+        except Exception:
+            proof_url = str(proof_field)
+
     # Synchronize admission status to 'approval_pending' if proof / transaction ref is provided or offline payment
     status_changed = False
     has_proof_or_offline = bool(
@@ -861,7 +885,30 @@ def sync_admission_payment(admission, request=None, force=False, new_payment=Fal
         pc in ('cash', 'cheque')
     )
 
-    if has_proof_or_offline and admission.status in ('payment_pending', 'form_pending'):
+    payment_history_data = {
+        'payment_choice': admission.payment_choice or mapped_mode,
+        'amount': float(pay_amount or 0),
+        'transaction_id': admission.transaction_id or '',
+        'receipt_number': payment.receipt_number if payment else None,
+        'payment_screenshot': proof_url,
+        'payment_proof': proof_url,
+        'status': 'approval_pending',
+        'date': timezone.now().date().isoformat(),
+    }
+
+    latest_hist = (admission.payment_history or [])[-1] if admission.payment_history else None
+    same_active_receipt = bool(
+        payment
+        and payment.receipt_number
+        and latest_hist
+        and latest_hist.get('receipt_number') == payment.receipt_number
+        and latest_hist.get('status') not in ('bounced', 'rejected', 'verified', 'approved', 'credited')
+    )
+
+    if has_proof_or_offline and (
+        admission.status in ('payment_pending', 'form_pending')
+        or (created and has_failed_prior and admission.status != 'enrolled')
+    ):
         admission.status = 'approval_pending'
         if not admission.payment_submitted_at:
             admission.payment_submitted_at = timezone.now()
@@ -875,13 +922,7 @@ def sync_admission_payment(admission, request=None, force=False, new_payment=Fal
             note=f"Payment details recorded. Transaction ID: {admission.transaction_id or 'N/A'}",
         )
 
-        payment_history_data = {
-            'payment_choice': admission.payment_choice or mapped_mode,
-            'amount': float(pay_amount or 0),
-            'transaction_id': admission.transaction_id or '',
-            'status': 'approval_pending',
-        }
-        if new_payment:
+        if new_payment and not same_active_receipt:
             admission.add_payment_history_entry('payment_submitted', payment_history_data)
         else:
             admission.update_current_payment_history_entry('payment_submitted', payment_history_data)
@@ -897,13 +938,7 @@ def sync_admission_payment(admission, request=None, force=False, new_payment=Fal
             note=f"Payment proof submitted. Transaction ID: {admission.transaction_id or 'N/A'}",
         )
 
-        payment_history_data = {
-            'payment_choice': admission.payment_choice or mapped_mode,
-            'amount': float(pay_amount or 0),
-            'transaction_id': admission.transaction_id or '',
-            'status': 'approval_pending',
-        }
-        if new_payment:
+        if new_payment and not same_active_receipt:
             admission.add_payment_history_entry('payment_submitted', payment_history_data)
         else:
             admission.update_current_payment_history_entry('payment_submitted', payment_history_data)
