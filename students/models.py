@@ -158,6 +158,10 @@ class Student(models.Model):
         max_length=50, blank=True,
         verbose_name='CSEET Registration No.'
     )
+    cseet_exam_roll_no = models.CharField(
+            max_length=50, blank=True,
+            verbose_name='CSEET Exam Roll No.'
+        )
     cseet_marks = models.DecimalField(
         max_digits=5, decimal_places=2, null=True, blank=True,
         validators=[MinValueValidator(0), MaxValueValidator(100)],
@@ -167,6 +171,10 @@ class Student(models.Model):
         max_length=50, blank=True,
         verbose_name='CS Executive Registration No.'
     )
+    cs_executive_exam_roll_no = models.CharField(
+            max_length=50, blank=True,
+            verbose_name='CS Executive Exam Roll No.'
+    )
     cs_executive_marks = models.DecimalField(
         max_digits=5, decimal_places=2, null=True, blank=True,
         validators=[MinValueValidator(0), MaxValueValidator(100)],
@@ -175,6 +183,10 @@ class Student(models.Model):
     cs_professional_registration_no = models.CharField(
         max_length=50, blank=True,
         verbose_name='CS Professional Registration No.'
+    )
+    cs_professional_exam_roll_no = models.CharField(
+            max_length=50, blank=True,
+            verbose_name='CS Professional Exam Roll No.'
     )
     cs_professional_marks = models.DecimalField(
         max_digits=5, decimal_places=2, null=True, blank=True,
