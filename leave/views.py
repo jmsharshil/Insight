@@ -473,6 +473,18 @@ class LeaveDetailView(APIView):
 
         app.status = 'cancelled'
         app.save(update_fields=['status'])
+
+        try:
+            from chat.notifications import mark_approval_notification_as_read
+            mark_approval_notification_as_read(
+                approval_type='leave',
+                record_id=app.id,
+                is_final=True,
+                exclude_user=app.applied_by,
+            )
+        except Exception as notif_e:
+            logger.error(f"[Leave Cancel] mark_approval_notification_as_read error: {notif_e}")
+
         return Response({'success': True, 'message': 'Leave cancelled.'})
 
 
@@ -612,6 +624,17 @@ class LeaveApproveView(APIView):
                 app.first_approver = request.user
                 app.first_approved_at = now
                 app.save(update_fields=['first_approver', 'first_approved_at'])
+                try:
+                    from chat.notifications import mark_approval_notification_as_read
+                    mark_approval_notification_as_read(
+                        approval_type='leave',
+                        record_id=app.id,
+                        user=request.user,
+                        step=1,
+                        exclude_user=app.applied_by,
+                    )
+                except Exception as notif_e:
+                    logger.error(f"[Leave CMO Step1] mark_approval_notification_as_read error: {notif_e}")
                 return Response({'success': True, 'message': 'First approval done by CMO. Awaiting Super Admin final approval.'})
             else:
                 return Response({'success': False, 'message': 'Only CMO or Super Admin can approve leave for sales staff.'}, status=status.HTTP_403_FORBIDDEN)
@@ -628,6 +651,17 @@ class LeaveApproveView(APIView):
                 app.first_approver = request.user
                 app.first_approved_at = now
                 app.save(update_fields=['first_approver', 'first_approved_at'])
+                try:
+                    from chat.notifications import mark_approval_notification_as_read
+                    mark_approval_notification_as_read(
+                        approval_type='leave',
+                        record_id=app.id,
+                        user=request.user,
+                        step=1,
+                        exclude_user=app.applied_by,
+                    )
+                except Exception as notif_e:
+                    logger.error(f"[Leave HC Step1] mark_approval_notification_as_read error: {notif_e}")
                 return Response({'success': True, 'message': 'First approval done. Awaiting Super Admin final approval.'})
             else:
                 return Response({'success': False, 'message': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
@@ -639,6 +673,18 @@ class LeaveApproveView(APIView):
             app.first_approver = request.user
             app.first_approved_at = now
             app.save(update_fields=['first_approver', 'first_approved_at'])
+
+            try:
+                from chat.notifications import mark_approval_notification_as_read
+                mark_approval_notification_as_read(
+                    approval_type='leave',
+                    record_id=app.id,
+                    user=request.user,
+                    step=1,
+                    exclude_user=app.applied_by,
+                )
+            except Exception as notif_e:
+                logger.error(f"[Leave Staff Step1] mark_approval_notification_as_read error: {notif_e}")
 
             from .utils import get_approvers_for_step, send_employee_leave_whatsapp_notification
             bm_users = get_approvers_for_step(app, 'branch_manager')
@@ -1925,6 +1971,18 @@ class StudentLeaveDetailView(APIView):
 
         app.status = 'cancelled'
         app.save(update_fields=['status'])
+
+        try:
+            from chat.notifications import mark_approval_notification_as_read
+            mark_approval_notification_as_read(
+                approval_type='student_leave',
+                record_id=app.id,
+                is_final=True,
+                exclude_user=getattr(app.student, 'user', None),
+            )
+        except Exception as notif_e:
+            logger.error(f"[Student Leave Cancel] mark_approval_notification_as_read error: {notif_e}")
+
         return Response({'success': True, 'message': 'Leave cancelled.'})
 
 
@@ -1981,6 +2039,18 @@ class StudentLeaveApproveView(APIView):
                 if not app.received_by:
                     app.received_by = request.user
                 app.save(update_fields=['parent_consulted', 'parent_signature_date', 'received_by'])
+
+                try:
+                    from chat.notifications import mark_approval_notification_as_read
+                    mark_approval_notification_as_read(
+                        approval_type='student_leave',
+                        record_id=app.id,
+                        user=request.user,
+                        step='parent_approval',
+                        exclude_user=getattr(app.student, 'user', None),
+                    )
+                except Exception as notif_e:
+                    logger.error(f"[Student Leave Parent Approve] mark_approval_notification_as_read error: {notif_e}")
 
                 self._notify_admins(app)
 
@@ -2077,6 +2147,17 @@ class StudentLeaveRejectView(APIView):
             app.reviewed_at = now
             app.status = 'rejected'
             app.save(update_fields=['status', 'reviewed_by', 'reviewed_at', 'rejection_reason'])
+
+            try:
+                from chat.notifications import mark_approval_notification_as_read
+                mark_approval_notification_as_read(
+                    approval_type='student_leave',
+                    record_id=app.id,
+                    is_final=True,
+                    exclude_user=getattr(app.student, 'user', None),
+                )
+            except Exception as notif_e:
+                logger.error(f"[Student Leave Parent Reject] mark_approval_notification_as_read error: {notif_e}")
 
             # Notify student
             try:

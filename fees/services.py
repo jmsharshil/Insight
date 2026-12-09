@@ -185,7 +185,13 @@ def create_student_fee(student, acting_user=None):
                     body=f"A new {mapped_mode} payment of ₹{payment.amount} by {student.first_name} requires approval in Student Fees.",
                     organization=student.branch.organization if getattr(student, 'branch', None) else None,
                     branch=student.branch if getattr(student, 'branch', None) else None,
-                    email_subject='Pending Payment Approval'
+                    metadata={
+                        'payment_id': str(payment.id),
+                        'admission_id': str(admission.id),
+                        'type': 'payment_approval_pending',
+                    },
+                    email_subject='Pending Payment Approval',
+                    notification_type='fees',
                 )
             except Exception as e:
                 logger.error(f"Failed to notify admins of pending payment: {e}")

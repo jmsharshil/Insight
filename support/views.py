@@ -79,7 +79,18 @@ class SupportQueryViewSet(viewsets.ModelViewSet):
         
         query.status = 'resolved'
         query.save()
-        
+
+        try:
+            from chat.notifications import mark_approval_notification_as_read
+            mark_approval_notification_as_read(
+                approval_type='support_query',
+                record_id=query.id,
+                is_final=True,
+                exclude_user=query.user,
+            )
+        except Exception as notif_e:
+            logger.error(f"Failed to mark support query notifications as read: {notif_e}")
+
         # Notify the original user
         try:
             send_system_notification(

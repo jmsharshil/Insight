@@ -331,7 +331,21 @@ class ReimbursementDetailAPIView(APIView):
         if reimb.status != 'pending':
             return Response({'success': False, 'message': f'Cannot delete claim with status {reimb.status}.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        reimb_id = reimb.id
+        reimb_user = reimb.user
         reimb.delete()
+
+        try:
+            from chat.notifications import mark_approval_notification_as_read
+            mark_approval_notification_as_read(
+                approval_type='reimbursement',
+                record_id=reimb_id,
+                is_final=True,
+                exclude_user=reimb_user,
+            )
+        except Exception as notif_e:
+            logger.error(f"Failed to mark reimbursement deletion notification as read: {notif_e}")
+
         return Response({'success': True, 'message': 'Reimbursement deleted.'})
 
 

@@ -348,6 +348,20 @@ def notify_new_message(*, room_id: str, message_id: str, sender_name: str, conte
     thread.start()
 
 
+def _exclude_json_values(qs, key: str, values):
+    """
+    Safely exclude NotificationHistory rows where data[key] is in `values`,
+    WITHOUT dropping rows where `key` is absent or NULL in PostgreSQL JSONB
+    (where `NOT ((data -> key) IN (...))` evaluates to NULL/false).
+    """
+    from django.db.models import Q
+
+    vals = list(values or [])
+    if not vals:
+        return qs
+    return qs.exclude(Q(data__has_key=key) & Q(**{f"data__{key}__in": vals}))
+
+
 def mark_approval_notification_as_read(
     *,
     approval_type: str,
@@ -362,9 +376,12 @@ def mark_approval_notification_as_read(
     as read when an approval request is acted on / approved / rejected (via WhatsApp or API).
 
     Parameters:
-    - approval_type: 'leave' | 'student_leave' | 'reimbursement' | 'admission' | 'sales_attendance' | 'lead_reassigned'
+    - approval_type: 'leave' | 'student_leave' | 'reimbursement' | 'admission' |
+                     'sales_attendance' | 'lead_reassigned' | 'payment' |
+                     'installment_plan' | 'refund' | 'odometer' | 'payroll' |
+                     'recheck' | 'support_query'
     - record_id: Primary key / ID of the approval item (leave, reimbursement, etc.)
-    - user: Optional specific approver User instance or ID whose notification to mark read (fallback when step is not specified)
+    - user: Optional specific approver User instance or ID whose notification to mark read
     - step: Optional step (e.g. 1, 2, 'parent_approval', 'level_1', 'level_1_approval')
     - is_final: If True, marks all approvers' pending notifications for this record as read
     - exclude_user: Optional User instance or ID to exclude (e.g. the applicant, so their status notifications stay unread)
@@ -396,12 +413,25 @@ def mark_approval_notification_as_read(
                 if step:
                     step_val = int(step) if str(step).isdigit() else step
                     qs = qs.filter(Q(data__approval_step=step_val) | Q(data__approval_step=str(step)))
-                elif user:
+                if user:
                     uid = getattr(user, 'id', user)
-                    qs = qs.filter(user_id=uid)
+                    user_role = getattr(user, 'role', None)
+                    # On non-final step 1 approvals (e.g. CMO / Head Coordinator / Branch Manager),
+                    # Super Admin also receives approval_step=1 initially and must keep their
+                    # notification unread until final approval. Mark only the acting approver
+                    # (and peer approvers of the same step role) as read.
+                    if user_role and user_role != 'super_admin':
+                        peer_roles = (
+                            ['branch_manager', 'admin_senior_executive']
+                            if user_role in ('branch_manager', 'admin_senior_executive')
+                            else [user_role]
+                        )
+                        qs = qs.filter(Q(user_id=uid) | Q(user__role__in=peer_roles))
+                    else:
+                        qs = qs.filter(user_id=uid)
 
             # Exclude final status outcome notifications to ensure applicant updates are untouched
-            qs = qs.exclude(data__status__in=['approved', 'rejected'])
+            qs = _exclude_json_values(qs, 'status', ['approved', 'rejected'])
 
         elif approval_type == 'student_leave':
             sl_q = Q(data__student_leave_id=str_id)
@@ -415,7 +445,7 @@ def mark_approval_notification_as_read(
                 uid = getattr(user, 'id', user)
                 qs = qs.filter(user_id=uid)
 
-            qs = qs.exclude(data__status__in=['approved', 'rejected'])
+            qs = _exclude_json_values(qs, 'status', ['approved', 'rejected'])
 
         elif approval_type == 'reimbursement':
             reimb_q = Q(data__reimbursement_id=str_id)
@@ -430,11 +460,17 @@ def mark_approval_notification_as_read(
                         Q(data__type='reimbursement_claim') |
                         Q(title__icontains='Reimbursement Claim')
                     )
+                    qs = _exclude_json_values(qs, 'status', ['approved_by_accountant', 'approved', 'rejected'])
                 elif user:
                     uid = getattr(user, 'id', user)
                     qs = qs.filter(user_id=uid)
 
-            qs = qs.exclude(data__type__in=['reimbursement_approved', 'reimbursement_rejected'])
+            qs = _exclude_json_values(
+                qs,
+                'type',
+                ['reimbursement_approved', 'reimbursement_rejected', 'reimbursement_accountant_approved'],
+            )
+            qs = _exclude_json_values(qs, 'status', ['approved', 'rejected'])
 
         elif approval_type == 'admission':
             possible_ids = set()
@@ -490,6 +526,7 @@ def mark_approval_notification_as_read(
                         qs = qs.filter(step_filter | Q(user_id=uid))
                     else:
                         qs = qs.filter(step_filter)
+                    qs = _exclude_json_values(qs, 'step', ['level_2_approval'])
                 elif step in (2, '2', 'level_2', 'level_2_approval'):
                     step_filter = (
                         Q(data__step='level_2_approval') |
@@ -507,7 +544,7 @@ def mark_approval_notification_as_read(
                     qs = qs.filter(user_id=uid)
 
             # Exclude completion / enrolled status notification so student's own record stays intact
-            qs = qs.exclude(data__type__in=['new_admission_completed', 'admission_enrolled'])
+            qs = _exclude_json_values(qs, 'type', ['new_admission_completed', 'admission_enrolled'])
 
         elif approval_type == 'sales_attendance':
             sales_q = (
@@ -525,10 +562,12 @@ def mark_approval_notification_as_read(
 
             if not is_final:
                 if step in (1, '1'):
-                    qs = qs.exclude(data__step='super_admin_final')
+                    qs = _exclude_json_values(qs, 'step', ['super_admin_final'])
                 elif user:
                     uid = getattr(user, 'id', user)
                     qs = qs.filter(user_id=uid)
+
+            qs = _exclude_json_values(qs, 'status', ['approved', 'rejected'])
 
         elif approval_type == 'lead_reassigned':
             lead_q = Q(data__lead_id=str_id)
@@ -538,6 +577,67 @@ def mark_approval_notification_as_read(
             if user:
                 uid = getattr(user, 'id', user)
                 qs = qs.filter(user_id=uid)
+
+        elif approval_type == 'payment':
+            pay_q = Q(data__payment_id=str_id)
+            if str_id.isdigit():
+                pay_q |= Q(data__payment_id=int(str_id))
+            qs = qs.filter(pay_q)
+
+            if not is_final:
+                if step in (1, '1', 'level_1', 'level_1_approval'):
+                    qs = _exclude_json_values(qs, 'step', ['level_2_approval'])
+                elif user:
+                    uid = getattr(user, 'id', user)
+                    qs = qs.filter(user_id=uid)
+
+            qs = _exclude_json_values(qs, 'status', ['verified', 'approved', 'credited', 'rejected', 'bounced'])
+
+        elif approval_type == 'installment_plan':
+            plan_q = Q(data__installment_plan_id=str_id) | Q(data__plan_id=str_id)
+            if str_id.isdigit():
+                plan_q |= Q(data__installment_plan_id=int(str_id)) | Q(data__plan_id=int(str_id))
+            qs = qs.filter(plan_q)
+            qs = _exclude_json_values(qs, 'status', ['approved', 'rejected'])
+
+        elif approval_type == 'refund':
+            ref_q = Q(data__refund_id=str_id)
+            if str_id.isdigit():
+                ref_q |= Q(data__refund_id=int(str_id))
+            qs = qs.filter(ref_q)
+            qs = _exclude_json_values(qs, 'status', ['completed', 'rejected'])
+
+        elif approval_type == 'odometer':
+            odo_q = Q(data__odometer_reading_id=str_id)
+            if str_id.isdigit():
+                odo_q |= Q(data__odometer_reading_id=int(str_id))
+            qs = qs.filter(odo_q)
+            qs = _exclude_json_values(
+                qs,
+                'type',
+                ['odometer_approved', 'odometer_rejected', 'monthly_odometer_approved', 'monthly_odometer_rejected'],
+            )
+
+        elif approval_type == 'payroll':
+            pr_q = Q(data__payroll_run_id=str_id) | Q(data__payroll_id=str_id)
+            if str_id.isdigit():
+                pr_q |= Q(data__payroll_run_id=int(str_id)) | Q(data__payroll_id=int(str_id))
+            qs = qs.filter(pr_q)
+            qs = _exclude_json_values(qs, 'status', ['approved', 'rejected'])
+
+        elif approval_type == 'recheck':
+            rc_q = Q(data__recheck_id=str_id) | Q(data__recheck_request_id=str_id)
+            if str_id.isdigit():
+                rc_q |= Q(data__recheck_id=int(str_id)) | Q(data__recheck_request_id=int(str_id))
+            qs = qs.filter(rc_q)
+            qs = _exclude_json_values(qs, 'status', ['approved', 'rejected'])
+
+        elif approval_type == 'support_query':
+            sq_q = Q(data__query_id=str_id)
+            if str_id.isdigit():
+                sq_q |= Q(data__query_id=int(str_id))
+            qs = qs.filter(sq_q)
+            qs = _exclude_json_values(qs, 'type', ['support_query_resolved'])
 
         else:
             logger.warning("[WA APPROVAL] Unknown approval_type '%s'", approval_type)
