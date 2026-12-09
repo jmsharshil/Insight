@@ -81,6 +81,55 @@ def get_retention_refund_amount(user, faculty_profile, month, year):
     return Decimal(total or 0).quantize(Decimal('0.01'))
 
 
+def get_retention_deduction_history(user, faculty_profile, month, year):
+    """Return list of monthly retention deductions during the 12-month service period
+    (shown in payslip PDF on the refund month to provide full audit trail of deductions).
+    """
+    joining_date = getattr(user, 'joining_date', None)
+    if not joining_date and faculty_profile is not None:
+        joining_date = getattr(faculty_profile, 'joining_date', None)
+    if not joining_date or not user:
+        return []
+
+    current_pay_date = date(year, month, 15)
+    anniversary = _joining_anniversary(joining_date, target_date=current_pay_date)
+    if not anniversary or (anniversary.year != year or anniversary.month != month):
+        return []  # History shown only on the exact refund/anniversary payroll month
+
+    previous_anniversary = _joining_anniversary(
+        joining_date, target_date=anniversary.replace(year=anniversary.year - 1)
+    )
+    period_start = date(previous_anniversary.year, previous_anniversary.month, 1)
+    period_end = date(anniversary.year, anniversary.month, 1)
+
+    from django.db.models import Q
+    from payroll.models import PaySlip
+
+    month_query = Q(pk__isnull=True)
+    m = period_start.month
+    y = period_start.year
+    while (y, m) < (period_end.year, period_end.month):
+        month_query |= Q(payroll_run__year=y, payroll_run__month=m)
+        m += 1
+        if m == 13:
+            m = 1
+            y += 1
+
+    payslips = PaySlip.objects.filter(
+        user=user
+    ).filter(month_query).order_by('payroll_run__year', 'payroll_run__month')
+
+    history = []
+    for ps in payslips:
+        if ps.retention_deduction and ps.retention_deduction > 0:
+            month_name = calendar.month_name[ps.payroll_run.month][:3]
+            history.append({
+                'month': f"{month_name} {ps.payroll_run.year}",
+                'amount': float(ps.retention_deduction.quantize(Decimal('0.01'))),
+            })
+    return history
+
+
 def normalize_extra_minutes(extra_minutes):
     """Round monthly extra time down to complete hours; fewer than 5 hours are unpaid."""
     minutes = max(int(extra_minutes or 0), 0)
