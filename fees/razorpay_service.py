@@ -558,6 +558,17 @@ def send_admission_payment_notification(
                         logger.info(f"[Razorpay] ADM WhatsApp receipt sent to {phone}")
                     except Exception as wa_err:
                         logger.error(f"[Razorpay] ADM WhatsApp failed to {phone}: {wa_err}")
+
+                # Dispatch dedicated post-payment document + receipt reminder.
+                # This reuses the centralized logic in onboarding.notifications (includes PDF attachment
+                # if available + dynamic frontend link to /insight/student/admission-documents).
+                try:
+                    from onboarding.notifications import send_post_payment_document_reminder
+                    send_post_payment_document_reminder(admission)
+                    logger.info(f"[Razorpay] Post-payment document reminder dispatched for ADM {admission.id}")
+                except Exception as rem_err:
+                    logger.error(f"[Razorpay] Document reminder dispatch failed for ADM {admission.id}: {rem_err}")
+
         except Exception as wa_import_err:
             logger.error(f"[Razorpay] WhatsApp import failed: {wa_import_err}")
 
