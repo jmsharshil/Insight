@@ -1332,6 +1332,16 @@ def handle_employee_leave_whatsapp_approval(sender_wa_id, payload_str, text_str=
             app.reviewed_by = approver
             app.reviewed_at = now
             app.save()
+            try:
+                from chat.notifications import mark_approval_notification_as_read
+                mark_approval_notification_as_read(
+                    approval_type='leave',
+                    record_id=app.id,
+                    is_final=True,
+                    exclude_user=app.applied_by,
+                )
+            except Exception as notif_e:
+                logger.error("[WA EMP LEAVE] Failed to mark notification as read on auto-finalise: %s", notif_e)
             finalize_leave_approval(app, approver, now)
             return True
 

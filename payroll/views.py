@@ -799,6 +799,17 @@ class PayrollApproveView(APIView):
         pr.approved_at = timezone.now()
         pr.save()
 
+        try:
+            from chat.notifications import mark_approval_notification_as_read
+            mark_approval_notification_as_read(
+                approval_type='payroll',
+                record_id=pr.id,
+                is_final=True,
+                exclude_user=pr.generated_by,
+            )
+        except Exception as notif_e:
+            logger.error(f"[Payroll Approve] mark_approval_notification_as_read error: {notif_e}")
+
         # Notify accountant
         if pr.generated_by:
             notify(

@@ -1419,6 +1419,17 @@ class OdometerReadingApproveView(APIView):
         # save with optional overrides; updates totals via calculate_totals
         reading.save(override_expense_per_km=expense_per_km, override_total_kms=total_kms)
 
+        try:
+            from chat.notifications import mark_approval_notification_as_read
+            mark_approval_notification_as_read(
+                approval_type='odometer',
+                record_id=reading.id,
+                is_final=True,
+                exclude_user=reading.user,
+            )
+        except Exception as notif_e:
+            logger.error(f"Failed to mark odometer approval notification as read: {notif_e}")
+
         # Send in-app notification to employee
         try:
             send_system_notification(
@@ -1479,6 +1490,17 @@ class OdometerReadingRejectView(APIView):
         reading.approved_by = None
         reading.approved_at = None
         reading.save()
+
+        try:
+            from chat.notifications import mark_approval_notification_as_read
+            mark_approval_notification_as_read(
+                approval_type='odometer',
+                record_id=reading.id,
+                is_final=True,
+                exclude_user=reading.user,
+            )
+        except Exception as notif_e:
+            logger.error(f"Failed to mark odometer rejection notification as read: {notif_e}")
 
         # Send in-app notification to employee
         try:
@@ -1610,6 +1632,18 @@ class MonthlyOdometerApproveView(APIView):
             total_kms_sum += reading.total_kms
             total_expense += reading.total_expense
             updated_count += 1
+
+        try:
+            from chat.notifications import mark_approval_notification_as_read
+            for reading in readings_list:
+                mark_approval_notification_as_read(
+                    approval_type='odometer',
+                    record_id=reading.id,
+                    is_final=True,
+                    exclude_user=target_user,
+                )
+        except Exception as notif_e:
+            logger.error(f"Failed to mark monthly odometer approval notifications as read: {notif_e}")
 
         # ── Step 2: Link expense to existing PaySlip if one exists ────────────
         payslip_linked = False
@@ -1769,6 +1803,7 @@ class MonthlyOdometerRejectView(APIView):
             return Response({'detail': 'No pending odometer readings found for this user/month.'}, status=status.HTTP_400_BAD_REQUEST)
 
         updated_count = 0
+        rejected_ids = []
         for reading in readings:
             reading.status = 'rejected'
             reading.rejected_by = request.user
@@ -1777,7 +1812,20 @@ class MonthlyOdometerRejectView(APIView):
             reading.approved_by = None
             reading.approved_at = None
             reading.save()
+            rejected_ids.append(reading.id)
             updated_count += 1
+
+        try:
+            from chat.notifications import mark_approval_notification_as_read
+            for rid in rejected_ids:
+                mark_approval_notification_as_read(
+                    approval_type='odometer',
+                    record_id=rid,
+                    is_final=True,
+                    exclude_user=target_user,
+                )
+        except Exception as notif_e:
+            logger.error(f"Failed to mark monthly odometer rejection notifications as read: {notif_e}")
 
         # Single notification for monthly rejection
         try:
