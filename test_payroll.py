@@ -30,7 +30,12 @@ if not fp:
     from django.contrib.auth import get_user_model
     User = get_user_model()
     u, _ = User.objects.get_or_create(email='test_fac@test.com', defaults={'role': 'faculty'})
-    fp = FacultyProfile.objects.create(user=u, branch=branch, salary=Decimal('10000.00'), employment_type='full_time')
+    fp = FacultyProfile.objects.create(user=u, branch=branch, salary=Decimal('10000.00'), employment_type='visiting', hourly_rate=Decimal('100.00'))
+else:
+    fp.employment_type = 'visiting'
+    fp.hourly_rate = Decimal('100.00')
+    fp.salary = Decimal('10000.00')
+    fp.save()
 
 log = FacultyQRScanLog.objects.create(
     faculty=fp,
