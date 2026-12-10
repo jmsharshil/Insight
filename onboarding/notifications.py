@@ -856,3 +856,115 @@ def send_new_admission_completed_notification(admission, student):
 
     except Exception as e:
         logger.error("[NEW ADMISSION NOTIF] Error sending new admission notification: %s", e)
+
+
+def send_post_payment_document_reminder(admission):
+    """
+    After successful online Razorpay ADM payment (or enrollment), sends a WhatsApp message
+    to student/parent with receipt details + direct link to fill remaining admission documents.
+    Reuses patterns from build_payment_approve_reject_components for structured messaging.
+    Attaches receipt PDF via send_whatsapp_media if available.
+    """
+    try:
+        from chat.notifications import send_whatsapp_with_fallback, send_whatsapp_media
+        from core.sender import WhatsAppSender
+        from fees.models import Payment
+
+        student_name = " ".join(
+            f"{getattr(admission, 'first_name', '')} {getattr(admission, 'surname', '')}".split()
+        ).strip() or "Student"
+
+        # Build document upload link (frontend student portal pre-filled with admission_id)
+        frontend_base = getattr(
+            settings,
+            'FRONTEND_BASE_URL',
+            'https://insightinstitute-fufvf3dbe0grg2b3.centralindia-01.azurewebsites.net'
+        )
+        adm_code = (
+            getattr(admission, 'admission_code', None)
+            or getattr(admission, 'admission_number', None)
+            or f"IIPS-{getattr(admission, 'id', 0):06d}"
+        )
+        doc_link = (
+            f"{frontend_base.rstrip('/')}/insight/student/admission-form"
+            f"?id={adm_code}"
+        )
+
+        # Try to attach latest verified receipt PDF
+        pdf_url = None
+        try:
+            latest_payment = (
+                Payment.objects.filter(admission=admission, status='verified')
+                .order_by('-created_at')
+                .first()
+            )
+            if (
+                latest_payment
+                and getattr(latest_payment, 'payment_document', None)
+                and latest_payment.payment_document.name
+            ):
+                pdf_url = latest_payment.payment_document.url
+        except Exception as pdf_err:
+            logger.debug(f"[ADM Document Reminder] Could not resolve PDF for {admission.id}: {pdf_err}")
+
+        receipt_number = f"ADM-{getattr(admission, 'id', 'N/A')}"
+        amount = float(getattr(admission, 'payment_amount', 0) or 0)
+
+        body = (
+            f"✅ *Payment Confirmed — Complete Your Admission*\n\n"
+            f"Dear {student_name},\n\n"
+            f"Your payment of ₹{amount:,.0f} has been received (Receipt: {receipt_number}).\n\n"
+            f"📋 Next step: Please fill/upload the remaining admission documents using "
+            f"the secure link below:\n\n"
+            f"{doc_link}\n\n"
+            f"Login credentials (if not already received) will follow shortly.\n"
+            f"Contact your counsellor for assistance.\n\n"
+            f"Thank you!\nInsight Institute of Professional Studies"
+        )
+
+        # Build clean phone list (student + father)
+        raw_phones = []
+        if getattr(admission, 'phone_student', None):
+            raw_phones.append(str(admission.phone_student))
+        if getattr(admission, 'phone_father', None):
+            raw_phones.append(str(admission.phone_father))
+
+        phones = []
+        seen_phones = set()
+        for p in raw_phones:
+            cleaned = WhatsAppSender.clean_phone(p) if hasattr(WhatsAppSender, 'clean_phone') else str(p).strip().replace('+', '')
+            if cleaned and len(cleaned) >= 10 and cleaned not in seen_phones:
+                seen_phones.add(cleaned)
+                phones.append(cleaned)
+
+        if not phones:
+            logger.warning(f"[ADM Document Reminder] No valid phones for admission {admission.id}")
+            return
+
+        for phone in phones:
+            try:
+                if pdf_url:
+                    send_whatsapp_media(
+                        to=phone,
+                        link=pdf_url,
+                        media_type="document",
+                        caption=body[:1024],  # WhatsApp caption limit
+                        filename=f"Receipt_{receipt_number}.pdf",
+                    )
+                else:
+                    send_whatsapp_with_fallback(
+                        to=phone,
+                        fallback_body=body,
+                    )
+                logger.info(
+                    f"[ADM Document Reminder] Sent to {phone} for admission {admission.id} "
+                    f"(link: {doc_link})"
+                )
+            except Exception as send_err:
+                logger.error(f"[ADM Document Reminder] Failed to {phone}: {send_err}")
+
+    except Exception as e:
+        logger.error(
+            f"[ADM Document Reminder] Failed for admission {getattr(admission, 'id', None)}: {e}",
+            exc_info=True,
+        )

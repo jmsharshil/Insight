@@ -369,18 +369,25 @@ class TestAllFixes(unittest.TestCase):
                     self.assertEqual(mock_notify_role.call_count, 1)
                     self.assertEqual(mock_sys_notif.call_count, 1)
 
-                    # 3. WhatsApp notifications using admission_process template
+                    # 3. WhatsApp notifications:
+                    #    - Student gets `admission_process` template (only student)
+                    #    - Assigned counsellor gets "New Lead Arrived" WhatsApp (not `admission_process`)
+                    #    - Parent and Branch Manager do NOT receive `admission_process` WhatsApp
                     self.assertTrue(mock_wa_fallback.called)
-                    wa_calls = [call[1]['to'] for call in mock_wa_fallback.call_args_list]
-                    self.assertEqual(len(wa_calls), 4) # Exactly 4: Student, Parent, Counsellor, Branch Manager
-                    self.assertIn('919876543210', wa_calls) # Student
-                    self.assertIn('919876543211', wa_calls) # Father
-                    self.assertIn('919876543299', wa_calls) # Counsellor
-                    self.assertIn('919876543288', wa_calls) # Branch Manager
+                    wa_calls = mock_wa_fallback.call_args_list
+                    self.assertEqual(len(wa_calls), 2)
 
-                    # Verify template_name is admission_process for all calls
-                    for call in mock_wa_fallback.call_args_list:
-                        self.assertEqual(call[1]['template_name'], 'admission_process')
+                    student_call = wa_calls[0][1]
+                    self.assertEqual(student_call['to'], '919876543210')
+                    self.assertEqual(student_call['template_name'], 'admission_process')
+                    self.assertEqual(len(student_call['components'][0]['parameters']), 3)
+                    self.assertEqual(student_call['components'][0]['parameters'][2]['text'], str(adm_code))
+                    self.assertEqual(student_call['components'][1]['parameters'][0]['text'], str(adm_code))
+
+                    counsellor_call = wa_calls[1][1]
+                    self.assertEqual(counsellor_call['to'], '919876543299')
+                    self.assertIsNone(counsellor_call.get('template_name'))
+                    self.assertIn('New Lead', counsellor_call['fallback_body'])
 
     def test_inquiry_lead_skips_generic_lead_assigned_signal(self):
         """Test that inquiry form leads do not trigger generic 'New Lead Assigned' signal."""

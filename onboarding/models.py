@@ -480,26 +480,38 @@ class Admission(models.Model):
         self.save(update_fields=['payment_history', 'updated_at'])
 
     def update_current_payment_history_entry(self, event: str, data: dict):
-        """Update the latest payment-cycle entry, appending only when none exists."""
+        """Update the latest active payment-cycle entry, appending only when none exists.
+
+        Never overwrites terminal failed attempts ('payment_bounced' / 'payment_rejected')
+        so that bounced cheques remain preserved in history when a student retries payment.
+        """
         from django.utils import timezone
 
-        payment_events = {
+        active_payment_events = {
             'offline_payment_selected',
             'payment_submitted',
             'payment_received',
+            'payment_collected',
+            'payment_deposited',
             'payment_approval_pending',
             'payment_verified',
             'payment_approved',
+        }
+        terminal_failed_events = {
+            'payment_bounced',
             'payment_rejected',
         }
         history = list(self.payment_history or [])
-        match_idx = next(
-            (
-                index for index in range(len(history) - 1, -1, -1)
-                if history[index].get('event') in payment_events
-            ),
-            None,
-        )
+        match_idx = None
+        for index in range(len(history) - 1, -1, -1):
+            ev = history[index].get('event')
+            st = history[index].get('status')
+            if ev in terminal_failed_events or st in ('bounced', 'rejected'):
+                break
+            if ev in active_payment_events:
+                match_idx = index
+                break
+
         entry = {
             'event': event,
             'timestamp': timezone.now().isoformat(),
@@ -515,20 +527,29 @@ class Admission(models.Model):
         self.save(update_fields=['payment_history', 'updated_at'])
 
     def has_payment_history_cycle(self):
-        """Return whether payment_history already contains a payment cycle entry."""
-        payment_events = {
+        """Return whether payment_history already contains an active (non-bounced/rejected) payment cycle."""
+        active_payment_events = {
             'offline_payment_selected',
             'payment_submitted',
             'payment_received',
+            'payment_collected',
+            'payment_deposited',
             'payment_approval_pending',
             'payment_verified',
             'payment_approved',
+        }
+        terminal_failed_events = {
+            'payment_bounced',
             'payment_rejected',
         }
-        return any(
-            item.get('event') in payment_events
-            for item in (self.payment_history or [])
-        )
+        for item in reversed(self.payment_history or []):
+            ev = item.get('event')
+            st = item.get('status')
+            if ev in terminal_failed_events or st in ('bounced', 'rejected'):
+                return False
+            if ev in active_payment_events:
+                return True
+        return False
 
     def update_payment_history_entry(self, match_event: str, updates: dict, fallback_event: str = None, fallback_data: dict = None):
         """
@@ -622,41 +643,75 @@ class Admission(models.Model):
                 'transaction_id': self.transaction_id or None,
             })
 
-        # Check student_profile payments if present
-        if hasattr(self, 'student_profile') and self.student_profile:
-            try:
-                for p in self.student_profile.payments.all():
-                    has_entry = any(
-                        (p.receipt_number and item.get('receipt_number') == p.receipt_number) or 
-                        (p.transaction_ref and (
+        # Check payments linked to this admission and (if enrolled) student_profile
+        try:
+            linked_payments = []
+            seen_payment_ids = set()
+            for p in self.payments.all().order_by('created_at'):
+                if p.id not in seen_payment_ids:
+                    seen_payment_ids.add(p.id)
+                    linked_payments.append(p)
+            if hasattr(self, 'student_profile') and self.student_profile:
+                for p in self.student_profile.payments.all().order_by('created_at'):
+                    if p.id not in seen_payment_ids:
+                        seen_payment_ids.add(p.id)
+                        linked_payments.append(p)
+
+            for p in linked_payments:
+                has_entry = any(
+                    (p.receipt_number and item.get('receipt_number') == p.receipt_number)
+                    or (
+                        p.transaction_ref
+                        and (
                             item.get('transaction_id') == p.transaction_ref
                             or item.get('razorpay_payment_id') == p.transaction_ref
-                        ))
-                        for item in history
+                        )
+                        and (p.status != 'bounced' or item.get('status') == 'bounced' or item.get('event') == 'payment_bounced')
                     )
-                    if not has_entry:
-                        p_proof = None
-                        if p.payment_proof:
-                            try:
-                                raw_p_url = p.payment_proof.url
-                                p_proof = request.build_absolute_uri(raw_p_url) if request else raw_p_url
-                            except Exception:
-                                p_proof = str(p.payment_proof)
-                        history.append({
-                            'event': 'payment_approved' if p.status in ('verified', 'approved', 'credited') else ('payment_bounced' if p.status == 'bounced' else ('payment_rejected' if p.status == 'rejected' else ('payment_deposited' if p.status == 'deposited' else ('payment_collected' if p.status == 'collected' else ('payment_received' if p.status == 'received' else 'payment_approval_pending'))))),
-                            'payment_choice': p.payment_mode,
-                            'amount': float(p.amount),
-                            'transaction_id': p.transaction_ref,
-                            'receipt_number': p.receipt_number,
-                            'status': p.status,
-                            'date': p.payment_date.isoformat() if p.payment_date else None,
-                            'created_at': p.created_at.isoformat() if p.created_at else None,
-                            'payment_screenshot': p_proof,
-                            'payment_proof': p_proof,
-                            'note': p.note or None,
-                        })
-            except Exception:
-                pass
+                    or (
+                        p.status == 'bounced'
+                        and (item.get('status') == 'bounced' or item.get('event') == 'payment_bounced')
+                        and not item.get('receipt_number')
+                    )
+                    or (
+                        p.status not in ('bounced', 'rejected')
+                        and not item.get('receipt_number')
+                        and (item.get('payment_choice') or '').lower() == (p.payment_mode or '').lower()
+                        and item.get('status') not in ('bounced', 'rejected')
+                    )
+                    for item in history
+                )
+                if not has_entry:
+                    p_proof = None
+                    if p.payment_proof:
+                        try:
+                            raw_p_url = p.payment_proof.url
+                            p_proof = request.build_absolute_uri(raw_p_url) if request else raw_p_url
+                        except Exception:
+                            p_proof = str(p.payment_proof)
+                    synthesized = {
+                        'event': 'payment_approved' if p.status in ('verified', 'approved', 'credited') else ('payment_bounced' if p.status == 'bounced' else ('payment_rejected' if p.status == 'rejected' else ('payment_deposited' if p.status == 'deposited' else ('payment_collected' if p.status == 'collected' else ('payment_received' if p.status == 'received' else 'payment_approval_pending'))))),
+                        'payment_choice': p.payment_mode,
+                        'amount': float(p.amount),
+                        'transaction_id': p.cheque_number or p.transaction_ref,
+                        'receipt_number': p.receipt_number,
+                        'status': p.status,
+                        'date': p.payment_date.isoformat() if p.payment_date else None,
+                        'created_at': p.created_at.isoformat() if p.created_at else None,
+                        'payment_screenshot': p_proof,
+                        'payment_proof': p_proof,
+                        'note': p.note or None,
+                    }
+                    if p.status == 'bounced':
+                        synthesized['cheque_number'] = p.cheque_number or ''
+                        synthesized['payer_bank_name'] = p.payer_bank_name or ''
+                        synthesized['name_on_cheque'] = p.name_on_cheque or ''
+                        synthesized['bounce_reason'] = p.bounce_reason or ''
+                        if p.bounced_at:
+                            synthesized['bounced_at'] = p.bounced_at.isoformat()
+                    history.append(synthesized)
+        except Exception:
+            pass
 
         # If payment was submitted/received but missing from history, synthesize it
         has_payment_entry = any(
@@ -734,7 +789,7 @@ class Admission(models.Model):
             item['payment_choice'] = choice
             item['payment_choice_display'] = 'Cheque' if choice in ('cheque', 'check') else dict(PAYMENT_CHOICE_CHOICES).get(choice, str(choice).title() if choice else 'N/A')
 
-            if proof_url and (choice in ('cash', 'cheque', 'check', 'offline') or item.get('event') in ('payment_submitted', 'offline_payment_selected') or not item.get('payment_screenshot')):
+            if proof_url and item.get('status') not in ('bounced', 'rejected') and item.get('event') not in ('payment_bounced', 'payment_rejected') and (choice in ('cash', 'cheque', 'check', 'offline') or item.get('event') in ('payment_submitted', 'offline_payment_selected') or not item.get('payment_screenshot')):
                 item.setdefault('payment_screenshot', proof_url)
                 item.setdefault('payment_proof', proof_url)
             else:
@@ -744,10 +799,16 @@ class Admission(models.Model):
         # Deduplicate history: ensure only ONE entry per payment link / transaction.
         # If both 'payment_link_created' and 'payment_approved' exist for the same link,
         # keep the verified 'payment_approved' entry so only 1 entry is returned.
+        # Bounced/rejected attempts use distinct keys so a retry payment never hides them.
         deduped = []
         seen_keys = set()
         for item in reversed(history):
-            key = item.get('razorpay_payment_link_id') or item.get('transaction_id') or item.get('razorpay_payment_id') or item.get('receipt_number')
+            if item.get('event') == 'payment_bounced' or item.get('status') == 'bounced':
+                key = ('bounced', item.get('receipt_number') or item.get('cheque_number') or item.get('transaction_id') or id(item))
+            elif item.get('razorpay_payment_link_id'):
+                key = item.get('razorpay_payment_link_id')
+            else:
+                key = item.get('receipt_number') or item.get('razorpay_payment_id') or item.get('transaction_id')
             if key:
                 if key in seen_keys:
                     continue

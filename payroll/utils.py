@@ -16,32 +16,49 @@ def _user_role(user):
     return get_user_role(user)
 
 
-def _joining_anniversary(joining_date, anniversary_year):
-    """Return the joining anniversary for a year, clamping leap-day dates to month-end."""
+def _joining_anniversary(joining_date, target_year=None, target_date=None):
+    """Return the joining anniversary date, clamping leap-day to last day of month.
+    Supports explicit 12-month completion detection for refund on the 13th payroll month.
+    """
     if not joining_date:
         return None
-    last_day = calendar.monthrange(anniversary_year, joining_date.month)[1]
-    return date(anniversary_year, joining_date.month, min(joining_date.day, last_day))
+    if target_date:
+        # Explicit 12-month anniversary from joining
+        ann_year = target_date.year
+        ann_month = joining_date.month
+        ann_day = min(joining_date.day, calendar.monthrange(ann_year, ann_month)[1])
+        candidate = date(ann_year, ann_month, ann_day)
+        # If the candidate is before the target (i.e. anniversary already passed this year),
+        # roll forward to next year
+        if candidate < target_date.replace(day=1):
+            candidate = date(ann_year + 1, ann_month, ann_day)
+        return candidate
+    # Legacy per-year
+    if target_year is None:
+        target_year = joining_date.year
+    last_day = calendar.monthrange(target_year, joining_date.month)[1]
+    return date(target_year, joining_date.month, min(joining_date.day, last_day))
 
 
 def get_retention_refund_amount(user, faculty_profile, month, year):
-    """Return cumulative retention deductions for the completed joining-date year."""
+    """Return cumulative retention deductions for the completed 12-month service period.
+    Refund triggers on the 13th payroll month (after full 12 months completed).
+    Uses explicit 12-month anniversary detection.
+    """
     joining_date = getattr(user, 'joining_date', None)
     if not joining_date and faculty_profile is not None:
         joining_date = getattr(faculty_profile, 'joining_date', None)
     if not joining_date:
         return Decimal('0')
 
-    anniversary = None
-    for anniversary_year in range(joining_date.year + 1, year + 1):
-        candidate = _joining_anniversary(joining_date, anniversary_year)
-        if candidate.year == year and candidate.month == month:
-            anniversary = candidate
-            break
-    if anniversary is None:
+    # Use current payroll date for anniversary calculation
+    current_pay_date = date(year, month, 15)  # mid-month for comparison
+    anniversary = _joining_anniversary(joining_date, target_date=current_pay_date)
+    if not anniversary or (anniversary.year != year or anniversary.month != month):
         return Decimal('0')
 
-    previous_anniversary = _joining_anniversary(joining_date, anniversary.year - 1)
+    # Previous anniversary marks start of the 12-month window
+    previous_anniversary = _joining_anniversary(joining_date, target_date=anniversary.replace(year=anniversary.year - 1))
     period_start = date(previous_anniversary.year, previous_anniversary.month, 1)
     period_end = date(anniversary.year, anniversary.month, 1)
 
@@ -62,6 +79,55 @@ def get_retention_refund_amount(user, faculty_profile, month, year):
         total=Sum('retention_deduction')
     )['total']
     return Decimal(total or 0).quantize(Decimal('0.01'))
+
+
+def get_retention_deduction_history(user, faculty_profile, month, year):
+    """Return list of monthly retention deductions during the 12-month service period
+    (shown in payslip PDF on the refund month to provide full audit trail of deductions).
+    """
+    joining_date = getattr(user, 'joining_date', None)
+    if not joining_date and faculty_profile is not None:
+        joining_date = getattr(faculty_profile, 'joining_date', None)
+    if not joining_date or not user:
+        return []
+
+    current_pay_date = date(year, month, 15)
+    anniversary = _joining_anniversary(joining_date, target_date=current_pay_date)
+    if not anniversary or (anniversary.year != year or anniversary.month != month):
+        return []  # History shown only on the exact refund/anniversary payroll month
+
+    previous_anniversary = _joining_anniversary(
+        joining_date, target_date=anniversary.replace(year=anniversary.year - 1)
+    )
+    period_start = date(previous_anniversary.year, previous_anniversary.month, 1)
+    period_end = date(anniversary.year, anniversary.month, 1)
+
+    from django.db.models import Q
+    from payroll.models import PaySlip
+
+    month_query = Q(pk__isnull=True)
+    m = period_start.month
+    y = period_start.year
+    while (y, m) < (period_end.year, period_end.month):
+        month_query |= Q(payroll_run__year=y, payroll_run__month=m)
+        m += 1
+        if m == 13:
+            m = 1
+            y += 1
+
+    payslips = PaySlip.objects.filter(
+        user=user
+    ).filter(month_query).order_by('payroll_run__year', 'payroll_run__month')
+
+    history = []
+    for ps in payslips:
+        if ps.retention_deduction and ps.retention_deduction > 0:
+            month_name = calendar.month_name[ps.payroll_run.month][:3]
+            history.append({
+                'month': f"{month_name} {ps.payroll_run.year}",
+                'amount': float(ps.retention_deduction.quantize(Decimal('0.01'))),
+            })
+    return history
 
 
 def normalize_extra_minutes(extra_minutes):

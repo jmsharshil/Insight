@@ -443,6 +443,17 @@ class InstallmentPlanApproveView(APIView):
             plan.rejection_reason = serializer.validated_data.get('rejection_reason', '')
 
         plan.save()
+
+        try:
+            from chat.notifications import mark_approval_notification_as_read
+            mark_approval_notification_as_read(
+                approval_type='installment_plan',
+                record_id=plan.id,
+                is_final=True,
+            )
+        except Exception as notif_e:
+            logger.error(f"[Installment Approve] mark_approval_notification_as_read error: {notif_e}")
+
         return Response(
             {'success': True, 'message': f'Installment plan {new_status}.',
              'data': InstallmentPlanListSerializer(plan).data},
@@ -834,7 +845,12 @@ class PaymentListView(APIView):
                 body=f"A new payment of ₹{payment.amount} by {payment.student.first_name} requires approval.",
                 organization=payment.student.branch.organization if getattr(payment.student, 'branch', None) else None,
                 branch=payment.student.branch if getattr(payment.student, 'branch', None) else None,
-                email_subject='Pending Payment Approval'
+                metadata={
+                    'payment_id': str(payment.id),
+                    'type': 'payment_approval_pending',
+                },
+                email_subject='Pending Payment Approval',
+                notification_type='fees',
             )
             admission = getattr(payment.student, 'admission', None)
             if admission:
@@ -946,6 +962,29 @@ class PaymentDetailView(APIView):
         if obj is None:
             return Response({'success': False, 'message': 'Payment not found.'}, status=status.HTTP_404_NOT_FOUND)
         return Response({'success': True, 'data': PaymentDetailSerializer(obj).data})
+
+
+def _mark_payment_notifications_read(payment, admission=None, user=None, step=None, is_final=False):
+    """Marks pending payment (and linked admission) approval notifications as read on action."""
+    try:
+        from chat.notifications import mark_approval_notification_as_read
+        mark_approval_notification_as_read(
+            approval_type='payment',
+            record_id=payment.id,
+            user=user,
+            step=step,
+            is_final=is_final,
+        )
+        if admission:
+            mark_approval_notification_as_read(
+                approval_type='admission',
+                record_id=admission.id,
+                user=user,
+                step=step,
+                is_final=is_final,
+            )
+    except Exception as notif_e:
+        logger.error(f"[PaymentVerify] mark_approval_notification_as_read error: {notif_e}")
 
 
 class PaymentVerifyView(APIView):
@@ -1111,6 +1150,15 @@ class PaymentVerifyView(APIView):
                     except Exception as exc:
                         logger.error(f"Failed to dispatch Level 2 WhatsApp: {exc}")
 
+                # Mark Step-1 pending payment/admission notifications as read before notifying Super Admin
+                _mark_payment_notifications_read(
+                    payment,
+                    admission=admission,
+                    user=request.user if request.user.is_authenticated else None,
+                    step=1,
+                    is_final=False,
+                )
+
                 # Notify Super Admins via in-app/email
                 try:
                     from core.utils import notify_users_by_role
@@ -1130,7 +1178,14 @@ class PaymentVerifyView(APIView):
                         body=f"Cash payment of ₹{payment.amount} for {target_name} was marked as received by {role_label} and requires Super Admin approval.",
                         organization=target_org,
                         branch=target_branch,
+                        metadata={
+                            'payment_id': str(payment.id),
+                            'admission_id': str(admission.id) if admission else '',
+                            'step': 'level_2_approval',
+                            'type': 'payment_approval_pending',
+                        },
                         email_subject=f'Cash Payment Approval Required: {target_name}',
+                        notification_type='fees',
                     )
                 except Exception as exc:
                     logger.error(f"Failed to notify super_admin: {exc}")
@@ -1226,6 +1281,8 @@ class PaymentVerifyView(APIView):
 
                 send_payment_receipt(payment)
 
+                _mark_payment_notifications_read(payment, admission=admission, is_final=True)
+
                 return Response({
                     'success': True,
                     'message': 'Cash payment approved successfully.',
@@ -1290,6 +1347,14 @@ class PaymentVerifyView(APIView):
                         'payment_proof': proof_url,
                         'note': collected_note,
                     })
+
+                _mark_payment_notifications_read(
+                    payment,
+                    admission=admission,
+                    user=request.user if request.user.is_authenticated else None,
+                    step=1,
+                    is_final=False,
+                )
 
                 return Response({
                     'success': True,
@@ -1523,6 +1588,8 @@ class PaymentVerifyView(APIView):
 
                 send_payment_receipt(payment)
 
+                _mark_payment_notifications_read(payment, admission=admission, is_final=True)
+
                 resp_payload = {
                     'success': True,
                     'message': (
@@ -1577,6 +1644,18 @@ class PaymentVerifyView(APIView):
                         'payment_proof': proof_url,
                         'note': bounce_reason or 'Cheque bounced.',
                     })
+                    if admission.status != 'enrolled':
+                        from onboarding.utils import AdmissionService
+                        AdmissionService.update_status(
+                            admission=admission,
+                            new_status='payment_pending',
+                            note=bounce_reason or f'Cheque #{payment.cheque_number or payment.transaction_ref} bounced. Awaiting fresh payment.',
+                            user=request.user,
+                        )
+                        admission.payment_screenshot = None
+                        admission.transaction_id = ''
+                        admission.payment_submitted_at = None
+                        admission.save(update_fields=['payment_screenshot', 'transaction_id', 'payment_submitted_at', 'updated_at'])
 
                 recipients = []
                 if payment.student:
@@ -1606,6 +1685,8 @@ class PaymentVerifyView(APIView):
                         )
                     except Exception as mail_exc:
                         logger.error(f"Failed to send cheque bounce email: {mail_exc}")
+
+                _mark_payment_notifications_read(payment, admission=admission, is_final=True)
 
                 return Response({
                     'success': True,
@@ -1683,6 +1764,15 @@ class PaymentVerifyView(APIView):
                 except Exception as exc:
                     logger.error(f"Failed to dispatch Level 2 WhatsApp: {exc}")
 
+                # Mark Step-1 pending payment/admission notifications as read before notifying Super Admin
+                _mark_payment_notifications_read(
+                    payment,
+                    admission=admission,
+                    user=request.user if request.user.is_authenticated else None,
+                    step=1,
+                    is_final=False,
+                )
+
                 # Notify Super Admins via in-app/email
                 try:
                     from core.utils import notify_users_by_role
@@ -1692,7 +1782,15 @@ class PaymentVerifyView(APIView):
                         body=f"Payment for admission #{admission.id} ({admission.first_name} {admission.surname}) was verified by Accountant and requires Super Admin final approval.",
                         organization=admission.branch.organization if getattr(admission, 'branch', None) else None,
                         branch=admission.branch if getattr(admission, 'branch', None) else None,
+                        metadata={
+                            'payment_id': str(payment.id),
+                            'admission_id': str(admission.id),
+                            'admission_code': getattr(admission, 'admission_code', '') or '',
+                            'step': 'level_2_approval',
+                            'type': 'payment_approval_pending',
+                        },
                         email_subject=f'Final Approval Required: Admission #{admission.id}',
+                        notification_type='admission',
                     )
                 except Exception as exc:
                     logger.error(f"Failed to notify super_admin: {exc}")
@@ -1779,6 +1877,8 @@ class PaymentVerifyView(APIView):
 
                 send_payment_receipt(payment)
 
+                _mark_payment_notifications_read(payment, admission=admission, is_final=True)
+
                 return Response({
                     'success': True,
                     'message': 'Payment verified and approved successfully.',
@@ -1791,6 +1891,8 @@ class PaymentVerifyView(APIView):
             payment.verified_by = request.user if request.user.is_authenticated else None
             payment.verified_at = timezone.now()
             payment.save(update_fields=['status', 'note', 'verified_by', 'verified_at'])
+
+            _mark_payment_notifications_read(payment, admission=admission, is_final=True)
 
             if admission:
                 from onboarding.utils import AdmissionService
@@ -2199,6 +2301,16 @@ class RefundUpdateView(APIView):
         old_status = refund.status
         refund.status = new_status
         refund.save()
+
+        try:
+            from chat.notifications import mark_approval_notification_as_read
+            mark_approval_notification_as_read(
+                approval_type='refund',
+                record_id=refund.id,
+                is_final=True,
+            )
+        except Exception as notif_e:
+            logger.error(f"[Refund Update] mark_approval_notification_as_read error: {notif_e}")
 
         rp_refund_id = None
         rp_error = None
@@ -3007,6 +3119,11 @@ class MyFeesAPIView(APIView):
                 ),
                 organization=student.branch.organization if getattr(student, 'branch', None) else None,
                 branch=student.branch if getattr(student, 'branch', None) else None,
+                metadata={
+                    'payment_id': str(payment.id),
+                    'type': 'payment_approval_pending',
+                },
+                notification_type='fees',
             )
         except Exception as notify_err:
             logger.error(f"Failed to notify admins of remaining fee payment: {notify_err}")

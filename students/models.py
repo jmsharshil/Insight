@@ -6,6 +6,7 @@ import uuid
 
 from django.conf import settings
 from django.db import models
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.utils import timezone
 
 from onboarding.models import Admission
@@ -151,6 +152,47 @@ class Student(models.Model):
     batch_attempt = models.CharField(max_length=10)
     qualification = models.CharField(max_length=20)
     location      = models.CharField(max_length=100)
+
+    # ── ICSI Exam Details (CSEET, Executive, Professional) ───────────────────
+    cseet_registration_no = models.CharField(
+        max_length=50, blank=True,
+        verbose_name='CSEET Registration No.'
+    )
+    cseet_exam_roll_no = models.CharField(
+            max_length=50, blank=True,
+            verbose_name='CSEET Exam Roll No.'
+        )
+    cseet_marks = models.DecimalField(
+        max_digits=5, decimal_places=2, null=True, blank=True,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+        verbose_name='CSEET Marks (%)'
+    )
+    cs_executive_registration_no = models.CharField(
+        max_length=50, blank=True,
+        verbose_name='CS Executive Registration No.'
+    )
+    cs_executive_exam_roll_no = models.CharField(
+            max_length=50, blank=True,
+            verbose_name='CS Executive Exam Roll No.'
+    )
+    cs_executive_marks = models.DecimalField(
+        max_digits=5, decimal_places=2, null=True, blank=True,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+        verbose_name='CS Executive Marks (%)'
+    )
+    cs_professional_registration_no = models.CharField(
+        max_length=50, blank=True,
+        verbose_name='CS Professional Registration No.'
+    )
+    cs_professional_exam_roll_no = models.CharField(
+            max_length=50, blank=True,
+            verbose_name='CS Professional Exam Roll No.'
+    )
+    cs_professional_marks = models.DecimalField(
+        max_digits=5, decimal_places=2, null=True, blank=True,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+        verbose_name='CS Professional Marks (%)'
+    )
 
     # ── Photo (mandatory for ID card) ─────────────────────────────────────────
     photo = models.ImageField(upload_to=student_photo_path,null=True, blank=True,help_text="Profile photo — mandatory for digital ID card generation.",)

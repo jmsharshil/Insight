@@ -383,6 +383,8 @@ class FinanceApplicationDetailSerializer(serializers.ModelSerializer):
             "submission_status",
             "submitted_at",
             "enrolled_at",
+            "rejection_reason",
+            "rejection_notified_at",
             "last_error_code",
             "last_error_message",
             "participants",

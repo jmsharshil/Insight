@@ -1332,6 +1332,22 @@ class RecheckRequestActionView(APIView):
             rr.new_checker_id = new_checker_id
             rr.save()
 
+            try:
+                from chat.notifications import mark_approval_notification_as_read
+                req_uid = (
+                    getattr(rr.requested_by.user, 'id', None)
+                    if hasattr(rr.requested_by, 'user') and hasattr(rr.requested_by.user, 'id')
+                    else getattr(rr.requested_by, 'id', None)
+                )
+                mark_approval_notification_as_read(
+                    approval_type='recheck',
+                    record_id=rr.id,
+                    is_final=True,
+                    exclude_user=req_uid,
+                )
+            except Exception as notif_e:
+                logger.error(f"[Recheck Approve] mark_approval_notification_as_read error: {notif_e}")
+
             ms = rr.marksheet
             ms.is_rechecked = True
             ms.recheck_request_at = timezone.now()
@@ -1360,6 +1376,22 @@ class RecheckRequestActionView(APIView):
             rr.reviewed_by = request.user
             rr.reviewed_at = timezone.now()
             rr.save()
+
+            try:
+                from chat.notifications import mark_approval_notification_as_read
+                req_uid = (
+                    getattr(rr.requested_by.user, 'id', None)
+                    if hasattr(rr.requested_by, 'user') and hasattr(rr.requested_by.user, 'id')
+                    else getattr(rr.requested_by, 'id', None)
+                )
+                mark_approval_notification_as_read(
+                    approval_type='recheck',
+                    record_id=rr.id,
+                    is_final=True,
+                    exclude_user=req_uid,
+                )
+            except Exception as notif_e:
+                logger.error(f"[Recheck Reject] mark_approval_notification_as_read error: {notif_e}")
 
             # Notify student
             try:

@@ -1,6 +1,7 @@
 from datetime import date
 from decimal import Decimal
 from unittest.mock import patch
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, Client
 from django.contrib.auth import get_user_model
 from rest_framework_simplejwt.tokens import AccessToken
@@ -195,7 +196,10 @@ class GroupedPaymentListAPITest(TestCase):
         self.assertEqual(detail_after['payment_count'], 2)
 
     def test_pre_enrollment_admission_and_multiple_students_pagination(self):
-        Payment.objects.create(
+        from datetime import timedelta
+        from django.utils import timezone
+
+        p_adm1 = Payment.objects.create(
             admission=self.admission1,
             student=self.student1,
             student_fee=self.student_fee1,
@@ -205,6 +209,7 @@ class GroupedPaymentListAPITest(TestCase):
             payment_date=date(2026, 11, 15),
             note='Token payment',
         )
+        Payment.objects.filter(pk=p_adm1.pk).update(created_at=timezone.now() - timedelta(days=2))
         p_adm2 = Payment.objects.create(
             admission=self.admission2,
             student=None,
@@ -770,6 +775,202 @@ class ChequePaymentFlowTest(TestCase):
         self.assertEqual(self.bank_account.credited_amount, Decimal('0.00'))
         self.assertEqual(self.bank_account.remaining_capacity, Decimal('500000.00'))
         self.assertNotEqual(self.admission.status, 'enrolled')
+
+    @patch('fees.views.send_payment_receipt')
+    @patch('onboarding.utils.AdmissionService._create_user_accounts')
+    @patch('core.utils.notify_users_by_role')
+    @patch('onboarding.notifications.send_payment_verification_whatsapp')
+    @patch('core.sender.send_email')
+    def test_cheque_bounced_then_cash_retry_shows_both_entries_on_admission_and_payments_api(
+        self, mock_email, mock_wa, mock_notify, mock_create_users, mock_receipt
+    ):
+        # 1. Initial cheque payment submission on admission
+        cheque_proof = SimpleUploadedFile('cheque1.jpg', b'\xff\xd8\xff\xe0test-cheque', content_type='image/jpeg')
+        self.admission.payment_screenshot = cheque_proof
+        self.admission.transaction_id = 'CHQ-INIT-001'
+        self.admission.save(update_fields=['payment_screenshot', 'transaction_id'])
+
+        from onboarding.utils import sync_admission_payment
+        cheque_payment = sync_admission_payment(self.admission, force=True)
+        self.assertIsNotNone(cheque_payment)
+        self.assertEqual(cheque_payment.payment_mode, 'cheque')
+        self.assertEqual(cheque_payment.status, 'approval_pending')
+
+        # 2. Cheque goes collected -> deposited -> bounced
+        self.assertEqual(
+            self.acc_client.post(
+                f'/api/v1/payments/{cheque_payment.id}/verify/',
+                data={'status': 'collected'},
+                content_type='application/json',
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.acc_client.post(
+                f'/api/v1/payments/{cheque_payment.id}/verify/',
+                data={
+                    'status': 'deposited',
+                    'payer_bank_name': 'ICICI Bank',
+                    'cheque_number': 'CHQ-777888',
+                    'name_on_cheque': 'Meera Joshi',
+                    'cheque_date': '2026-12-01',
+                    'deposited_amount': '20000.00',
+                    'deposit_bank_account': str(self.bank_account.id),
+                },
+                content_type='application/json',
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.acc_client.post(
+                f'/api/v1/payments/{cheque_payment.id}/verify/',
+                data={'status': 'bounced', 'bounce_reason': 'Signature mismatch'},
+                content_type='application/json',
+            ).status_code,
+            200,
+        )
+        self.admission.refresh_from_db()
+        self.assertEqual(self.admission.status, 'payment_pending')
+
+        # 3. User retries payment with CASH: calls setup(payment_choice='cash') then uploads cash proof
+        setup_res = self.sa_client.post(
+            f'/api/v1/admissions/{self.admission.id}/setup/',
+            data={'payment_choice': 'cash'},
+            content_type='application/json',
+        )
+        self.assertEqual(setup_res.status_code, 200)
+
+        cash_proof = SimpleUploadedFile('cash_receipt.jpg', b'\xff\xd8\xff\xe0test-cash', content_type='image/jpeg')
+        submit_res = self.sa_client.post(
+            f'/api/v1/admissions/{self.admission.id}/payment/',
+            data={
+                'payment_choice': 'cash',
+                'payment_screenshot': cash_proof,
+                'transaction_id': 'CASH-RETRY-001',
+                'payment_note': 'Paid cash after cheque bounce',
+            },
+        )
+        self.assertEqual(submit_res.status_code, 200)
+
+        # 4. Admission detail API must show BOTH entries in payment_history:
+        #    (1) bounced cheque and (2) new cash approval_pending
+        adm_res = self.sa_client.get(f'/api/v1/admissions/{self.admission.id}/')
+        self.assertEqual(adm_res.status_code, 200)
+        history = adm_res.json()['data']['payment_history']
+        self.assertEqual(len(history), 2, f'Expected 2 history entries, got: {history}')
+        self.assertEqual(history[0]['event'], 'payment_bounced')
+        self.assertEqual(history[0]['status'], 'bounced')
+        self.assertEqual(history[0]['payment_choice'], 'cheque')
+        self.assertEqual(history[1]['event'], 'payment_submitted')
+        self.assertEqual(history[1]['status'], 'approval_pending')
+        self.assertEqual(history[1]['payment_choice'], 'cash')
+        self.assertIsNotNone(history[1]['payment_proof'])
+
+        # 5. Payments detail API (/api/v1/payments/<admission_id>/) must ALSO show BOTH entries:
+        #    (1) bounced cheque and (2) new cash approval_pending
+        pay_res = self.sa_client.get(f'/api/v1/payments/{self.admission.id}/')
+        self.assertEqual(pay_res.status_code, 200)
+        pay_data = pay_res.json()['data']
+        self.assertEqual(pay_data['payment_count'], 2)
+        self.assertEqual(len(pay_data['payments']), 2)
+        self.assertEqual(pay_data['payments'][0]['payment_mode'], 'cheque')
+        self.assertEqual(pay_data['payments'][0]['status'], 'bounced')
+        self.assertEqual(pay_data['payments'][1]['payment_mode'], 'cash')
+        self.assertEqual(pay_data['payments'][1]['status'], 'approval_pending')
+        self.assertIsNotNone(pay_data['payments'][1]['payment_proof_url'])
+
+        # 6. Front Desk marks cash received, Super Admin marks cash approved — bounced entry stays preserved!
+        cash_payment_id = pay_data['payments'][1]['id']
+        self.assertEqual(
+            self.fd_client.post(
+                f'/api/v1/payments/{cash_payment_id}/verify/',
+                data={'status': 'received'},
+                content_type='application/json',
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.sa_client.post(
+                f'/api/v1/payments/{cash_payment_id}/verify/',
+                data={'status': 'approved'},
+                content_type='application/json',
+            ).status_code,
+            200,
+        )
+
+        adm_after = self.sa_client.get(f'/api/v1/admissions/{self.admission.id}/').json()['data']
+        history_after = adm_after['payment_history']
+        self.assertEqual(len(history_after), 2)
+        self.assertEqual(history_after[0]['status'], 'bounced')
+        self.assertEqual(history_after[1]['status'], 'approved')
+        self.assertEqual(history_after[1]['payment_choice'], 'cash')
+
+        pay_after = self.sa_client.get(f'/api/v1/payments/{self.admission.id}/').json()['data']
+        self.assertEqual(pay_after['payment_count'], 2)
+        self.assertEqual(pay_after['total_paid'], '20000.00')
+        self.assertEqual(pay_after['payments'][0]['status'], 'bounced')
+        self.assertEqual(pay_after['payments'][1]['status'], 'approved')
+
+    @patch('core.utils.notify_users_by_role')
+    @patch('onboarding.notifications.send_payment_verification_whatsapp')
+    @patch('core.sender.send_email')
+    def test_cheque_bounced_then_cash_via_patch_and_documents_upload(self, mock_email, mock_wa, mock_notify):
+        # Simulate pre-existing bounced cheque on admission
+        bounced_cheque = Payment.objects.create(
+            admission=self.admission,
+            amount=Decimal('20000.00'),
+            payment_mode='cheque',
+            transaction_ref='CHQ-OLD-1',
+            cheque_number='CHQ-OLD-1',
+            payer_bank_name='SBI',
+            name_on_cheque='Meera Joshi',
+            status='bounced',
+            bounce_reason='Insufficient funds',
+            payment_date=date(2026, 12, 1),
+        )
+        self.admission.add_payment_history_entry('payment_bounced', {
+            'payment_choice': 'cheque',
+            'amount': 20000.0,
+            'transaction_id': 'CHQ-OLD-1',
+            'cheque_number': 'CHQ-OLD-1',
+            'receipt_number': bounced_cheque.receipt_number,
+            'status': 'bounced',
+            'bounce_reason': 'Insufficient funds',
+        })
+
+        # User switches to cash via PATCH and uploads proof via /documents/
+        patch_res = self.sa_client.patch(
+            f'/api/v1/admissions/{self.admission.id}/',
+            data={'payment_choice': 'cash'},
+            content_type='application/json',
+        )
+        self.assertEqual(patch_res.status_code, 200)
+
+        cash_proof = SimpleUploadedFile('cash_doc.jpg', b'\xff\xd8\xff\xe0cash-doc', content_type='image/jpeg')
+        doc_res = self.sa_client.post(
+            f'/api/v1/admissions/{self.admission.id}/documents/',
+            data={'field_name': 'payment_screenshot', 'file': cash_proof},
+        )
+        self.assertEqual(doc_res.status_code, 200)
+
+        # Both admission payment_history and /api/v1/payments/<admission_id>/ must have BOTH entries
+        adm_data = self.sa_client.get(f'/api/v1/admissions/{self.admission.id}/').json()['data']
+        history = adm_data['payment_history']
+        self.assertEqual(len(history), 2, f'Expected 2 entries, got: {history}')
+        self.assertEqual(history[0]['status'], 'bounced')
+        self.assertEqual(history[0]['payment_choice'], 'cheque')
+        self.assertEqual(history[1]['status'], 'approval_pending')
+        self.assertEqual(history[1]['payment_choice'], 'cash')
+        self.assertIsNotNone(history[1]['payment_proof'])
+
+        pay_data = self.sa_client.get(f'/api/v1/payments/{self.admission.id}/').json()['data']
+        self.assertEqual(pay_data['payment_count'], 2)
+        self.assertEqual(pay_data['payments'][0]['status'], 'bounced')
+        self.assertEqual(pay_data['payments'][0]['payment_mode'], 'cheque')
+        self.assertEqual(pay_data['payments'][1]['status'], 'approval_pending')
+        self.assertEqual(pay_data['payments'][1]['payment_mode'], 'cash')
+        self.assertIsNotNone(pay_data['payments'][1]['payment_proof_url'])
+
 
 
 class BankAccountRotationCycleTest(TestCase):

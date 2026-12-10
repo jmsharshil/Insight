@@ -3,6 +3,7 @@ from django.db import models
 from rest_framework import serializers
 from .models import LateEntryPolicy, PayrollRun, PaySlip, SessionLatePenaltyLog
 from branch.models import Branch
+from .utils import get_retention_deduction_history
 
 
 class LateEntryPolicySerializer(serializers.ModelSerializer):
@@ -413,6 +414,20 @@ class PaySlipSerializer(serializers.ModelSerializer):
                 })
         return results
 
+    def get_retention_history(self, obj):
+        target_user = obj.user or (obj.faculty.user if obj.faculty else None)
+        if not target_user:
+            return []
+
+        payroll_run = getattr(obj, 'payroll_run', None)
+        if not payroll_run:
+            return []
+
+        return get_retention_deduction_history(
+            target_user, obj.faculty, payroll_run.month, payroll_run.year
+        )
+
+
 
 class PayrollRunListSerializer(serializers.ModelSerializer):
     status_display = serializers.CharField(source='get_status_display', read_only=True)
@@ -501,6 +516,7 @@ class MyPaySlipSerializer(PaySlipSerializer):
     payroll_year = serializers.IntegerField(source='payroll_run.year', read_only=True)
     payroll_status = serializers.CharField(source='payroll_run.get_status_display', read_only=True)
     branch_name = serializers.CharField(source='payroll_run.branch.name', read_only=True)
+    retention_history = serializers.SerializerMethodField()
 
     class Meta:
         model = PaySlip
@@ -511,7 +527,7 @@ class MyPaySlipSerializer(PaySlipSerializer):
             'late_penalty', 'late_penalty_minutes', 'per_day_deduction_log',
             'late_deduction_log', 'absence_deduction_log',
             'absence_deductions', 'leave_deductions',
-            'retention_deduction', 'retention_refund_amount', 'other_deductions', 'deduction_note',
+            'retention_deduction', 'retention_refund_amount', 'retention_history', 'other_deductions', 'deduction_note',
             'attendance_bonus', 'leave_encashment', 'bonus', 'extra_shift_allowance',
             'reimbursements_amount', 'reimbursement_notes',
             'odometer_amount', 'odometer_notes',

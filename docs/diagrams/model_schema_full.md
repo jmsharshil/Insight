@@ -604,8 +604,6 @@ erDiagram
         STRING timetable_slot FK NULL
         DATE session_date
         STRING chapter_covered
-        TEXT topics_covered
-        INT completion_percentage
         STRING status
         DATETIME start_time
         DATETIME end_time

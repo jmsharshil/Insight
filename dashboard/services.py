@@ -354,7 +354,7 @@ def _get_faculty_dashboard(user, now, today, month_start):
         SessionReport.objects.filter(
             faculty=faculty, session_date=today
         ).select_related('batch', 'subject')[:5].values(
-            'id', 'batch__name', 'subject__name', 'start_time', 'status', 'topics_covered'
+            'id', 'batch__name', 'subject__name', 'start_time', 'status', 'chapter_covered'
         ) if faculty else []
     )
 
@@ -385,13 +385,17 @@ def _get_faculty_dashboard(user, now, today, month_start):
                 'pending': float(getattr(latest_payslip, 'late_penalty', 0) or 0),
             }
 
-    # Real avg session completion (proxy for rating/quality from SessionReport)
+    # Real avg session completion (based on completed vs total SessionReports)
     avg_completion = 0.0
     if faculty:
         comp_agg = SessionReport.objects.filter(
             faculty=faculty, session_date__gte=month_start.date()
-        ).aggregate(avg_comp=Avg('completion_percentage'))
-        avg_completion = round(float(comp_agg.get('avg_comp') or 0), 1)
+        ).aggregate(
+            total=Count('id'),
+            completed=Count('id', filter=Q(status='completed')),
+        )
+        if comp_agg['total']:
+            avg_completion = round((comp_agg['completed'] / comp_agg['total']) * 100, 1)
 
     visiting_count = 0
     if faculty and faculty.employment_type != 'full_time':
@@ -427,7 +431,7 @@ def _get_faculty_dashboard(user, now, today, month_start):
             SessionReport.objects.filter(faculty=faculty)
             .select_related('batch', 'subject')
             .order_by('-session_date')[:5]
-            .values('id', 'session_date', 'subject__name', 'batch__name', 'completion_percentage', 'status')
+            .values('id', 'session_date', 'subject__name', 'batch__name', 'status')
         ) if faculty else [],
         'payroll_summary': payroll_summary,
         'charts': {

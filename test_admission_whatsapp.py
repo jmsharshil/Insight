@@ -76,6 +76,10 @@ def main():
                             "type": "text",
                             "text": "Insight Institute of Professional Studies",
                         },
+                        {
+                            "type": "text",
+                            "text": "IIPS-000251",
+                        },
                     ],
                 },
                 {
@@ -85,7 +89,7 @@ def main():
                     "parameters": [
                         {
                             "type": "text",
-                            "text": "insight/student/admission-form?id=1",
+                            "text": "IIPS-000251",
                         }
                     ],
                 },

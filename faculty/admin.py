@@ -46,6 +46,6 @@ class FacultyQRScanLogAdmin(admin.ModelAdmin):
 
 @admin.register(SessionReport)
 class SessionReportAdmin(admin.ModelAdmin):
-    list_display = ('id', 'faculty', 'branch', 'batch', 'subject', 'timetable_slot', 'session_date', 'chapter_covered', 'topics_covered', 'completion_percentage',)
+    list_display = ('id', 'faculty', 'branch', 'batch', 'subject', 'timetable_slot', 'session_date', 'chapter_covered',)
     list_filter = ('session_date', 'status', 'branch', 'subject', 'updated_at', 'timetable_slot', 'batch', 'created_at',)
     search_fields = ['chapter_covered']

@@ -183,8 +183,7 @@ Students scan a Class/Batch QR code to mark themselves present. The backend perf
       "batch_id": "uuid",
       "subject_id": "uuid",
       "chapter_ids": ["uuid-1", "uuid-2"],
-      "status": "continue",
-      "topics_covered": "Introduction to accounting"
+      "status": "continue"
     }
   ]
 }

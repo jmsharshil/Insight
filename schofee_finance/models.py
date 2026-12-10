@@ -29,6 +29,7 @@ class FinanceApplicationStatus(models.TextChoices):
     PAYMENT_PAID = "PAYMENT_PAID", "Processing Fee Paid"
     SUBMITTED = "SUBMITTED", "Submitted to Lender"
     ENROLLED = "ENROLLED", "Enrolled"
+    REJECTED = "REJECTED", "Rejected"
     FAILED = "FAILED", "Failed"
 
 
@@ -136,6 +137,18 @@ class FinanceApplication(models.Model):
     submission_status = models.CharField(max_length=30, blank=True, null=True, help_text="ACCEPTED, PROCESSING, SUBMITTED, FAILED")
     submitted_at = models.DateTimeField(blank=True, null=True)
     enrolled_at = models.DateTimeField(blank=True, null=True)
+
+    # Rejection & Institute Installment Fallback Notification tracking
+    rejection_reason = models.TextField(
+        blank=True,
+        null=True,
+        help_text="Reason why SchoFee loan was rejected or ineligible (e.g., CIBIL < 700, CAM policy rejection).",
+    )
+    rejection_notified_at = models.DateTimeField(
+        blank=True,
+        null=True,
+        help_text="Timestamp when WhatsApp SchoFee-ineligibility and institute-installment messages were queued.",
+    )
 
     last_error_code = models.CharField(max_length=100, blank=True, null=True)
     last_error_message = models.TextField(blank=True, null=True)

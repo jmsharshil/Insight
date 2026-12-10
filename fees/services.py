@@ -4,6 +4,7 @@ Fee auto-creation logic on admission approval (replaces deprecated course_type m
 """
 import logging
 from decimal import Decimal
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 from django.db import transaction
@@ -185,7 +186,13 @@ def create_student_fee(student, acting_user=None):
                     body=f"A new {mapped_mode} payment of ₹{payment.amount} by {student.first_name} requires approval in Student Fees.",
                     organization=student.branch.organization if getattr(student, 'branch', None) else None,
                     branch=student.branch if getattr(student, 'branch', None) else None,
-                    email_subject='Pending Payment Approval'
+                    metadata={
+                        'payment_id': str(payment.id),
+                        'admission_id': str(admission.id),
+                        'type': 'payment_approval_pending',
+                    },
+                    email_subject='Pending Payment Approval',
+                    notification_type='fees',
                 )
             except Exception as e:
                 logger.error(f"Failed to notify admins of pending payment: {e}")
@@ -599,32 +606,94 @@ def send_payment_receipt(payment, force_regenerate=False, resend_notifications=T
                     except Exception:
                         pass
 
-                    wa_caption = (
-                        f"Dear {student_name},\n\n"
-                        f"A payment of ₹{payment.amount:,.2f} has been successfully verified.\n\n"
-                        f"Receipt No: {payment.receipt_number or 'N/A'}\n"
-                        f"Payment Mode: {getattr(payment, 'payment_mode', 'N/A').title()}\n"
-                        f"Transaction Ref: {payment.transaction_ref or 'N/A'}\n\n"
-                        f"Thank you,\n"
-                        f"Insight Institute of Professional Studies"
+                    direct_adm = getattr(payment, 'admission', None)
+                    payment_note_lower = str(getattr(payment, 'note', '') or '').lower()
+                    has_prior_adm_payment = False
+                    if (
+                        direct_adm is not None
+                        and getattr(payment, 'student_id', None) is not None
+                        and isinstance(getattr(direct_adm, 'pk', None), int)
+                    ):
+                        try:
+                            qs = Payment.objects.filter(admission=direct_adm, status='verified')
+                            if isinstance(getattr(payment, 'pk', None), int):
+                                qs = qs.exclude(pk=payment.pk)
+                            has_prior_adm_payment = qs.exists()
+                        except Exception:
+                            has_prior_adm_payment = False
+                    is_admission_payment = (
+                        direct_adm is not None
+                        and 'remaining fee' not in payment_note_lower
+                        and not has_prior_adm_payment
                     )
+                    adm_code = None
+                    admission_form_link = None
+                    if is_admission_payment:
+                        adm_code = (
+                            getattr(direct_adm, 'admission_code', None)
+                            or getattr(direct_adm, 'admission_number', None)
+                            or f"IIPS-{direct_adm.id:06d}"
+                        )
+                        frontend_base = getattr(settings, 'FRONTEND_BASE_URL', 'http://127.0.0.1:5173').rstrip('/')
+                        admission_form_link = f"{frontend_base}/insight/student/admission-form?id={adm_code}"
+
+                    if is_admission_payment:
+                        wa_caption = (
+                            f"Dear {student_name},\n\n"
+                            f"Your admission fee payment of ₹{payment.amount:,.2f} has been successfully verified.\n\n"
+                            f"Receipt No: {payment.receipt_number or 'N/A'}\n"
+                            f"Payment Mode: {getattr(payment, 'payment_mode', 'N/A').title()}\n"
+                            f"Transaction Ref: {payment.transaction_ref or 'N/A'}\n"
+                            f"Admission ID: {adm_code}\n\n"
+                            f"Please complete your admission form and upload the required documents here:\n"
+                            f"{admission_form_link}\n\n"
+                            f"Thank you,\n"
+                            f"Insight Institute of Professional Studies"
+                        )
+                    else:
+                        wa_caption = (
+                            f"Dear {student_name},\n\n"
+                            f"A payment of ₹{payment.amount:,.2f} has been successfully verified.\n\n"
+                            f"Receipt No: {payment.receipt_number or 'N/A'}\n"
+                            f"Payment Mode: {getattr(payment, 'payment_mode', 'N/A').title()}\n"
+                            f"Transaction Ref: {payment.transaction_ref or 'N/A'}\n\n"
+                            f"Thank you,\n"
+                            f"Insight Institute of Professional Studies"
+                        )
 
                     if pdf_url and not (pdf_url.startswith('http://') or pdf_url.startswith('https://')):
                         backend_url = getattr(settings, 'BACKEND_URL', 'https://insightinstitute.co').rstrip('/')
                         pdf_url = f"{backend_url}{pdf_url if pdf_url.startswith('/') else '/' + pdf_url}"
 
+                    receipt_template_name = (
+                        getattr(settings, 'WHATSAPP_ADMISSION_RECEIPT_TEMPLATE', 'admission_payment_receipt')
+                        if is_admission_payment
+                        else "payment_reciept_"
+                    )
+
                     for phone in wa_phones:
                         try:
+                            body_params = [
+                                {"type": "text", "text": student_name},
+                                {"type": "text", "text": f"{payment.amount:,.2f}"},
+                                {"type": "text", "text": payment.receipt_number or "N/A"},
+                                {"type": "text", "text": getattr(payment, 'payment_mode', 'N/A').title()},
+                                {"type": "text", "text": payment.transaction_ref or "N/A"},
+                            ]
                             components = [{
-                                "type": "body", 
-                                "parameters": [
-                                    {"type": "text", "text": student_name},
-                                    {"type": "text", "text": f"{payment.amount:,.2f}"},
-                                    {"type": "text", "text": payment.receipt_number or "N/A"},
-                                    {"type": "text", "text": getattr(payment, 'payment_mode', 'N/A').title()},
-                                    {"type": "text", "text": payment.transaction_ref or "N/A"},
-                                ]
+                                "type": "body",
+                                "parameters": body_params,
                             }]
+                            if is_admission_payment and adm_code:
+                                body_params.append({"type": "text", "text": str(adm_code)})
+                                components.append({
+                                    "type": "button",
+                                    "sub_type": "url",
+                                    "index": 0,
+                                    "parameters": [
+                                        {"type": "text", "text": str(adm_code)},
+                                    ],
+                                })
                             if pdf_url:
                                 components.insert(0, {
                                     "type": "header",
@@ -639,13 +708,13 @@ def send_payment_receipt(payment, force_regenerate=False, resend_notifications=T
 
                             send_whatsapp_with_fallback(
                                 to=phone,
-                                template_name="payment_reciept_" if pdf_url else None,
+                                template_name=receipt_template_name if pdf_url else None,
                                 language_code="en",
                                 components=components if pdf_url else None,
                                 fallback_body=wa_caption,
                             )
                             logger.info(
-                                f"WhatsApp receipt (template/text) sent to {phone} "
+                                f"WhatsApp receipt ({receipt_template_name if pdf_url else 'text'}) sent to {phone} "
                                 f"for payment {payment.id}"
                             )
                         except Exception as wa_phone_err:

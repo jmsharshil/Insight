@@ -188,7 +188,7 @@ Auto-fetches the current active session's batch, subject, chapters, and timings 
 - Query parameters supported:
   - `?qr_data=EMP-2026-0001` (pass scanned QR code directly)
   - `?faculty_id=<uuid>` (for admins and branch managers)
-- Returns `batch_id`, `batch_name`, `subject_id`, `subject_name`, `chapter_ids`, and `topics_covered` directly at top-level for immediate submission, plus `current_session`, `session_reports`, `today_slots`, and `batches` hierarchy.
+- Returns `batch_id`, `batch_name`, `subject_id`, `subject_name`, and `chapter_ids` directly at top-level for immediate submission, plus `current_session`, `session_reports`, `today_slots`, and `batches` hierarchy.
 
 **Success Response:**
 ```json
@@ -217,8 +217,6 @@ Auto-fetches the current active session's batch, subject, chapters, and timings 
       "Communication"
     ],
     "chapter_covered": "Communication",
-    "topics_covered": "test",
-    "completion_percentage": 100,
     "status": "completed",
     "attendance": {
       "is_checked_in": true,
@@ -251,8 +249,6 @@ Auto-fetches the current active session's batch, subject, chapters, and timings 
         "Communication"
       ],
       "chapter_covered": "Communication",
-      "topics_covered": "test",
-      "completion_percentage": 100,
       "status": "completed",
       "notes": "",
       "already_submitted": false,
@@ -275,9 +271,7 @@ Auto-fetches the current active session's batch, subject, chapters, and timings 
         "subject_name": "BUSINESS COMMUNICATION",
         "chapter_ids": ["cdc68b8d-2ef3-4c0b-b64b-2436d6ea21c3"],
         "chapter_covered": "Communication",
-        "topics_covered": "test",
         "status": "completed",
-        "completion_percentage": 100,
         "start_time": "12:45",
         "end_time": "14:45",
         "duration_minutes": 120,
@@ -342,9 +336,7 @@ Auto-fetches the current active session's batch, subject, chapters, and timings 
       "batch_id": "batch-uuid-001",
       "subject_id": "subject-uuid-001",
       "chapter_ids": ["chapter-uuid-1", "chapter-uuid-2"],
-      "topics_covered": "Newton's laws of motion and applications",
-      "status": "completed",
-      "completion_percentage": 90
+      "status": "completed"
     }
   ]
 }
@@ -411,9 +403,8 @@ Auto-fetches the current active session's batch, subject, chapters, and timings 
   "batch_id": "batch-uuid-001",
   "subject_id": "subject-uuid-001",
   "session_date": "2026-06-22",
+  "chapter_ids": ["chapter-uuid-001"],
   "chapter_covered": "Chapter 3: Integration Techniques",
-  "topics_covered": "Substitution, by parts, partial fractions",
-  "completion_percentage": 85,
   "status": "completed",
   "start_time": "10:00:00",
   "end_time": "11:30:00",
@@ -433,8 +424,23 @@ Auto-fetches the current active session's batch, subject, chapters, and timings 
     "subject_name": "Mathematics",
     "session_date": "2026-06-22",
     "chapter_covered": "Chapter 3: Integration Techniques",
+    "chapter_ids": ["chapter-uuid-001"],
     "duration_minutes": 90,
-    "completion_percentage": 85,
+    "duration_hours": 1.5,
+    "chapter_planned_duration_hours": 4.0,
+    "chapter_completion_duration_hours": 5.5,
+    "chapter_completion_delay_hours": 1.5,
+    "is_delayed": true,
+    "chapter_progress": [
+      {
+        "chapter_id": "chapter-uuid-001",
+        "chapter_name": "Chapter 3: Integration Techniques",
+        "planned_duration_hours": 4.0,
+        "completion_duration_hours": 5.5,
+        "delay_hours": 1.5,
+        "is_delayed": true
+      }
+    ],
     "status_display": "Completed"
   }
 }
@@ -451,7 +457,6 @@ Auto-fetches the current active session's batch, subject, chapters, and timings 
     "completed_sessions": 42,
     "in_progress_sessions": 3,
     "total_hours": 67.5,
-    "avg_completion_percentage": 88.2,
     "by_subject": [...],
     "by_batch": [...]
   }
