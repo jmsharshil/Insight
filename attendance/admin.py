@@ -1,10 +1,70 @@
 from django.contrib import admin
+from django.contrib.auth import get_user_model
 from attendance.models import *
+from students.models import Student
+
+User = get_user_model()
+
+
+class StudentNameFilter(admin.SimpleListFilter):
+    title = 'student name'
+    parameter_name = 'student'
+
+    def lookups(self, request, model_admin):
+        students = (
+            Student.objects
+            .filter(attendance_records__isnull=False)
+            .distinct()
+            .order_by('first_name', 'surname')
+            .values_list('id', 'first_name', 'surname', 'admission_number')
+        )
+        choices = []
+        for student_id, first_name, surname, admission_number in students:
+            full_name = f"{first_name} {surname}".strip()
+            label = f"{full_name} ({admission_number})" if full_name else admission_number
+            choices.append((str(student_id), label))
+        return choices
+
+    def queryset(self, request, queryset):
+        if self.value():
+            return queryset.filter(student_id=self.value())
+        return queryset
+
+
+class EmployeeNameFilter(admin.SimpleListFilter):
+    title = 'employee name'
+    parameter_name = 'user'
+
+    def lookups(self, request, model_admin):
+        users = (
+            User.objects
+            .filter(employee_attendance_records__isnull=False)
+            .distinct()
+            .order_by('name', 'email')
+            .values_list('id', 'name', 'email')
+        )
+        return [
+            (str(user_id), f"{name} ({email})" if name else email)
+            for user_id, name, email in users
+        ]
+
+    def queryset(self, request, queryset):
+        if self.value():
+            return queryset.filter(user_id=self.value())
+        return queryset
+
 
 @admin.register(AttendanceRecord)
 class AttendanceRecordAdmin(admin.ModelAdmin):
-    list_display = ('id', 'student', 'batch', 'branch', 'date', 'status', 'checked_in_at', 'checked_out_at', 'marked_by',)
-    list_filter = ('marked_at', 'is_corrected', 'status', 'branch', 'checked_out_at', 'checked_in_at', 'marked_by',)
+    list_display = ('id', 'student_name', 'student', 'batch', 'branch', 'date', 'status', 'checked_in_at', 'checked_out_at', 'marked_by')
+    list_filter = ('date', StudentNameFilter, 'status', 'branch', 'batch', 'is_corrected', 'marked_at', 'checked_in_at', 'checked_out_at', 'marked_by')
+    search_fields = ('student__first_name', 'student__surname', 'student__user__name', 'student__admission_number', 'student__roll_number', 'student__email')
+    date_hierarchy = 'date'
+    list_select_related = ('student', 'batch', 'branch', 'marked_by')
+
+    @admin.display(description='Student Name', ordering='student__first_name')
+    def student_name(self, obj):
+        return obj.student.full_name or obj.student.admission_number
 
 @admin.register(QRScanLog)
 class QRScanLogAdmin(admin.ModelAdmin):
@@ -26,4 +86,15 @@ class ViolationRecordAdmin(admin.ModelAdmin):
     search_fields = ('student__user__name', 'student__roll_number')
     readonly_fields = ('id', 'created_at')
 
-admin.site.register(EmployeeAttendanceRecord)
+
+@admin.register(EmployeeAttendanceRecord)
+class EmployeeAttendanceRecordAdmin(admin.ModelAdmin):
+    list_display = ('id', 'employee_name', 'user', 'branch', 'date', 'status', 'checked_in_at', 'checked_out_at', 'check_in_method', 'check_out_method', 'marked_by')
+    list_filter = ('date', EmployeeNameFilter, 'status', 'branch', 'check_in_method', 'check_out_method', 'is_corrected', 'marked_at', 'checked_in_at', 'checked_out_at', 'marked_by')
+    search_fields = ('user__name', 'user__email', 'user__username', 'user__employee_id')
+    date_hierarchy = 'date'
+    list_select_related = ('user', 'branch', 'marked_by')
+
+    @admin.display(description='Employee Name', ordering='user__name')
+    def employee_name(self, obj):
+        return obj.user.name or obj.user.email
