@@ -880,9 +880,14 @@ def send_post_payment_document_reminder(admission):
             'FRONTEND_BASE_URL',
             'https://insightinstitute-fufvf3dbe0grg2b3.centralindia-01.azurewebsites.net'
         )
+        adm_code = (
+            getattr(admission, 'admission_code', None)
+            or getattr(admission, 'admission_number', None)
+            or f"IIPS-{getattr(admission, 'id', 0):06d}"
+        )
         doc_link = (
-            f"{frontend_base.rstrip('/')}/insight/student/admission-documents"
-            f"?id={getattr(admission, 'id', '')}"
+            f"{frontend_base.rstrip('/')}/insight/student/admission-form"
+            f"?id={adm_code}"
         )
 
         # Try to attach latest verified receipt PDF
@@ -941,9 +946,10 @@ def send_post_payment_document_reminder(admission):
                 if pdf_url:
                     send_whatsapp_media(
                         to=phone,
-                        media_url=pdf_url,
+                        link=pdf_url,
                         media_type="document",
-                        caption=body[:1600],  # WhatsApp caption limit
+                        caption=body[:1024],  # WhatsApp caption limit
+                        filename=f"Receipt_{receipt_number}.pdf",
                     )
                 else:
                     send_whatsapp_with_fallback(

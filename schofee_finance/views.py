@@ -69,7 +69,11 @@ from .services.exceptions import (
     SchoFeeServiceUnavailableError,
     SchoFeeValidationError,
 )
-from .services.pipeline import handle_admission_finance_hook, pipeline_service
+from .services.pipeline import (
+    check_and_handle_schofee_ineligibility,
+    handle_admission_finance_hook,
+    pipeline_service,
+)
 from .services.verhoeff import fix_or_generate_verhoeff_aadhaar, generate_verhoeff, validate_verhoeff
 
 logger = logging.getLogger(__name__)
@@ -1078,6 +1082,23 @@ class FinanceApplicationDetailView(APIView):
                 data["schofee_status"] = loan_details.get("status")
                 data["loan_application_code"] = loan_details.get("loanApplicationCode")
                 data["schofee_details"] = loan_details
+
+                # Check CIBIL < 700 or loan rejection and trigger WhatsApp fallback messages once
+                stu_info = loan_details.get("studentInfo") or {}
+                live_score = loan_details.get("creditScore") or stu_info.get("creditScore")
+                live_status = str(loan_details.get("status") or "").upper()
+                is_rejected = live_status in ("REJECTED", "DECLINED")
+                notified = check_and_handle_schofee_ineligibility(
+                    finance_app=finance_app,
+                    credit_score=live_score,
+                    rejected=is_rejected,
+                    reason="Loan application rejected by SchoFee." if is_rejected else None,
+                )
+                if notified:
+                    finance_app.refresh_from_db()
+                    data["status"] = finance_app.status
+                    data["rejection_reason"] = finance_app.rejection_reason
+                    data["rejection_notified_at"] = finance_app.rejection_notified_at
             except Exception as e:
                 logger.warning("Failed to fetch live SchoFee loan application for app #%s: %s", pk, e)
 
@@ -1823,6 +1844,22 @@ class FinanceLoan360DetailView(APIView):
 
         try:
             res = pipeline_service.client.get_loan_360_detail(finance_app.schofee_loan_app_id)
+
+            # Check CIBIL < 700 or lender rejection status in Loan 360
+            stu_detail = res.get("studentDetail") or {}
+            live_score = stu_detail.get("creditScore") or stu_detail.get("lastFetchedCreditScore")
+            loan_detail = res.get("loanDetail") or {}
+            curr_status_id = loan_detail.get("currentStatusId")
+            curr_status_text = str(loan_detail.get("currentStatus") or "")
+            is_rejected = (curr_status_id == 7) or ("reject" in curr_status_text.lower())
+
+            check_and_handle_schofee_ineligibility(
+                finance_app=finance_app,
+                credit_score=live_score,
+                rejected=is_rejected,
+                reason=f"Loan application status: {curr_status_text}" if is_rejected else None,
+            )
+
             return Response({"success": True, "data": res}, status=status.HTTP_200_OK)
         except SchoFeeAPIError as e:
             return _handle_schofee_error(e)
@@ -1902,8 +1939,27 @@ class FinanceOffersListView(APIView):
 
         try:
             res = pipeline_service.client.get_loan_offers(finance_app.schofee_loan_app_id)
-            eval_status = res.get("evaluationStatus")
-            if eval_status == "READY":
+            eval_status = str(res.get("evaluationStatus") or "").upper()
+            policy_status = str(res.get("policyEvaluationStatus") or "").upper()
+            offer_items = res.get("items") if res.get("items") is not None else res.get("offers")
+            rejection_reason = res.get("rejectionReason") or res.get("failureSummary")
+
+            is_rejected = (
+                policy_status == "REJECTED"
+                or eval_status in ("REJECTED", "FAILED")
+                or (eval_status == "READY" and isinstance(offer_items, list) and len(offer_items) == 0)
+            )
+
+            if is_rejected:
+                finance_app.evaluation_status = "REJECTED" if policy_status == "REJECTED" else (eval_status or "REJECTED")
+                finance_app.status = FinanceApplicationStatus.REJECTED
+                finance_app.save(update_fields=["evaluation_status", "status", "updated_at"])
+                check_and_handle_schofee_ineligibility(
+                    finance_app=finance_app,
+                    rejected=True,
+                    reason=rejection_reason or "No eligible SchoFee loan offers available.",
+                )
+            elif eval_status == "READY":
                 finance_app.evaluation_status = "READY"
                 finance_app.status = FinanceApplicationStatus.OFFERS_READY
                 finance_app.save(update_fields=["evaluation_status", "status", "updated_at"])

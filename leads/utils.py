@@ -219,6 +219,24 @@ class LeadService:
             else 'Insight Institute of Professional Studies'
         )
         student_name = f"{admission.first_name or ''} {admission.surname or ''}".strip() or 'Student'
+        admission_wa_components = [
+            {
+                "type": "body",
+                "parameters": [
+                    {"type": "text", "text": student_name},
+                    {"type": "text", "text": org_name},
+                    {"type": "text", "text": str(adm_code)},
+                ],
+            },
+            {
+                "type": "button",
+                "sub_type": "url",
+                "index": 0,
+                "parameters": [
+                    {"type": "text", "text": button_url_path}
+                ],
+            },
+        ]
         text_content = (
             f"Hello {student_name},\n\n"
             f"Thank you for filling the inquiry form with {org_name}. "
@@ -257,23 +275,7 @@ class LeadService:
                     to=admission.phone_student,
                     template_name="admission_process",
                     language_code="en",
-                    components=[
-                        {
-                            "type": "body",
-                            "parameters": [
-                                {"type": "text", "text": student_name},
-                                {"type": "text", "text": org_name},
-                            ],
-                        },
-                        {
-                            "type": "button",
-                            "sub_type": "url",
-                            "index": 0,
-                            "parameters": [
-                                {"type": "text", "text": button_url_path}
-                            ],
-                        },
-                    ],
+                    components=admission_wa_components,
                     fallback_body=text_content,
                 )
                 logger.info(f"Admission form WhatsApp sent to {admission.phone_student} for admission {adm_code}")
@@ -283,9 +285,7 @@ class LeadService:
         # ── Converted Lead Notifications (System & WhatsApp) ───────────────────
         try:
             from core.utils import notify_users_by_role
-            from chat.notifications import send_system_notification, send_whatsapp_text, send_whatsapp_with_fallback
-            from auth_user.models import User
-            from django.db.models import Q
+            from chat.notifications import send_system_notification, send_whatsapp_with_fallback
 
             course_display = getattr(lead, 'get_course_display', lambda: lead.course)() if hasattr(lead, 'get_course_display') else (lead.course or '')
             branch = admission.branch or getattr(lead, 'branch', None)
@@ -338,133 +338,26 @@ class LeadService:
                 except Exception as c_err:
                     logger.error(f"Failed notifying assigned counsellor {assigned_counsellor.id}: {c_err}")
 
-            # 3. WhatsApp Notification to Parent / Father
-            parent_phone = admission.phone_father or getattr(lead, 'phone_father', '')
-            if parent_phone and str(parent_phone).strip() and str(parent_phone).strip() != str(admission.phone_student).strip():
-                try:
-                    parent_text = (
-                        f"Hello,\n\n"
-                        f"Thank you for your interest in {org_name}. "
-                        f"We have received the inquiry for {student_name} for {course_display} (Admission Code: {adm_code}).\n\n"
-                        f"Please tap the link below to complete the admission form:\n\n"
-                        f"{admission_link}\n\n"
-                        f"Best Regards,\n{org_name}"
-                    )
-                    send_whatsapp_with_fallback(
-                        to=parent_phone,
-                        template_name="admission_process",
-                        language_code="en",
-                        components=[
-                            {
-                                "type": "body",
-                                "parameters": [
-                                    {"type": "text", "text": student_name},
-                                    {"type": "text", "text": org_name},
-                                ],
-                            },
-                            {
-                                "type": "button",
-                                "sub_type": "url",
-                                "index": 0,
-                                "parameters": [
-                                    {"type": "text", "text": button_url_path}
-                                ],
-                            },
-                        ],
-                        fallback_body=parent_text,
-                    )
-                    logger.info(f"Admission form WhatsApp sent to parent {parent_phone} for admission {adm_code}")
-                except Exception as p_err:
-                    logger.error(f"Failed to send WhatsApp to parent {parent_phone}: {p_err}")
-
-            # 4. WhatsApp Notification to Assigned Counsellor (using admission_process template)
+            # 3. WhatsApp Notification to Assigned Counsellor (New Lead Arrived)
+            # Note: `admission_process` template is sent ONLY to the student's phone above.
             if assigned_counsellor and getattr(assigned_counsellor, 'phone', None):
                 try:
                     counsellor_wa_text = (
-                        f"🔔 New Converted Lead Assigned!\n\n"
+                        f"🔔 New Lead Arrived & Assigned!\n\n"
                         f"Student: {student_name}\n"
                         f"Course: {course_display}\n"
                         f"Phone: {admission.phone_student or lead.phone_student}\n"
-                        f"Admission Code: {adm_code}\n\n"
+                        f"Admission ID: {adm_code}\n\n"
                         f"Please follow up with the student."
                     )
                     send_whatsapp_with_fallback(
                         to=assigned_counsellor.phone,
-                        template_name="admission_process",
-                        language_code="en",
-                        components=[
-                            {
-                                "type": "body",
-                                "parameters": [
-                                    {"type": "text", "text": student_name},
-                                    {"type": "text", "text": org_name},
-                                ],
-                            },
-                            {
-                                "type": "button",
-                                "sub_type": "url",
-                                "index": 0,
-                                "parameters": [
-                                    {"type": "text", "text": button_url_path}
-                                ],
-                            },
-                        ],
                         fallback_body=counsellor_wa_text,
                         user_id=str(assigned_counsellor.id),
                     )
-                    logger.info(f"Admission process WhatsApp sent to counsellor {assigned_counsellor.phone} for converted lead {lead.id}")
+                    logger.info(f"New lead WhatsApp sent to counsellor {assigned_counsellor.phone} for lead {lead.id}")
                 except Exception as wa_c_err:
                     logger.error(f"Failed to send WhatsApp to counsellor {assigned_counsellor.id}: {wa_c_err}")
-
-            # 5. WhatsApp Notification to Branch Manager(s) / Super Admin(s) (using admission_process template)
-            try:
-                staff_qs = User.objects.filter(
-                    is_active=True,
-                    role__in=['branch_manager', 'super_admin'],
-                ).exclude(phone='').exclude(phone__isnull=True)
-                if branch:
-                    staff_qs = staff_qs.filter(
-                        Q(branch=branch) |
-                        Q(organization=org, role='super_admin') |
-                        Q(is_superuser=True)
-                    )
-                admin_wa_text = (
-                    f"🔔 New Converted Lead (Inquiry)!\n\n"
-                    f"Student: {student_name}\n"
-                    f"Course: {course_display}\n"
-                    f"Admission Code: {adm_code}\n"
-                    f"Counsellor: {counsellor_name}\n\n"
-                    f"Lead #{lead.id} auto-converted to Admission."
-                )
-                for staff in staff_qs:
-                    if assigned_counsellor and staff.id == assigned_counsellor.id:
-                        continue
-                    send_whatsapp_with_fallback(
-                        to=staff.phone,
-                        template_name="admission_process",
-                        language_code="en",
-                        components=[
-                            {
-                                "type": "body",
-                                "parameters": [
-                                    {"type": "text", "text": student_name},
-                                    {"type": "text", "text": org_name},
-                                ],
-                            },
-                            {
-                                "type": "button",
-                                "sub_type": "url",
-                                "index": 0,
-                                "parameters": [
-                                    {"type": "text", "text": button_url_path}
-                                ],
-                            },
-                        ],
-                        fallback_body=admin_wa_text,
-                        user_id=str(staff.id),
-                    )
-            except Exception as wa_staff_err:
-                logger.error(f"Failed to send WhatsApp to branch staff for converted lead {lead.id}: {wa_staff_err}")
 
         except Exception as notif_e:
             logger.error(f"Error dispatching converted lead notifications for lead {lead.id}: {notif_e}")

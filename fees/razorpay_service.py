@@ -484,6 +484,17 @@ def send_admission_payment_notification(
             if not phones:
                 logger.info(f"[Razorpay] No WhatsApp phones for ADM {admission.id} — skipping WA.")
             else:
+                adm_code = (
+                    getattr(admission, 'admission_code', None)
+                    or getattr(admission, 'admission_number', None)
+                    or f"IIPS-{admission.id:06d}"
+                )
+                frontend_base = getattr(settings, 'FRONTEND_BASE_URL', 'http://127.0.0.1:5173').rstrip('/')
+                admission_form_link = f"{frontend_base}/insight/student/admission-form?id={adm_code}"
+                adm_receipt_template = getattr(
+                    settings, 'WHATSAPP_ADMISSION_RECEIPT_TEMPLATE', 'admission_payment_receipt'
+                )
+
                 wa_token_part = f"\n\n⚠️ *Important Notice:*\n{token_note}" if token_note else ""
                 wa_caption = (
                     f"✅ *Payment Receipt — Insight Institute*\n"
@@ -491,8 +502,11 @@ def send_admission_payment_notification(
                     f"Your payment of ₹{amount_paid:,.0f} has been received via Razorpay.\n"
                     f"Receipt No    : {receipt_number}\n"
                     f"Transaction ID: {rp_payment_id or 'N/A'}\n"
+                    f"Admission ID  : {adm_code}\n"
                     f"Date          : {receipt_date}\n\n"
-                    f"{enrollment_message}"
+                    f"{enrollment_message}\n\n"
+                    f"📋 Please complete your admission form and upload the required documents here:\n"
+                    f"{admission_form_link}"
                     f"{wa_token_part}\n\n"
                     f"— Insight Institute of Professional Studies"
                 )
@@ -526,16 +540,27 @@ def send_admission_payment_notification(
 
                 for phone in phones:
                     try:
-                        components = [{
-                            "type": "body",
-                            "parameters": [
-                                {"type": "text", "text": student_name},
-                                {"type": "text", "text": f"{float(amount_paid):,.2f}"},
-                                {"type": "text", "text": receipt_number},
-                                {"type": "text", "text": "Razorpay (Online)"},
-                                {"type": "text", "text": rp_payment_id or "N/A"},
-                            ]
-                        }]
+                        components = [
+                            {
+                                "type": "body",
+                                "parameters": [
+                                    {"type": "text", "text": student_name},
+                                    {"type": "text", "text": f"{float(amount_paid):,.2f}"},
+                                    {"type": "text", "text": receipt_number},
+                                    {"type": "text", "text": "Razorpay (Online)"},
+                                    {"type": "text", "text": rp_payment_id or "N/A"},
+                                    {"type": "text", "text": str(adm_code)},
+                                ],
+                            },
+                            {
+                                "type": "button",
+                                "sub_type": "url",
+                                "index": 0,
+                                "parameters": [
+                                    {"type": "text", "text": str(adm_code)},
+                                ],
+                            },
+                        ]
                         if pdf_public_url:
                             components.insert(0, {
                                 "type": "header",
@@ -550,7 +575,7 @@ def send_admission_payment_notification(
 
                         send_whatsapp_with_fallback(
                             to=phone,
-                            template_name="payment_reciept_" if pdf_public_url else None,
+                            template_name=adm_receipt_template if pdf_public_url else None,
                             language_code="en",
                             components=components if pdf_public_url else None,
                             fallback_body=wa_caption,
@@ -558,16 +583,6 @@ def send_admission_payment_notification(
                         logger.info(f"[Razorpay] ADM WhatsApp receipt sent to {phone}")
                     except Exception as wa_err:
                         logger.error(f"[Razorpay] ADM WhatsApp failed to {phone}: {wa_err}")
-
-                # Dispatch dedicated post-payment document + receipt reminder.
-                # This reuses the centralized logic in onboarding.notifications (includes PDF attachment
-                # if available + dynamic frontend link to /insight/student/admission-documents).
-                try:
-                    from onboarding.notifications import send_post_payment_document_reminder
-                    send_post_payment_document_reminder(admission)
-                    logger.info(f"[Razorpay] Post-payment document reminder dispatched for ADM {admission.id}")
-                except Exception as rem_err:
-                    logger.error(f"[Razorpay] Document reminder dispatch failed for ADM {admission.id}: {rem_err}")
 
         except Exception as wa_import_err:
             logger.error(f"[Razorpay] WhatsApp import failed: {wa_import_err}")

@@ -181,13 +181,6 @@ class AdmissionService:
                     send_payment_receipt(payment)
                     logger.info(f"Payment receipt dispatched for admission {admission.id}")
 
-                # Post-enrollment document reminder for cases using direct status update
-                try:
-                    from .notifications import send_post_payment_document_reminder
-                    send_post_payment_document_reminder(admission)
-                except Exception as rem_err:
-                    logger.warning(f"Document reminder failed in update_status for admission {admission.id}: {rem_err}")
-
                 logger.info(
                     f"Student enrolled — credentials created for admission {admission.id}"
                 )
@@ -349,7 +342,7 @@ class AdmissionService:
             except Exception as fee_err:
                 logger.error(f"Failed to update student fee status: {fee_err}")
 
-        # 7. Send payment receipt (Email + WhatsApp)
+        # 7. Send payment receipt (Email + WhatsApp — includes admission form & document upload link)
         if payment:
             try:
                 send_payment_receipt(payment)
@@ -357,18 +350,7 @@ class AdmissionService:
             except Exception as exc:
                 logger.error(f"Failed to dispatch payment receipt for admission {admission.id}: {exc}")
 
-        # 8. Post-enrollment document reminder (WhatsApp with receipt PDF + link to fill documents)
-        # This covers both Razorpay direct payments and WhatsApp Level-2 approval paths.
-        try:
-            from .notifications import send_post_payment_document_reminder
-            send_post_payment_document_reminder(admission)
-            logger.info(f"Post-payment document reminder dispatched for admission {admission.id}")
-        except Exception as doc_err:
-            logger.warning(
-                f"Document reminder failed after enrollment for admission {admission.id}: {doc_err}"
-            )
-
-        # 9. Mark approval notifications as read
+        # 8. Mark approval notifications as read
         try:
             from chat.notifications import mark_approval_notification_as_read
             mark_approval_notification_as_read(
