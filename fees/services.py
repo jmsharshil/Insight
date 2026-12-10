@@ -606,18 +606,23 @@ def send_payment_receipt(payment, force_regenerate=False, resend_notifications=T
                     except Exception:
                         pass
 
+                    import uuid as _uuid
                     direct_adm = getattr(payment, 'admission', None)
                     payment_note_lower = str(getattr(payment, 'note', '') or '').lower()
                     has_prior_adm_payment = False
+                    payment_pk = getattr(payment, 'pk', None)
+                    adm_pk = getattr(direct_adm, 'pk', None)
                     if (
                         direct_adm is not None
                         and getattr(payment, 'student_id', None) is not None
-                        and isinstance(getattr(direct_adm, 'pk', None), int)
+                        and isinstance(adm_pk, int)
+                        and isinstance(payment_pk, (_uuid.UUID, int, str))
                     ):
                         try:
-                            qs = Payment.objects.filter(admission=direct_adm, status='verified')
-                            if isinstance(getattr(payment, 'pk', None), int):
-                                qs = qs.exclude(pk=payment.pk)
+                            qs = Payment.objects.filter(
+                                admission_id=adm_pk,
+                                status='verified',
+                            ).exclude(pk=payment_pk)
                             has_prior_adm_payment = qs.exists()
                         except Exception:
                             has_prior_adm_payment = False
