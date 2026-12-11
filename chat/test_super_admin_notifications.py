@@ -146,10 +146,11 @@ class SuperAdminNotificationRestrictionTests(TestCase):
             # 7. Support
             ("support", {"type": "support_query_created", "query_id": "q1"}),
             (None, {"type": "support_query_reply", "query_id": "q1"}),
-            # 8. Sales event creation / changes by employee
+            # 8. Sales event creation / changes and sales attendance selfie approvals
             ("sales", {"type": "sales_event_created", "plan_id": "p1"}),
             ("sales", {"type": "sales_event_updated", "plan_id": "p1"}),
             ("sales", {"type": "sales_event_cancelled", "plan_id": "p1"}),
+            ("sales", {"approval_id": "sa1", "type": "sales_attendance_approval"}),
             # Authentication
             ("authentication", {"type": "login_otp"}),
             (None, {"type": "password_set"}),
@@ -163,7 +164,6 @@ class SuperAdminNotificationRestrictionTests(TestCase):
             ("fees", {"payment_id": "p1", "type": "payment_approval_pending"}),
             ("admission", {"admission_id": "a1", "step": "level_2_approval"}),
             ("leads", {"lead_id": "ld1", "type": "lead_reassigned"}),
-            ("sales", {"approval_id": "sa1", "type": "sales_attendance_approval"}),
             ("sales", {"plan_id": "p1", "type": "sales_plan_reminder"}),
             ("sales", {"odometer_reading_id": "o1", "type": "odometer_approved"}),
             ("leave", {"student_leave_id": "sl1", "step": "admin_approval"}),
@@ -463,13 +463,13 @@ class SuperAdminNotificationRestrictionTests(TestCase):
             1,
         )
 
-    # ── 6. Sales attendance approval blocked for super_admin, allowed for CMO ─
+    # ── 6. Sales attendance approval notifies both CMO and Super Admin ───────
 
     @patch("chat.notifications.threading.Thread", _SyncThread)
     @patch("leads.utils.send_sales_attendance_whatsapp_notification")
     @patch("chat.notifications.queue_whatsapp_text")
     @patch("chat.notifications._get_access_token", return_value=None)
-    def test_sales_attendance_approval_notifies_cmo_but_blocks_super_admin(
+    def test_sales_attendance_approval_notifies_cmo_and_super_admin_including_cmo_step2(
         self, _mock_token, mock_wa_text, mock_wa_sales_att
     ):
         from django.core.files.uploadedfile import SimpleUploadedFile
@@ -487,7 +487,7 @@ class SuperAdminNotificationRestrictionTests(TestCase):
         photo = SalesActivityPhoto.objects.create(
             activity=activity,
             photo=SimpleUploadedFile("selfie.jpg", b"fakejpg", content_type="image/jpeg"),
-            photo_type="start_selfie",
+            photo_type="end_selfie",
             latitude="19.076000",
             longitude="72.877700",
         )
@@ -495,26 +495,32 @@ class SuperAdminNotificationRestrictionTests(TestCase):
             user=self.sales_emp,
             activity=activity,
             photo=photo,
-            approval_type="check_in",
+            approval_type="check_out",
             date=date(2026, 12, 10),
             captured_at=timezone.now(),
         )
         send_sales_attendance_approval_requests(approval)
 
-        # CMO received WhatsApp + in-app; super_admin received NEITHER
+        # Both CMO and Super Admin receive Step 1 WhatsApp template + in-app notification
         wa_recipients = [call.args[1].id for call in mock_wa_sales_att.call_args_list]
         self.assertIn(self.cmo.id, wa_recipients)
-        self.assertNotIn(self.super_admin.id, wa_recipients)
+        self.assertIn(self.super_admin.id, wa_recipients)
         self.assertEqual(NotificationHistory.objects.filter(user=self.cmo).count(), 1)
-        self.assertEqual(NotificationHistory.objects.filter(user=self.super_admin).count(), 0)
+        self.assertEqual(NotificationHistory.objects.filter(user=self.super_admin).count(), 1)
 
-        # Step 2 CMO-approved alert to super_admin is also blocked
+        # Step 2: when CMO approves, Super Admin receives Step 2 WhatsApp template (is_step2=True) + in-app notification
+        mock_wa_sales_att.reset_mock()
         approval.cmo_approved_by = self.cmo
         send_sales_attendance_cmo_approved_to_super_admins(approval)
-        self.assertEqual(NotificationHistory.objects.filter(user=self.super_admin).count(), 0)
-        # Only CMO's fallback WhatsApp from step 1 (none for super_admin)
-        for call in mock_wa_text.call_args_list:
-            self.assertNotEqual(call.kwargs.get("to"), self.super_admin.phone)
+
+        step2_recipients = [call.args[1].id for call in mock_wa_sales_att.call_args_list]
+        self.assertIn(self.super_admin.id, step2_recipients)
+        self.assertIn(self.additional_sa.id, step2_recipients)
+        for call in mock_wa_sales_att.call_args_list:
+            self.assertTrue(call.kwargs.get("is_step2"))
+        self.assertEqual(NotificationHistory.objects.filter(user=self.super_admin).count(), 2)
+        # No duplicate plain-text WhatsApp sent alongside the template
+        mock_wa_text.assert_not_called()
 
     # ── 7. Onboarding Level 2 payment WhatsApp blocked for super_admin ───────
 

@@ -717,30 +717,34 @@ def notify_sales_event_change(*, plan=None, activity=None, action: str = 'create
 
 def send_sales_attendance_approval_requests(approval):
     """
-    Sends WhatsApp and in-app system notifications to eligible non-super_admin approvers (CMO).
-    Super Admin is restricted from sales attendance approval notifications across all channels.
+    Sends WhatsApp (template with Approve/Reject buttons) and in-app system notifications
+    to BOTH CMO and Super Admin when a salesperson submits a check-in or check-out selfie.
     """
-    from chat.notifications import is_super_admin_user, send_system_notification
-    approvers = [u for u in get_sales_attendance_approvers(approval.user) if not is_super_admin_user(u)]
+    from chat.notifications import send_system_notification
+    approvers = get_sales_attendance_approvers(approval.user)
     if not approvers:
-        logger.info("[SALES ATT] No non-super_admin approvers found for user %s", approval.user.id)
+        logger.warning("[SALES ATT] No CMO or Super Admin approvers found for user %s", approval.user.id)
         return
 
     applicant_name = getattr(approval.user, 'name', 'Sales Employee')
     approval_type_display = approval.get_approval_type_display()
 
     for approver in approvers:
-        # WhatsApp notification
+        # WhatsApp notification (template with Approve / Reject quick-reply buttons)
         send_sales_attendance_whatsapp_notification(approval, approver)
 
-        # In-app notification
-        
+        # In-app / FCM notification (skip_whatsapp=True to avoid duplicate plain-text WA)
         try:
             send_system_notification(
                 user_id=str(approver.id),
                 title=f"Sales Attendance Approval Request: {applicant_name}",
                 body=f"{applicant_name} submitted {approval_type_display} with selfie on {approval.date}. Please review and approve.",
-                metadata={"approval_id": str(approval.id), "type": "sales_attendance_approval"}
+                metadata={
+                    "approval_id": str(approval.id),
+                    "type": "sales_attendance_approval",
+                    "skip_whatsapp": True,
+                },
+                notification_type="sales",
             )
         except Exception as e:
             logger.error("[SALES ATT] In-app notification to %s failed: %s", approver.id, e)
@@ -749,13 +753,43 @@ def send_sales_attendance_approval_requests(approval):
 def send_sales_attendance_cmo_approved_to_super_admins(approval):
     """
     Called when CMO approves at Step 1.
-    Super Admin notifications for sales attendance approvals are restricted across all channels.
+    Sends WhatsApp template notification (with '(CMO Approved)' + Approve/Reject buttons,
+    which works even outside the 24h customer window) and an in-app notification to all
+    Super Admin(s) so they can complete final approval.
     """
-    logger.debug(
-        "[SALES ATT] Skipping CMO-approved notification to super_admin for approval %s (restricted).",
-        getattr(approval, 'id', None),
-    )
-    return
+    from chat.notifications import send_system_notification
+    super_admins = get_sales_attendance_super_admins(approval.user)
+    if not super_admins:
+        logger.warning("[SALES ATT] No Super Admin found for user %s to receive final approval", approval.user.id)
+        return
+
+    applicant_name = getattr(approval.user, 'name', 'Sales Employee')
+    approval_type_display = approval.get_approval_type_display()
+    cmo_name = getattr(approval.cmo_approved_by, 'name', None) or 'CMO'
+
+    for sa in super_admins:
+        # WhatsApp template notification with Approve/Reject buttons marked (CMO Approved)
+        try:
+            send_sales_attendance_whatsapp_notification(approval, sa, is_step2=True)
+        except Exception as e:
+            logger.error("[SALES ATT] WhatsApp Step 2 notification to Super Admin %s failed: %s", sa.id, e)
+
+        # In-app / FCM notification
+        try:
+            send_system_notification(
+                user_id=str(sa.id),
+                title=f"CMO Approved: Sales {approval_type_display} for {applicant_name}",
+                body=f"CMO {cmo_name} approved the {approval_type_display.lower()} request for {applicant_name} ({approval.date}). Your final approval is pending.",
+                metadata={
+                    "approval_id": str(approval.id),
+                    "type": "sales_attendance_approval",
+                    "step": "super_admin_final",
+                    "skip_whatsapp": True,
+                },
+                notification_type="sales",
+            )
+        except Exception as e:
+            logger.error("[SALES ATT] In-app Step 2 notification to Super Admin %s failed: %s", sa.id, e)
 
 
 def apply_sales_attendance_approval(approval, approver):

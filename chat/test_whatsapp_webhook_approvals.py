@@ -12,6 +12,7 @@ from auth_user.models import Organization
 from branch.models import Branch
 from chat.models import WhatsAppMessage
 from leave.models import LeaveApplication, StudentLeaveApplication
+from onboarding.models import Admission
 from reimbursements.models import Reimbursement
 from students.models import ParentLink, Student
 
@@ -220,13 +221,31 @@ class WhatsAppWebhookApprovalButtonsTests(TestCase):
             branch=self.branch,
             is_active=True,
         )
+        admission = Admission.objects.create(
+            first_name="Student",
+            surname="One",
+            email="student_wa@test.com",
+            branch=self.branch,
+            course="cseet",
+            dob=date(2005, 1, 1),
+            status="enrolled",
+            phone_student="9000000001",
+            tenth_percentage=90,
+            tenth_percentile=90,
+            twelfth_percentage=90,
+            twelfth_percentile=90,
+            attempt_year=2026,
+        )
         student = Student.objects.create(
             user=student_user,
             branch=self.branch,
+            admission=admission,
+            admission_number="ADM-WA-0001",
             first_name="Student",
-            last_name="One",
+            surname="One",
+            dob=date(2005, 1, 1),
             email="student_wa@test.com",
-            phone="9000000001",
+            phone_student="9000000001",
         )
         ParentLink.objects.create(parent=parent_user, student=student)
         student_leave = StudentLeaveApplication.objects.create(

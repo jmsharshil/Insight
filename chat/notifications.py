@@ -227,6 +227,8 @@ SUPER_ADMIN_ALLOWED_WHATSAPP_TEMPLATES = frozenset({
     'leave_applied_',
     'leave_status_update_',
     'leave_auto_deducted_',
+    # Sales attendance approval (check-in / check-out selfie)
+    'sales_attendance_approval_',
 })
 
 
@@ -277,8 +279,9 @@ def is_notification_allowed_for_super_admin(
     if resolved_type == 'authentication' or raw_type == 'authentication' or event_type in AUTH_EVENT_TYPES:
         return True
 
-    # Allowed WhatsApp templates (auth, reimbursement, employee leave)
-    if tmpl and tmpl in SUPER_ADMIN_ALLOWED_WHATSAPP_TEMPLATES:
+    # Allowed WhatsApp templates (auth, reimbursement, employee leave, sales attendance approval)
+    sales_att_tmpl = str(getattr(settings, 'WHATSAPP_SALES_ATTENDANCE_APPROVAL_TEMPLATE', 'sales_attendance_approval_') or '').strip()
+    if tmpl and (tmpl in SUPER_ADMIN_ALLOWED_WHATSAPP_TEMPLATES or (sales_att_tmpl and tmpl == sales_att_tmpl)):
         # Guard against student leave reusing leave_status_update_
         if 'student_leave_id' not in data:
             return True
@@ -343,8 +346,10 @@ def is_notification_allowed_for_super_admin(
     ):
         return True
 
-    # 8. Event creation and changes by employees in sales module
-    if event_type in SALES_EVENT_TYPES:
+    # 8. Event creation/changes and selfie attendance approvals in sales module
+    if event_type in SALES_EVENT_TYPES or event_type == 'sales_attendance_approval' or 'sales_attendance_id' in data:
+        return True
+    if 'approval_id' in data and resolved_type in {'sales', 'attendance', 'system'}:
         return True
 
     return False
@@ -424,8 +429,11 @@ def filter_notifications_for_user(qs, user):
         | Q(notification_type='support')
         | Q(data__type__startswith='support_')
         | Q(data__has_key='query_id')
-        # 8. Sales event creation & changes by employees
+        # 8. Sales event creation/changes & sales attendance selfie approvals
         | Q(data__type__in=list(SALES_EVENT_TYPES))
+        | Q(data__type='sales_attendance_approval')
+        | Q(data__has_key='approval_id')
+        | Q(data__has_key='sales_attendance_id')
     )
     return qs.filter(allowed_q)
 
