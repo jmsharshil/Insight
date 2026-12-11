@@ -432,4 +432,59 @@ class SalesAttendanceApprovalAPITests(TestCase):
         self.assertEqual(self.approval.rejection_reason, "Location not matching scheduled plan")
         self.assertFalse(EmployeeAttendanceRecord.objects.filter(user=self.sales_user, date=self.today).exists())
 
+    def test_no_duplicate_whatsapp_on_final_approval_and_event_reminders(self):
+        """
+        Regression test:
+        1. Super Admin final approval must send exactly 1 WhatsApp to the salesperson.
+        2. Sales daily plan reminder must send exactly 1 WhatsApp to the salesperson.
+        """
+        from leads.models import SalesDailyPlan
+        from leads.tasks import send_sales_plan_reminders
+
+        class _SyncThread:
+            def __init__(self, target=None, args=(), kwargs=None, daemon=None):
+                self._target = target
+                self._args = args
+                self._kwargs = kwargs or {}
+
+            def start(self):
+                if self._target:
+                    self._target(*self._args, **self._kwargs)
+
+        # 1. Final approval by Super Admin -> exactly 1 WhatsApp text to applicant
+        with (
+            patch("chat.notifications.threading.Thread", _SyncThread),
+            patch("chat.notifications._get_access_token", return_value=None),
+            patch("chat.notifications.queue_whatsapp_text") as mock_queue_wa,
+        ):
+            success, _ = apply_sales_attendance_approval(self.approval, self.sa_user)
+            self.assertTrue(success)
+            applicant_wa = [
+                c for c in mock_queue_wa.call_args_list
+                if c.kwargs.get("to") == self.sales_user.phone
+            ]
+            self.assertEqual(len(applicant_wa), 1)
+
+        # 2. Event reminder for today -> exactly 1 WhatsApp text to salesperson
+        SalesDailyPlan.objects.create(
+            user=self.sales_user,
+            plan_date=self.today,
+            type="meeting",
+            place="Test",
+            description="Tsr",
+        )
+        with (
+            patch("chat.notifications.threading.Thread", _SyncThread),
+            patch("chat.notifications._get_access_token", return_value=None),
+            patch("chat.notifications.queue_whatsapp_text") as mock_queue_wa,
+        ):
+            stats = send_sales_plan_reminders()
+            self.assertEqual(stats["today_reminders"], 1)
+            reminder_wa = [
+                c for c in mock_queue_wa.call_args_list
+                if c.kwargs.get("to") == self.sales_user.phone
+            ]
+            self.assertEqual(len(reminder_wa), 1)
+
+
 
