@@ -562,10 +562,10 @@ def _reportlab_receipt_pdf(context):
         try:
             from reportlab.lib.utils import ImageReader
             page_w, page_h = doc_obj.pagesize
-            max_box = 14.5 * cm
+            max_box = 20.8 * cm
             x = (page_w - max_box) / 2.0
             # Center large logo prominently behind the receipt body (below header, above footer)
-            y = (page_h * 0.57) - (max_box / 2.0)
+            y = (page_h * 0.56) - (max_box / 2.0)
             canvas_obj.saveState()
             canvas_obj.drawImage(
                 ImageReader(BytesIO(wm_bytes)),
