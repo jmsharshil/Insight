@@ -20,7 +20,7 @@ if sys.version_info < (3, 9):
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_RECEIPT_LOGO_URL = 'https://insightsinstitutes.blob.core.windows.net/media/insight.png'
+DEFAULT_RECEIPT_LOGO_URL = 'https://insightsinstitutes.blob.core.windows.net/media/IIPS_logo.png'
 _WATERMARK_LOGO_CACHE = {}
 
 
@@ -562,10 +562,10 @@ def _reportlab_receipt_pdf(context):
         try:
             from reportlab.lib.utils import ImageReader
             page_w, page_h = doc_obj.pagesize
-            max_box = 10.5 * cm
+            max_box = 14.5 * cm
             x = (page_w - max_box) / 2.0
-            # Center in the main receipt body area (slightly below the header)
-            y = (page_h - max_box) * 0.46
+            # Center large logo prominently behind the receipt body (below header, above footer)
+            y = (page_h * 0.57) - (max_box / 2.0)
             canvas_obj.saveState()
             canvas_obj.drawImage(
                 ImageReader(BytesIO(wm_bytes)),
