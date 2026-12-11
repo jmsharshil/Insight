@@ -1652,10 +1652,13 @@ class PaymentVerifyView(APIView):
                             note=bounce_reason or f'Cheque #{payment.cheque_number or payment.transaction_ref} bounced. Awaiting fresh payment.',
                             user=request.user,
                         )
+                        admission.payment_choice = None
                         admission.payment_screenshot = None
                         admission.transaction_id = ''
                         admission.payment_submitted_at = None
-                        admission.save(update_fields=['payment_screenshot', 'transaction_id', 'payment_submitted_at', 'updated_at'])
+                        admission.save(update_fields=[
+                            'payment_choice', 'payment_screenshot', 'transaction_id', 'payment_submitted_at', 'updated_at'
+                        ])
 
                 recipients = []
                 if payment.student:
@@ -1672,9 +1675,9 @@ class PaymentVerifyView(APIView):
                         )
                         reason_text = bounce_reason or 'Cheque was returned/bounced by the bank.'
                         send_email(
-                            to_email=recipients,
+                            to=recipients,
                             subject=f"Cheque Bounced - {payment.cheque_number or payment.receipt_number}",
-                            text_body=(
+                            text=(
                                 f"Dear {student_name},\n\n"
                                 f"Your cheque payment of ₹{payment.deposited_amount or payment.amount} "
                                 f"(Cheque No: {payment.cheque_number or 'N/A'}) has bounced.\n"
@@ -2052,6 +2055,18 @@ class PaymentReceiptRegenerateView(APIView):
             return Response(
                 {'success': False, 'message': 'Permission denied. Only Accountant or Super Admin can regenerate receipts.'},
                 status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if payment.status not in FINAL_APPROVED_PAYMENT_STATUSES:
+            return Response(
+                {
+                    'success': False,
+                    'message': (
+                        f"Cannot generate a fee receipt for payment with status '{payment.status}'. "
+                        "Receipts are only allowed for verified, approved, or credited payments."
+                    ),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
         try:

@@ -15,7 +15,7 @@ from .utils import (
 )
 from .models import (
     StudentFee, InstallmentPlan, InstallmentItem,
-    Payment, FeeStructure,
+    Payment, FeeStructure, FINAL_APPROVED_PAYMENT_STATUSES,
 )
 
 logger = logging.getLogger(__name__)
@@ -101,28 +101,50 @@ def create_student_fee(student, acting_user=None):
         is_paid=False,
     )
 
-    # Link existing Payment if admission already has a payment record
-    existing_payment = Payment.objects.filter(admission=admission).first()
-    if existing_payment:
-        existing_payment.student = student
-        existing_payment.student_fee = student_fee
-        if not existing_payment.installment_item:
-            existing_payment.installment_item = item
-        existing_payment.save(update_fields=['student', 'student_fee', 'installment_item', 'updated_at'])
+    # Link existing active (non-bounced, non-rejected) Payments for this admission.
+    # If final-approved payments already exist (e.g. Razorpay online verified), only link
+    # those so a stale unsubmitted approval_pending offline attempt is never linked alongside them.
+    active_payments = list(
+        Payment.objects.filter(admission=admission)
+        .exclude(status__in=('bounced', 'rejected'))
+        .order_by('created_at')
+    )
+    final_approved_payments = [
+        p for p in active_payments if p.status in FINAL_APPROVED_PAYMENT_STATUSES
+    ]
+    existing_payments = final_approved_payments if final_approved_payments else active_payments
+    if existing_payments:
+        has_final_approved = False
+        for existing_payment in existing_payments:
+            existing_payment.student = student
+            existing_payment.student_fee = student_fee
+            if not existing_payment.installment_item:
+                existing_payment.installment_item = item
+            existing_payment.save(update_fields=['student', 'student_fee', 'installment_item', 'updated_at'])
 
-        if existing_payment.status in ('verified', 'approved', 'credited'):
-            if plan.status == 'pending_approval':
-                plan.status = 'approved'
-                plan.approved_by = acting_user
-                plan.approved_at = timezone.now()
-                plan.save(update_fields=['status', 'approved_by', 'approved_at'])
-            payment_doc = getattr(existing_payment, 'payment_document', None)
-            has_doc = bool(payment_doc and getattr(payment_doc, 'name', None) and isinstance(payment_doc.name, str) and payment_doc.name.strip())
-            if not has_doc:
-                try:
-                    send_payment_receipt(existing_payment)
-                except Exception as e:
-                    logger.error(f"Receipt dispatch error: {e}")
+            if existing_payment.status in FINAL_APPROVED_PAYMENT_STATUSES:
+                has_final_approved = True
+
+        if has_final_approved and plan.status == 'pending_approval':
+            plan.status = 'approved'
+            plan.approved_by = acting_user
+            plan.approved_at = timezone.now()
+            plan.save(update_fields=['status', 'approved_by', 'approved_at'])
+
+        for existing_payment in existing_payments:
+            if existing_payment.status in FINAL_APPROVED_PAYMENT_STATUSES:
+                payment_doc = getattr(existing_payment, 'payment_document', None)
+                has_doc = bool(
+                    payment_doc
+                    and getattr(payment_doc, 'name', None)
+                    and isinstance(payment_doc.name, str)
+                    and payment_doc.name.strip()
+                )
+                if not has_doc:
+                    try:
+                        send_payment_receipt(existing_payment)
+                    except Exception as e:
+                        logger.error(f"Receipt dispatch error: {e}")
         return student_fee
 
     # Create Payment if admission has payment info or offline choice
@@ -328,6 +350,15 @@ def send_payment_receipt(payment, force_regenerate=False, resend_notifications=T
     resend_notifications=False will skip email/WhatsApp (useful for bulk regeneration).
     """
     if not payment:
+        return
+
+    # Never generate or dispatch a fee receipt for bounced, rejected, or unverified payments
+    payment_status = getattr(payment, 'status', None)
+    if isinstance(payment_status, str) and payment_status not in FINAL_APPROVED_PAYMENT_STATUSES:
+        logger.warning(
+            f"Skipping receipt generation for payment {getattr(payment, 'id', 'N/A')} "
+            f"because status is '{payment_status}' (must be in {FINAL_APPROVED_PAYMENT_STATUSES})."
+        )
         return
 
     # In-memory deduplication: prevent repeated sends within the same request lifecycle

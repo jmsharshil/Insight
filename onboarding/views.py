@@ -478,6 +478,11 @@ def _setup_payment_bank_and_notify(admission):
 
     if amount_to_pay > 0 and is_online_choice:
         try:
+            from .utils import cleanup_unsubmitted_offline_payments
+            cleanup_unsubmitted_offline_payments(admission)
+        except Exception as cleanup_err:
+            logger.warning(f"Failed cleaning stale offline payments for admission {admission.id}: {cleanup_err}")
+        try:
             # If no payment link exists yet, create one via Razorpay
             if not razorpay_link_url:
                 import time
@@ -1588,9 +1593,14 @@ class AdmissionApproveView(APIView):
                 'note': level1_note,
             })
 
-            # Synchronize linked Payment record to level_1_approved
+            # Synchronize active linked Payment record to level_1_approved (never touch bounced/rejected)
             from fees.models import Payment
-            payment = Payment.objects.filter(admission=admission).first()
+            payment = (
+                Payment.objects.filter(admission=admission)
+                .exclude(status__in=('bounced', 'rejected'))
+                .order_by('-created_at')
+                .first()
+            )
             if payment:
                 payment.status = 'level_1_approved'
                 payment.verified_by = acting_user
@@ -1955,7 +1965,9 @@ class AdmissionRejectView(APIView):
         )
 
         from fees.models import Payment
-        Payment.objects.filter(admission=admission).exclude(status__in=['verified', 'refunded']).update(
+        Payment.objects.filter(admission=admission).exclude(
+            status__in=['verified', 'approved', 'credited', 'bounced', 'refunded']
+        ).update(
             status='rejected',
             note=f"Admission rejected: {reason}",
         )

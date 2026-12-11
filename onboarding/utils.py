@@ -137,7 +137,7 @@ class AdmissionService:
         # are sent even if WhatsApp Level-2 approval uses update_status().
         from auth_user.models import User as AuthUser
         from django.utils import timezone
-        from fees.models import Payment
+        from fees.models import Payment, FINAL_APPROVED_PAYMENT_STATUSES
         from fees.services import send_payment_receipt
 
         student_user_exists = (
@@ -148,10 +148,24 @@ class AdmissionService:
             try:
                 AdmissionService._create_user_accounts(admission)
 
-                # Ensure Payment record exists and send receipt (fixes online payment receipt issue)
-                payment = Payment.objects.filter(admission=admission).first()
+                # Ensure active (non-bounced, non-rejected) Payment record exists and send receipt.
+                # Never mutate terminal failed payments (bounced cheques / rejected payments) into verified.
+                payment = (
+                    Payment.objects.filter(admission=admission)
+                    .exclude(status__in=('bounced', 'rejected'))
+                    .order_by('-created_at')
+                    .first()
+                )
                 if not payment:
-                    mapped_mode = 'online' if str(getattr(admission, 'payment_choice', '')).lower() in ('online', 'razorpay', 'upi', 'link') else 'cheque'
+                    pc = str(getattr(admission, 'payment_choice', '') or '').strip().lower()
+                    if getattr(admission, 'razorpay_payment_id', None) or pc in ('online', 'razorpay', 'upi', 'link'):
+                        mapped_mode = 'online'
+                    elif pc == 'cash':
+                        mapped_mode = 'cash'
+                    elif pc in ('cheque', 'check'):
+                        mapped_mode = 'cheque'
+                    else:
+                        mapped_mode = 'online'
                     payment = Payment.objects.create(
                         admission=admission,
                         amount=admission.payment_amount or admission.total_fees or 0,
@@ -166,7 +180,7 @@ class AdmissionService:
                         note='Auto-created on enrollment via WhatsApp/Status update.',
                     )
                 else:
-                    if payment.status not in ('verified', 'approved', 'credited'):
+                    if payment.status not in FINAL_APPROVED_PAYMENT_STATUSES:
                         payment.status = 'verified'
                         if not payment.verified_at:
                             payment.verified_at = timezone.now()
@@ -174,10 +188,15 @@ class AdmissionService:
                             payment.verified_by = user
                         payment.save(update_fields=['status', 'verified_at', 'verified_by', 'updated_at'])
 
-                # Only dispatch receipt if payment is already linked to a student and not yet generated.
+                # Only dispatch receipt if payment is final-approved, linked to a student, and not yet generated.
                 # Full enrollment pipelines (complete_admission_enrollment, PaymentVerifyView, Razorpay)
                 # dispatch the official receipt after creating and linking the Student profile.
-                if payment and getattr(payment, 'student_id', None) and not payment.payment_document:
+                if (
+                    payment
+                    and payment.status in FINAL_APPROVED_PAYMENT_STATUSES
+                    and getattr(payment, 'student_id', None)
+                    and not payment.payment_document
+                ):
                     send_payment_receipt(payment)
                     logger.info(f"Payment receipt dispatched for admission {admission.id}")
 
@@ -296,8 +315,8 @@ class AdmissionService:
             'note': note or 'Final enrollment approval completed.',
         })
 
-        # 5. Synchronize or create Payment record
-        from fees.models import Payment
+        # 5. Synchronize or create active Payment record (never mutate bounced/rejected attempts)
+        from fees.models import Payment, FINAL_APPROVED_PAYMENT_STATUSES
         from fees.services import send_payment_receipt
         from fees.utils import update_student_fee_status
 
@@ -305,7 +324,12 @@ class AdmissionService:
         if student and hasattr(student, 'student_fees'):
             student_fee = student.student_fees.first()
 
-        payment = Payment.objects.filter(admission=admission).first()
+        payment = (
+            Payment.objects.filter(admission=admission)
+            .exclude(status__in=('bounced', 'rejected'))
+            .order_by('-created_at')
+            .first()
+        )
         if payment:
             payment.status = 'verified'
             if student and not payment.student:
@@ -343,7 +367,7 @@ class AdmissionService:
                 logger.error(f"Failed to update student fee status: {fee_err}")
 
         # 7. Send payment receipt (Email + WhatsApp — includes admission form & document upload link)
-        if payment:
+        if payment and payment.status in FINAL_APPROVED_PAYMENT_STATUSES:
             try:
                 send_payment_receipt(payment)
                 logger.info(f"Payment receipt dispatched for admission {admission.id}")
@@ -825,10 +849,15 @@ def sync_admission_payment(admission, request=None, force=False, new_payment=Fal
         admission=admission, status__in=('bounced', 'rejected')
     ).exists()
 
-    # Do not create a manual approval_pending Payment when retrying via Online/Razorpay
-    # after a bounced/rejected payment — Razorpay webhook/sync creates the verified Payment.
-    if mapped_mode == 'online' and has_failed_prior and not force:
-        return None
+    # After a bounced/rejected payment, do NOT auto-create a fresh approval_pending
+    # Payment from payment_choice alone (e.g. a form PATCH or setup before uploading proof
+    # or switching to Online). Only create a new retry Payment when proof/transaction
+    # details are actually submitted or force=True (and never for online retries without force).
+    if has_failed_prior and not force:
+        if mapped_mode == 'online':
+            return None
+        if not (admission.payment_screenshot or admission.transaction_id):
+            return None
 
     # Find an active (non-bounced, non-rejected) Payment so failed attempts remain preserved in history
     payment = (
@@ -898,11 +927,19 @@ def sync_admission_payment(admission, request=None, force=False, new_payment=Fal
 
     latest_hist = (admission.payment_history or [])[-1] if admission.payment_history else None
     same_active_receipt = bool(
-        payment
-        and payment.receipt_number
-        and latest_hist
-        and latest_hist.get('receipt_number') == payment.receipt_number
+        latest_hist
         and latest_hist.get('status') not in ('bounced', 'rejected', 'verified', 'approved', 'credited')
+        and (
+            (
+                payment
+                and payment.receipt_number
+                and latest_hist.get('receipt_number') == payment.receipt_number
+            )
+            or (
+                latest_hist.get('event') == 'offline_payment_selected'
+                and not latest_hist.get('receipt_number')
+            )
+        )
     )
 
     if has_proof_or_offline and (
@@ -972,6 +1009,79 @@ def sync_admission_payment(admission, request=None, force=False, new_payment=Fal
             logger.error(f"Failed to dispatch Level 1 system notification for admission {admission.id}: {exc}")
 
     return payment
+
+
+def cleanup_unsubmitted_offline_payments(admission):
+    """Remove stale unsubmitted approval_pending offline (cash/cheque) payments
+    that have no proof, no transaction ref, and were never collected/deposited —
+    for example when a student switches from cash/cheque to online/Razorpay payment.
+    """
+    if not admission:
+        return 0
+
+    from django.db.models import Q
+    from fees.models import Payment
+
+    stale_qs = Payment.objects.filter(
+        admission=admission,
+        status='approval_pending',
+        payment_mode__in=('cash', 'cheque'),
+        collected_at__isnull=True,
+        deposited_at__isnull=True,
+    ).filter(
+        Q(payment_proof='') | Q(payment_proof__isnull=True),
+        Q(transaction_ref='') | Q(transaction_ref__isnull=True),
+    )
+    stale_receipts = set(stale_qs.values_list('receipt_number', flat=True))
+    deleted_count, _ = stale_qs.delete()
+
+    has_active_offline = Payment.objects.filter(
+        admission=admission,
+        payment_mode__in=('cash', 'cheque'),
+    ).exclude(status__in=('bounced', 'rejected')).exists()
+
+    history = list(admission.payment_history or [])
+    cleaned_history = [
+        entry for entry in history
+        if not (
+            entry.get('status') in ('approval_pending', 'payment_pending')
+            and entry.get('event') in ('payment_submitted', 'offline_payment_selected', 'payment_approval_pending')
+            and (
+                (entry.get('receipt_number') and entry.get('receipt_number') in stale_receipts)
+                or (
+                    not has_active_offline
+                    and (entry.get('payment_choice') or '').lower() in ('cash', 'cheque', 'check')
+                    and not entry.get('payment_proof')
+                    and not entry.get('payment_screenshot')
+                    and not entry.get('transaction_id')
+                )
+            )
+        )
+    ]
+    update_fields = []
+    if len(cleaned_history) != len(history):
+        admission.payment_history = cleaned_history
+        update_fields.append('payment_history')
+
+    if (
+        deleted_count
+        and admission.status == 'approval_pending'
+        and not Payment.objects.filter(admission=admission)
+        .exclude(status__in=('bounced', 'rejected'))
+        .exists()
+    ):
+        admission.status = 'payment_pending'
+        admission.payment_submitted_at = None
+        update_fields.extend(['status', 'payment_submitted_at'])
+
+    if update_fields:
+        admission.save(update_fields=update_fields + ['updated_at'])
+
+    if deleted_count:
+        logger.info(
+            f"Cleaned up {deleted_count} stale unsubmitted offline payment(s) for admission #{admission.id}"
+        )
+    return deleted_count
 
 
 complete_admission_enrollment = AdmissionService.complete_enrollment
