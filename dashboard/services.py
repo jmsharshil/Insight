@@ -111,13 +111,16 @@ def get_role_dashboard(user):
     thirty_days_ago = now - timedelta(days=30)
 
     # Common data with optimized queries
+    from chat.notifications import filter_notifications_for_user
+    user_notifs_qs = filter_notifications_for_user(
+        NotificationHistory.objects.filter(user=user),
+        user,
+    )
     common_data = {
         'current_date': today.isoformat(),
-        'unread_notifications': NotificationHistory.objects.filter(
-            user=user, is_read=False
-        ).count(),
+        'unread_notifications': user_notifs_qs.filter(is_read=False).count(),
         'recent_notifications': list(
-            NotificationHistory.objects.filter(user=user)
+            user_notifs_qs
             .order_by('-created_at')[:5]
             .values('id', 'title', 'body', 'is_read', 'created_at')
         ),
@@ -1098,8 +1101,12 @@ def _get_enrollment_by_course(bq):
 
 def _get_recent_activities(user, limit=10):
     """Recent activities from audit or notifications."""
+    from chat.notifications import filter_notifications_for_user
     return list(
-        NotificationHistory.objects.filter(user=user)
+        filter_notifications_for_user(
+            NotificationHistory.objects.filter(user=user),
+            user,
+        )
         .order_by('-created_at')[:limit]
         .values('title', 'body', 'created_at')
     )

@@ -394,25 +394,10 @@ def handle_reimbursement_whatsapp_approval(sender_wa_id, payload_str, text_str="
         )
         return True
 
-    # Resolve approver user by sender phone number.
+    # Resolve approver user by sender phone number (handles '+91...', '91...', '0...', spaces/hyphens).
     User = get_user_model()
-    phone_clean = str(sender_wa_id or '').strip()
-    if phone_clean.startswith('+'):
-        phone_clean = phone_clean[1:]
-    phone_10 = phone_clean[2:] if (phone_clean.startswith('91') and len(phone_clean) == 12) else phone_clean
-
-    phone_filter = (
-        Q(phone=sender_wa_id) |
-        Q(phone=phone_clean) |
-        Q(phone=phone_10) |
-        Q(phone=f'+91{phone_10}') |
-        Q(phone=f'91{phone_10}') |
-        Q(phone=f'+{phone_clean}')
-    )
-    if len(phone_10) == 10:
-        phone_filter |= Q(phone__endswith=phone_10)
-
-    candidates = list(User.objects.filter(phone_filter, is_active=True))
+    from core.utils import find_users_by_wa_phone
+    candidates = find_users_by_wa_phone(sender_wa_id, active_only=True)
 
     if not candidates:
         logger.warning("[WA REIMB] No active user found for sender_wa_id=%s", sender_wa_id)
@@ -649,16 +634,8 @@ def handle_reimbursement_whatsapp_approval(sender_wa_id, payload_str, text_str="
 
             send_whatsapp_text(
                 to=sender_wa_id,
-                body=f"✅ You (Accountant) have APPROVED the reimbursement claim '{reimb.title}' (₹{reimb.amount}) for {applicant_name}. It is now pending final Super Admin approval."
+                body=f"✅ You (Accountant) have APPROVED the reimbursement claim '{reimb.title}' (₹{reimb.amount}) for {applicant_name}. It is now pending final approval from Super Admin."
             )
-
-            # Notify Super Admin(s) with update template (includes proof URL)
-            try:
-                for sa in User.objects.filter(is_active=True):
-                    if is_super_admin_user(sa) and sa.id != approver.id:
-                        send_reimbursement_update_whatsapp_notification(reimb, sa)
-            except Exception as e:
-                logger.error("[WA REIMB] Failed notifying Super Admin of accountant approval: %s", e)
 
             try:
                 send_system_notification(

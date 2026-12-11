@@ -1124,7 +1124,8 @@ class NotificationHistorySerializer(serializers.ModelSerializer):
         fields = ['id', 'title', 'body', 'data', 'notification_type', 'route', 'is_read', 'created_at']
 
     def get_route(self, obj):
-        if isinstance(obj.data, dict):
-            # Fallback to the 'type' field or empty string if 'route' is missing/null
-            return obj.data.get('route') or obj.data.get('type') or ""
-        return ""
+        from chat.notifications import resolve_notification_route
+        return resolve_notification_route(
+            notification_type=getattr(obj, 'notification_type', None),
+            data=obj.data if isinstance(obj.data, dict) else {},
+        )

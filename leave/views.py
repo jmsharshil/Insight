@@ -1228,11 +1228,13 @@ class PublicHolidayListCreateView(APIView):
             # Attendance & non-disbursed payslip sync is handled automatically
             # by the post_save signal (fix_attendance_on_holiday_save).
 
-            # Notify all active users in the organization
+            # Notify all active non-super_admin users in the organization
             from django.contrib.auth import get_user_model
             from chat.notifications import send_system_notification
             User = get_user_model()
-            users_qs = User.objects.filter(is_active=True)
+            users_qs = User.objects.filter(is_active=True).exclude(
+                get_role_filter_q(['super_admin'])
+            ).exclude(is_superuser=True)
             if organization:
                 users_qs = users_qs.filter(organization=organization)
             
@@ -1494,7 +1496,9 @@ class PublicHolidayExcelUploadView(APIView):
                 from django.contrib.auth import get_user_model
                 from chat.notifications import send_system_notification
                 User = get_user_model()
-                users_qs = User.objects.filter(is_active=True)
+                users_qs = User.objects.filter(is_active=True).exclude(
+                    get_role_filter_q(['super_admin'])
+                ).exclude(is_superuser=True)
                 if organization:
                     users_qs = users_qs.filter(organization=organization)
                 
@@ -1876,10 +1880,10 @@ class StudentLeaveListCreateView(APIView):
                     from django.contrib.auth import get_user_model
                     User = get_user_model()
                     admin_qs = User.objects.filter(
-                        get_role_filter_q(STUDENT_LEAVE_ADMIN_ROLES),
+                        get_role_filter_q([r for r in STUDENT_LEAVE_ADMIN_ROLES if r != 'super_admin']),
                         is_active=True,
                         organization=org
-                    )
+                    ).exclude(get_role_filter_q(['super_admin'])).exclude(is_superuser=True)
                     if bid:
                         admin_qs = admin_qs.filter(
                             models.Q(branch_id=bid) | models.Q(branch_id__isnull=True)
@@ -1996,9 +2000,9 @@ class StudentLeaveApproveView(APIView):
             org = getattr(getattr(app.student, 'branch', None), 'organization', None)
             bid = getattr(app.student, 'branch_id', None)
             admin_qs = User.objects.filter(
-                get_role_filter_q(STUDENT_LEAVE_ADMIN_ROLES),
+                get_role_filter_q([r for r in STUDENT_LEAVE_ADMIN_ROLES if r != 'super_admin']),
                 is_active=True
-            )
+            ).exclude(get_role_filter_q(['super_admin'])).exclude(is_superuser=True)
             if org:
                 admin_qs = admin_qs.filter(organization=org)
             if bid:

@@ -262,13 +262,13 @@ def send_payment_verification_whatsapp(admission, level: int = 1, approver_user=
     """
     Sends WhatsApp payment verification notification using 'payment_approve_reject' template.
       - level 1: Sent to Level 1 approvers (Accountant, Branch Manager, Admin Executive)
-      - level 2: Sent to Super Admins (for final enrollment approval)
+      - level 2: Restricted for Super Admins (no notification dispatched).
     """
-    from chat.notifications import send_whatsapp_template
+    from chat.notifications import is_super_admin_user, send_whatsapp_template
     from auth_user.models import User
 
     if approver_user:
-        recipients = [approver_user]
+        recipients = [] if is_super_admin_user(approver_user) else [approver_user]
     else:
         if level == 1:
             from django.db.models import Q
@@ -282,41 +282,36 @@ def send_payment_verification_whatsapp(admission, level: int = 1, approver_user=
             recipients = []
             if getattr(admission, 'branch', None):
                 branch_qs = qs.filter(branch=admission.branch)
-                branch_users = [u for u in branch_qs if getattr(u, 'phone', None) and str(u.phone).strip()]
+                branch_users = [u for u in branch_qs if getattr(u, 'phone', None) and str(u.phone).strip() and not is_super_admin_user(u)]
                 if branch_users:
                     accts = [u for u in branch_users if u.role == 'accountant' or ('accountant' in (getattr(u, 'additional_roles', None) or []))]
                     recipients = accts if accts else branch_users
                 elif getattr(admission.branch, 'organization', None):
                     org_qs = qs.filter(branch__organization=admission.branch.organization)
-                    org_users = [u for u in org_qs if getattr(u, 'phone', None) and str(u.phone).strip()]
+                    org_users = [u for u in org_qs if getattr(u, 'phone', None) and str(u.phone).strip() and not is_super_admin_user(u)]
                     accts = [u for u in org_users if u.role == 'accountant' or ('accountant' in (getattr(u, 'additional_roles', None) or []))]
                     recipients = accts if accts else org_users
 
             if not recipients:
-                all_users = [u for u in qs if getattr(u, 'phone', None) and str(u.phone).strip()]
+                all_users = [u for u in qs if getattr(u, 'phone', None) and str(u.phone).strip() and not is_super_admin_user(u)]
                 accts = [u for u in all_users if u.role == 'accountant' or ('accountant' in (getattr(u, 'additional_roles', None) or []))]
                 recipients = accts if accts else all_users
-
-            # If level 1 has no active staff with phone in LEVEL1_APPROVER_ROLES, fallback to super_admin
-            if not recipients:
-                logger.warning(
-                    "[WA ADMISSION] No Level 1 approver found with phone number for admission %s. Falling back to super_admin.",
-                    admission.id
-                )
-                recipients = [u for u in base_qs.filter(role='super_admin') if getattr(u, 'phone', None) and str(u.phone).strip()]
         else:
-            from django.db.models import Q
-            base_qs = User.objects.filter(role='super_admin', is_active=True).exclude(phone='').exclude(phone__isnull=True)
-            if getattr(admission, 'branch', None) and getattr(admission.branch, 'organization', None):
-                scoped_qs = base_qs.filter(Q(branch__organization=admission.branch.organization) | Q(organization=admission.branch.organization))
-                scoped_users = [u for u in scoped_qs if getattr(u, 'phone', None) and str(u.phone).strip()]
-                recipients = scoped_users if scoped_users else [u for u in base_qs if getattr(u, 'phone', None) and str(u.phone).strip()]
-            else:
-                recipients = [u for u in base_qs if getattr(u, 'phone', None) and str(u.phone).strip()]
+            # Level 2 payment verification targets super_admin, which is restricted across all channels
+            logger.debug(
+                "[WA ADMISSION] Skipping Level 2 payment_approve_reject WhatsApp to super_admin for admission %s (restricted).",
+                getattr(admission, 'id', None),
+            )
+            return
+
+    if not recipients:
+        return
 
     components, fallback_body = build_payment_approve_reject_components(admission)
 
     for user in recipients:
+        if is_super_admin_user(user):
+            continue
         phone = getattr(user, 'phone', None)
         if not phone:
             continue
@@ -327,6 +322,7 @@ def send_payment_verification_whatsapp(admission, level: int = 1, approver_user=
                 language_code="en",
                 components=components,
                 user_id=str(user.id),
+                notification_type='admission',
             )
             logger.info(
                 "[WA ADMISSION] Sent payment_approve_reject (Level %s) to %s (%s) for admission %s",
@@ -425,21 +421,9 @@ def handle_admission_payment_whatsapp_approval(sender_wa_id: str, payload_str: s
     from onboarding.utils import AdmissionService
     from chat.notifications import send_whatsapp_text
 
-    # 1. Resolve approver user by phone number
-    phone_clean = str(sender_wa_id or '').strip()
-    if phone_clean.startswith('+'):
-        phone_clean = phone_clean[1:]
-    phone_10 = phone_clean[2:] if (phone_clean.startswith('91') and len(phone_clean) == 12) else phone_clean
-
-    candidates = list(User.objects.filter(
-        Q(phone=sender_wa_id) |
-        Q(phone=phone_clean) |
-        Q(phone=phone_10) |
-        Q(phone=f'+91{phone_10}') |
-        Q(phone=f'91{phone_10}') |
-        Q(phone=f'+{phone_clean}'),
-        is_active=True
-    ))
+    # 1. Resolve approver user by phone number (handles '+91...', '91...', '0...', spaces/hyphens)
+    from core.utils import find_users_by_wa_phone
+    candidates = find_users_by_wa_phone(sender_wa_id, active_only=True)
 
     if not candidates:
         logger.warning("[WA ADMISSION] No active user found for sender_wa_id=%s", sender_wa_id)

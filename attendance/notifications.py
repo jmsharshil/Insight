@@ -286,26 +286,76 @@ def notify_attendance_correction(student, date, new_status):
     )
 
 
+def _get_super_admin_recipients(organization=None, exclude_user_id=None):
+    """Resolve active super_admin recipients scoped by organization."""
+    from django.contrib.auth import get_user_model
+    from django.db.models import Q
+    from core.utils import get_role_filter_q
+
+    User = get_user_model()
+    qs = User.objects.filter(get_role_filter_q(['super_admin']), is_active=True)
+    if organization is not None:
+        qs = qs.filter(Q(organization=organization) | Q(organization__isnull=True))
+    if exclude_user_id is not None:
+        qs = qs.exclude(id=exclude_user_id)
+    return list(qs.distinct())
+
+
 def notify_employee_attendance_marked(emp_user, date, status_val):
     """
     Notify staff member when their attendance is marked by admin.
-    (No check-in/check-out event notifications for staff per user request.)
+    For faculty members, also notify super_admin users.
+    (No check-in/check-out event notifications for non-faculty staff per user request.)
     """
     if not emp_user:
         return
 
     status_display = status_val.replace('_', ' ').title()
+    is_faculty = getattr(emp_user, 'role', None) == 'faculty'
+    emp_metadata = {'module': 'attendance', 'date': str(date), 'status': status_val}
+    if is_faculty:
+        emp_metadata['type'] = 'faculty_attendance'
+        emp_metadata['faculty_id'] = str(emp_user.id)
+
     send_system_notification(
         user_id=str(emp_user.id),
         title='Attendance Marked',
         body=f"Your attendance for {date.strftime('%d %b %Y')} has been marked as {status_display}.",
-        metadata={'module': 'attendance', 'date': str(date), 'status': status_val}
+        metadata=emp_metadata,
+        notification_type='attendance',
     )
+
+    if is_faculty:
+        faculty_name = (
+            getattr(emp_user, 'name', None)
+            or getattr(emp_user, 'username', None)
+            or getattr(emp_user, 'email', None)
+            or str(emp_user)
+        )
+        org = getattr(emp_user, 'organization', None) or getattr(getattr(emp_user, 'branch', None), 'organization', None)
+        admin_metadata = {
+            'module': 'attendance',
+            'type': 'faculty_attendance',
+            'faculty_id': str(emp_user.id),
+            'faculty_name': faculty_name,
+            'date': str(date),
+            'status': status_val,
+            'route': '/attendance/faculty',
+        }
+        for sa in _get_super_admin_recipients(organization=org, exclude_user_id=emp_user.id):
+            send_system_notification(
+                user_id=str(sa.id),
+                title=f'Faculty Attendance: {faculty_name}',
+                body=f"{faculty_name}'s attendance for {date.strftime('%d %b %Y')} was marked as {status_display}.",
+                metadata=admin_metadata,
+                route='/attendance/faculty',
+                notification_type='attendance',
+            )
 
 
 def notify_faculty_checkin(faculty_user, scan_type, scan_time, is_late=False, late_minutes=0):
     """
-    Notify faculty member on their own check-in / check-out event.
+    Notify faculty member AND super_admin users on faculty check-in / check-out event.
     """
     if not faculty_user:
         return
@@ -321,18 +371,47 @@ def notify_faculty_checkin(faculty_user, scan_type, scan_time, is_late=False, la
     else:
         status_label = 'Checked Out'
 
+    faculty_name = (
+        getattr(faculty_user, 'name', None)
+        or getattr(faculty_user, 'username', None)
+        or getattr(faculty_user, 'email', None)
+        or str(faculty_user)
+    )
+    event_type = 'faculty_checkin' if scan_type == 'check_in' else 'faculty_checkout'
+
+    base_metadata = {
+        'module': 'attendance',
+        'type': event_type,
+        'faculty_id': str(faculty_user.id),
+        'faculty_name': faculty_name,
+        'scan_type': scan_type,
+        'status': status_label,
+        'is_late': is_late,
+        'late_minutes': late_minutes,
+    }
+
     send_system_notification(
         user_id=str(faculty_user.id),
         title=f'Attendance: {action.title()}',
         body=f"You have {action} at {time_str}. Status: {status_label}.",
-        metadata={
-            'module': 'attendance',
-            'scan_type': scan_type,
-            'status': status_label,
-            'is_late': is_late,
-            'late_minutes': late_minutes,
-        }
+        metadata=base_metadata,
+        notification_type='attendance',
     )
+
+    org = getattr(faculty_user, 'organization', None) or getattr(getattr(faculty_user, 'branch', None), 'organization', None)
+    admin_metadata = {
+        **base_metadata,
+        'route': '/attendance/faculty',
+    }
+    for sa in _get_super_admin_recipients(organization=org, exclude_user_id=faculty_user.id):
+        send_system_notification(
+            user_id=str(sa.id),
+            title=f'Faculty Attendance: {faculty_name} ({action.title()})',
+            body=f"{faculty_name} {action} at {time_str}. Status: {status_label}.",
+            metadata=admin_metadata,
+            route='/attendance/faculty',
+            notification_type='attendance',
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -382,12 +461,19 @@ def _send_inapp_and_fcm_only(
     """
     import threading
     from auth_user.models import NotificationHistory
-    from chat.notifications import send_fcm_notification
+    from chat.notifications import send_fcm_notification, should_block_super_admin_notification
 
     data_payload = dict(metadata or {})
     if route:
         data_payload['route'] = route
     data_payload['skip_whatsapp'] = True
+
+    if should_block_super_admin_notification(
+        user=user,
+        notification_type=notification_type,
+        data=data_payload,
+    ):
+        return
 
     NotificationHistory.objects.create(
         user=user,

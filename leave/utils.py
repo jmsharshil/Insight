@@ -310,8 +310,28 @@ def parse_student_leave_payload(payload_str, text_str=""):
     s = str(payload_str or "").strip()
     t = str(text_str or "").strip().lower()
 
-    # Do not intercept employee leave payloads
-    if s.startswith("emp_") or s.startswith("approve_emp_") or s.startswith("reject_emp_") or "emp_leave" in s:
+    # Do not intercept employee leave, reimbursement, sales attendance, or admission payment payloads
+    combined_lower = f"{s} {t}".lower()
+    if any(
+        guard in combined_lower
+        for guard in (
+            "emp_",
+            "approve_emp_",
+            "reject_emp_",
+            "emp_leave",
+            "employee_leave",
+            "reimb_",
+            "reimbursement",
+            "sales_att",
+            "sales_attendance",
+            "adm_pay_",
+            "admission_pay",
+            "payment_approve",
+            "payment_reject",
+            "pay_approve",
+            "pay_reject",
+        )
+    ):
         return None, None
 
     action = None
@@ -379,26 +399,28 @@ def handle_student_leave_whatsapp_approval(sender_wa_id, payload_str, text_str="
     from django.db.models import Q
     from django.conf import settings
 
-    User = get_user_model()
-    phone_clean = str(sender_wa_id or '').strip()
-    if phone_clean.startswith('91') and len(phone_clean) == 12:
-        phone_clean = phone_clean[2:]
+    from core.utils import find_users_by_wa_phone, normalize_wa_phone
 
-    # Resolve parent user by sender_wa_id
-    parent_user = User.objects.filter(
-        Q(phone=sender_wa_id) |
-        Q(phone=phone_clean) |
-        Q(phone=f'+91{phone_clean}') |
-        Q(phone=f'+{sender_wa_id}')
-    ).first()
+    User = get_user_model()
+    sender_digits, phone_clean = normalize_wa_phone(sender_wa_id)
+
+    # Resolve parent user(s) by sender_wa_id (handles '+91...', '91...', '0...', spaces/hyphens)
+    matched_users = find_users_by_wa_phone(sender_wa_id, active_only=False)
+    parent_user = next(
+        (u for u in matched_users if getattr(u, 'is_active', False) and getattr(u, 'role', '') in ('parent', 'parents')),
+        None,
+    ) or next(
+        (u for u in matched_users if getattr(u, 'is_active', False)),
+        None,
+    ) or (matched_users[0] if matched_users else None)
 
     # If leave_id is not specified in payload but action is approve/reject, try finding single pending leave for this parent
-    if not leave_id and parent_user:
+    if not leave_id and matched_users:
         pending = StudentLeaveApplication.objects.filter(
-            student__parent_links__parent=parent_user,
+            student__parent_links__parent__in=matched_users,
             status='pending',
             parent_consulted=False
-        ).order_by('-created_at')
+        ).distinct().order_by('-created_at')
         if pending.count() == 1:
             leave_id = str(pending.first().id)
 
@@ -432,16 +454,23 @@ def handle_student_leave_whatsapp_approval(sender_wa_id, payload_str, text_str="
 
     # Validate parent authorization
     is_parent = False
-    if parent_user:
-        is_parent = ParentLink.objects.filter(parent=parent_user, student=app.student).exists()
+    if matched_users:
+        matched_link = ParentLink.objects.filter(
+            parent__in=matched_users, student=app.student
+        ).select_related('parent').first()
+        if matched_link:
+            is_parent = True
+            parent_user = matched_link.parent
 
     if not is_parent:
         parent_links = ParentLink.objects.filter(student=app.student).select_related('parent')
         for pl in parent_links:
             p = pl.parent
             if p and p.phone:
-                p_phone = str(p.phone).replace('+', '').strip()
-                if p_phone.endswith(phone_clean) or phone_clean.endswith(p_phone):
+                p_digits, p_10 = normalize_wa_phone(p.phone)
+                if (p_digits and p_digits == sender_digits) or (
+                    len(phone_clean) == 10 and p_10 == phone_clean
+                ):
                     is_parent = True
                     parent_user = p
                     break
@@ -513,7 +542,10 @@ def handle_student_leave_whatsapp_approval(sender_wa_id, payload_str, text_str="
             from core.utils import get_role_filter_q
             org = getattr(getattr(app.student, 'branch', None), 'organization', None)
             bid = getattr(app.student, 'branch_id', None)
-            admin_qs = User.objects.filter(get_role_filter_q(STUDENT_LEAVE_ADMIN_ROLES), is_active=True)
+            admin_qs = User.objects.filter(
+                get_role_filter_q([r for r in STUDENT_LEAVE_ADMIN_ROLES if r != 'super_admin']),
+                is_active=True,
+            ).exclude(get_role_filter_q(['super_admin'])).exclude(is_superuser=True)
             if org:
                 admin_qs = admin_qs.filter(organization=org)
             if bid:
@@ -797,6 +829,31 @@ def finalize_leave_approval(app, approver, now=None):
         balance.used_days += app.total_days
         balance.save(update_fields=['used_days'])
 
+    # Update or create EmployeeAttendanceRecord with approved leave type (matches web API approval)
+    try:
+        from attendance.models import EmployeeAttendanceRecord
+        from attendance.utils import get_leave_type_status
+        leave_status = get_leave_type_status(app.leave_type)
+        curr_date = app.from_date
+        while curr_date <= app.to_date:
+            existing_rec = EmployeeAttendanceRecord.objects.filter(
+                user=app.applied_by, date=curr_date
+            ).first()
+            if existing_rec:
+                if existing_rec.status in ['absent', 'on_leave']:
+                    existing_rec.status = leave_status
+                    existing_rec.save(update_fields=['status'])
+            else:
+                EmployeeAttendanceRecord.objects.create(
+                    user=app.applied_by,
+                    branch=app.branch or getattr(app.applied_by, 'branch', None),
+                    date=curr_date,
+                    status=leave_status,
+                )
+            curr_date += timedelta(days=1)
+    except Exception as att_err:
+        logger.error("[WA EMP LEAVE] Failed to update EmployeeAttendanceRecord: %s", att_err)
+
     notify(
         str(app.applied_by.id),
         title="Leave Approved",
@@ -998,22 +1055,9 @@ def handle_employee_leave_whatsapp_approval(sender_wa_id, payload_str, text_str=
 
     applicant_role = getattr(app.applied_by, 'role', '')
 
-    # Resolve approver user by sender phone number.
-    User = get_user_model()
-    phone_clean = str(sender_wa_id or '').strip()
-    if phone_clean.startswith('+'):
-        phone_clean = phone_clean[1:]
-    phone_10 = phone_clean[2:] if (phone_clean.startswith('91') and len(phone_clean) == 12) else phone_clean
-
-    candidates = list(User.objects.filter(
-        Q(phone=sender_wa_id) |
-        Q(phone=phone_clean) |
-        Q(phone=phone_10) |
-        Q(phone=f'+91{phone_10}') |
-        Q(phone=f'91{phone_10}') |
-        Q(phone=f'+{phone_clean}'),
-        is_active=True
-    ))
+    # Resolve approver user by sender phone number (handles '+91...', '91...', '0...', spaces/hyphens).
+    from core.utils import find_users_by_wa_phone
+    candidates = find_users_by_wa_phone(sender_wa_id, active_only=True)
 
     if not candidates:
         logger.warning("[WA EMP LEAVE] No active user found for sender_wa_id=%s", sender_wa_id)

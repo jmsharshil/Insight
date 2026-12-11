@@ -1026,7 +1026,11 @@ class NotificationHistoryAPIView(APIView):
         NotificationHistory.objects.filter(user=request.user, created_at__lt=cutoff_date).delete()
 
         # ── Fetch the remaining valid history ──
-        qs = NotificationHistory.objects.filter(user=request.user)
+        from chat.notifications import filter_notifications_for_user
+        qs = filter_notifications_for_user(
+            NotificationHistory.objects.filter(user=request.user),
+            request.user,
+        )
         notification_type = request.query_params.get('type') or request.query_params.get('notification_type')
         if notification_type in ('reimbursement', 'reimbursements'):
             qs = qs.filter(
@@ -1053,7 +1057,12 @@ class NotificationHistoryAPIView(APIView):
         PATCH /api/auth/notifications/
         Mark all unread notifications as read.
         """
-        updated = NotificationHistory.objects.filter(user=request.user, is_read=False).update(is_read=True)
+        from chat.notifications import filter_notifications_for_user
+        qs = filter_notifications_for_user(
+            NotificationHistory.objects.filter(user=request.user, is_read=False),
+            request.user,
+        )
+        updated = qs.update(is_read=True)
         return Response({
             "success": True,
             "message": f"Marked {updated} notifications as read."
@@ -1083,7 +1092,11 @@ class PopupNotificationAPIView(APIView):
         #     limit = 5
         # limit = max(1, min(limit, 50))  # sane bounds
 
-        unread_qs = NotificationHistory.objects.filter(user=request.user, is_read=False)
+        from chat.notifications import filter_notifications_for_user
+        unread_qs = filter_notifications_for_user(
+            NotificationHistory.objects.filter(user=request.user, is_read=False),
+            request.user,
+        )
         total_unread = unread_qs.count()
         # notifications = list(unread_qs.order_by('-created_at')[:limit])
         notifications = list(unread_qs.order_by('-created_at'))
@@ -1098,7 +1111,11 @@ class PopupNotificationAPIView(APIView):
     def post(self, request):
         ids = request.data.get('ids')
 
-        qs = NotificationHistory.objects.filter(user=request.user, is_read=False)
+        from chat.notifications import filter_notifications_for_user
+        qs = filter_notifications_for_user(
+            NotificationHistory.objects.filter(user=request.user, is_read=False),
+            request.user,
+        )
         if ids:
             qs = qs.filter(id__in=ids)
 

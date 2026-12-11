@@ -19,7 +19,7 @@ This document lists **every notification** sent across the Insight backend — b
 | 8 | **Attendance** | Student attendance violation | Student, Parent | No | `""` | `attendance/notifications.py:243-257` |
 | 9 | **Attendance** | Student attendance corrected | Student | No | `""` | `attendance/notifications.py:281` |
 | 10 | **Attendance** | Employee attendance marked | Employee | No | `""` | `attendance/notifications.py:298` |
-| 11 | **Attendance** | Faculty check-in / check-out | Faculty | No | `""` | `attendance/notifications.py:324` |
+| 11 | **Attendance** | Faculty check-in / check-out & attendance marked | Faculty, `super_admin` | Yes (Explicit URL for `super_admin`) | `/attendance/faculty` | `attendance/notifications.py:289-375` |
 | 12 | **Auth** | Test notification (`TestNotificationAPIView`) | Requesting user | Fallback (`type`) | `test_notification` | `auth_user/views.py:990` |
 | 13 | **Batches** | Timetable published | Faculty, Students, Parents | Fallback (`type`) | `timetable_publish` | `batches/views.py:1982-1992` |
 | 14 | **Chat** | New chat message | Target users or room participants | Yes (Explicit URL) | `/chat/{room_id}` | `chat/notifications.py:333-345` |
@@ -55,6 +55,7 @@ This document lists **every notification** sent across the Insight backend — b
 | 44 | **Sales** | Monthly travel expense / odometer approved | Sales user | Fallback (`type`) | `monthly_odometer_approved` | `leads/views.py:1679` |
 | 45 | **Sales** | Monthly odometer rejected | Sales user | Fallback (`type`) | `monthly_odometer_rejected` | `leads/views.py:1785` |
 | 46 | **Sales** | Sales attendance approved / rejected | Applicant | No | `""` | `leads/utils.py:1013-1056` |
+| 46b | **Sales** | Sales event created / updated / cancelled by employee | `super_admin` | Yes (Explicit URL) | `/crm?tab=field-activities` | `leads/utils.py:notify_sales_event_change`, `leads/views.py` |
 | 47 | **Leave** | New public holiday(s) created / Excel uploaded | Users | Fallback (`type`) | `public_holiday` | `leave/views.py:1194`, `leave/views.py:1462` |
 | 48 | **Leave** | Half-day auto-deducted (late entry milestone) | Employee | No | `""` | `leave/utils.py:240` |
 | 49 | **Leave** | Employee leave request pending approval (Step 1) | Approver | No | `""` | `leave/views.py:361` |
@@ -79,6 +80,39 @@ This document lists **every notification** sent across the Insight backend — b
 | 68 | **Support** | Support query resolved | Query creator | Yes (Explicit URL) | `/queries/{query.id}` | `support/views.py:85-95` |
 | 69 | **Support** | New reply to support query | Query creator / Support staff | Yes (Explicit URL) | `/queries/{query.id}` | `support/views.py:132-150` |
 | 70 | **Support** | Support query forwarded | Target support user | Yes (Explicit URL) | `/queries/{query.id}` | `support/views.py:175-185` |
+
+---
+
+## Super Admin Notification Restriction Policy
+
+`super_admin` users are restricted across **all channels** (in-app history/popup, FCM push, email, and WhatsApp) to receive **only** these 8 notification categories (plus account authentication OTP / password set-reset):
+
+1. **Employee & sales violations** (`employee_violation` — attendance & sales activity violations)
+2. **Faculty attendance** (`faculty_checkin`, `faculty_checkout`, `faculty_attendance`)
+3. **Reimbursements** (`reimbursement_*` / `reimbursement_id`)
+4. **Employee leave** (`leave_id` — excludes student leave and public holidays)
+5. **Chat** (`chat` / `new_message`)
+6. **Inventory** (`inventory` — allocations and low-stock forecast alerts)
+7. **Support** (`support` — query created, resolved, reply, forwarded)
+8. **Sales event creation & changes by employees** (`sales_event_created`, `sales_event_updated`, `sales_event_cancelled`)
+
+All other notifications (fees, admissions/onboarding, leads, sales attendance approvals, sales reminders, odometer, student attendance/leave, public holidays, exams, results, timetable, payroll/payslips) are blocked for `super_admin` across all channels and filtered out of `NotificationHistory` APIs.
+
+## Resolved Backend Route Fallbacks (`resolve_notification_route`)
+
+When no explicit relative path (`/...`) is provided, both `send_fcm_notification()` and `NotificationHistorySerializer.get_route()` resolve relative frontend paths (never attaching a frontend base URL):
+
+| Event / Key | Resolved `route` |
+| :--- | :--- |
+| `checkin_delay_30` | `/attendance` |
+| `timetable_publish` | `/timetable` |
+| `lead_assigned`, `lead_transferred` | `/crm` |
+| `sales_plan_reminder`, `sales_plan_custom_reminder`, `sales_attendance_approval`, `sales_event_*` | `/crm?tab=field-activities` |
+| `monthly_odometer_approved`, `monthly_odometer_rejected` | `/payroll?tab=odometer` |
+| `public_holiday` | `/leave` |
+| `exam_result` | `/results` |
+| `test_notification` | `""` (no navigation) |
+| Fallback by `notification_type` | `admission` → `/students`, `attendance` → `/attendance`, `timetable` → `/timetable`, `chat` → `/chat`, `exam` → `/exams`, `fees` → `/fees`, `inventory` → `/inventory`, `leads` → `/crm`, `leave` → `/leave`, `payroll` → `/payroll`, `results` → `/results`, `sales` → `/crm?tab=field-activities`, `support` → `/support`, `system` / `authentication` → `""` |
 
 ---
 

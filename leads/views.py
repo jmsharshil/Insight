@@ -227,6 +227,9 @@ class SalesDailyActivityView(APIView):
                 end_time=timing_data.get('end_time')
             )
 
+        from .utils import notify_sales_event_change
+        notify_sales_event_change(plan=plan, activity=activity, action='created', actor=request.user)
+
         return Response(
             SalesDailyActivitySerializer(activity, context={'request': request}).data,
             status=status.HTTP_201_CREATED,
@@ -333,6 +336,9 @@ class SalesDailyActivityCompleteView(APIView):
                                 )
                             except Exception:
                                 pass
+
+        from .utils import notify_sales_event_change
+        notify_sales_event_change(plan=activity.plan, activity=activity, action='updated', actor=request.user)
 
         return Response(
             SalesDailyActivitySerializer(activity, context={'request': request}).data,
@@ -670,6 +676,10 @@ class SalesDailyPlanView(APIView):
         # Refresh from DB to include newly created nested activity in response
         plan = SalesDailyPlan.objects.prefetch_related('activities', 'activities__photos', 'activities__odometer_reading').get(pk=plan.pk)
 
+        from .utils import notify_sales_event_change
+        event_action = 'created' if created else ('cancelled' if plan.status == 'cancelled' else 'updated')
+        notify_sales_event_change(plan=plan, action=event_action, actor=request.user)
+
         return Response(
             SalesDailyPlanSerializer(plan, context={'request': request}).data,
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
@@ -789,6 +799,9 @@ class SalesDailyPlanDetailView(APIView):
 
         # Refresh to include updated nested activity in response
         updated_plan = self.get_object(updated_plan.pk, request.user)
+        from .utils import notify_sales_event_change
+        event_action = 'cancelled' if updated_plan.status == 'cancelled' else 'updated'
+        notify_sales_event_change(plan=updated_plan, action=event_action, actor=request.user)
         return Response(SalesDailyPlanSerializer(updated_plan, context={'request': request}).data)
 
     def put(self, request, pk):
@@ -801,6 +814,8 @@ class SalesDailyPlanDetailView(APIView):
         plan.status = 'cancelled'
         plan.save()
         plan.activities.update(status='cancelled')
+        from .utils import notify_sales_event_change
+        notify_sales_event_change(plan=plan, action='cancelled', actor=request.user)
         return Response({'success': True, 'message': 'Sales plan cancelled successfully.'}, status=status.HTTP_200_OK)
 
 
@@ -1246,7 +1261,7 @@ class OdometerReadingListView(APIView):
             return Response({'detail': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
 
         queryset = OdometerReading.objects.select_related(
-            'activity', 'user', 'approved_by', 'rejected_by', 'payroll_run', 'payslip'
+            'activity', 'activity__plan', 'user', 'approved_by', 'rejected_by', 'payroll_run', 'payslip'
         ).prefetch_related('activity__photos')
 
         if not is_approver:
@@ -1324,7 +1339,7 @@ class OdometerReadingDetailView(APIView):
     def get(self, request, pk):
         try:
             reading = OdometerReading.objects.select_related(
-                'activity', 'user', 'approved_by', 'rejected_by', 'payroll_run', 'payslip'
+                'activity', 'activity__plan', 'user', 'approved_by', 'rejected_by', 'payroll_run', 'payslip'
             ).prefetch_related('activity__photos').get(pk=pk)
         except OdometerReading.DoesNotExist:
             return Response({'detail': 'Odometer reading not found.'}, status=status.HTTP_404_NOT_FOUND)
