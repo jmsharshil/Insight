@@ -1,7 +1,7 @@
 import logging
 from django.conf import settings
 from core.sender import send_email
-from chat.notifications import send_system_notification, send_whatsapp_with_fallback
+from chat.notifications import is_super_admin_user, send_system_notification, send_whatsapp_with_fallback
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +19,7 @@ def _notify(user_id, title, body, metadata=None, email_template=None, email_cont
 def send_checker_assignment_email(marksheet):
     """Notify paper_checker about their assignment + in-app notification."""
     checker = marksheet.paper_checker
-    if not checker:
+    if not checker or is_super_admin_user(checker):
         return
     token = marksheet.tokens.filter(is_used=False).order_by('-created_at').first()
     link = f"{getattr(settings, 'FRONTEND_BASE_URL', 'http://localhost:5173')}/api/v1/checker-portal/submit/?token={token.token}" if token else 'N/A'
@@ -69,6 +69,8 @@ def send_checker_assignment_email(marksheet):
 
 def send_answer_key_email(checker, exam, signed_url):
     """Send answer key access link to paper_checker + in-app notification."""
+    if not checker or is_super_admin_user(checker):
+        return
     subject = f"Answer Key: {exam.title}"
     text_content = (
         f"Dear {checker.name},\n"
@@ -112,7 +114,7 @@ def send_answer_key_email(checker, exam, signed_url):
 def send_collection_reminder_email(marksheet):
     """Remind paper_checker to collect physical papers for the exam."""
     checker = marksheet.paper_checker
-    if not checker:
+    if not checker or is_super_admin_user(checker):
         return
         
     subject = f"Reminder: Collect Papers for {marksheet.exam.title}"
@@ -145,7 +147,7 @@ def send_collection_reminder_email(marksheet):
 def send_submission_reminder_email(marksheet):
     """Remind paper_checker about overdue marksheet."""
     checker = marksheet.paper_checker
-    if not checker:
+    if not checker or is_super_admin_user(checker):
         return
         
     subject = f"Reminder: Pending Papers for {marksheet.exam.title}"
@@ -185,6 +187,10 @@ def send_material_upload_reminder_email(faculty_user, exam, missing_items):
     Remind faculty to upload missing exam materials (Question Paper / Answer Key).
     Includes a direct frontend link to the exam detail/upload page.
     """
+    from chat.notifications import is_super_admin_user
+    if is_super_admin_user(faculty_user):
+        return
+
     from django.conf import settings
 
     frontend_base = getattr(settings, 'FRONTEND_BASE_URL', 'http://localhost:5173')
@@ -264,10 +270,11 @@ def send_recheck_request_notification(recheck_request):
     admin_execs = User.objects.filter(role='admin_senior_executive')
     if organization:
         admin_execs = admin_execs.filter(organization=organization)
-        
-    admin_email = admin_execs.first().email if admin_execs.exists() else settings.DEFAULT_FROM_EMAIL
-    admin_phone = admin_execs.first().phone if admin_execs.exists() else None
-    admin_id = admin_execs.first().id if admin_execs.exists() else None
+    admin_execs = admin_execs.exclude(is_superuser=True)
+    target_admin = next((u for u in admin_execs if not is_super_admin_user(u)), None)
+    admin_email = target_admin.email if target_admin else settings.DEFAULT_FROM_EMAIL
+    admin_phone = target_admin.phone if target_admin else None
+    admin_id = target_admin.id if target_admin else None
 
     subject = f"Recheck Request: {exam_title}"
     text_content = (

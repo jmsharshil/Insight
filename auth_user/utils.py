@@ -71,6 +71,7 @@ Thank you,
             ],
             fallback_body=text_content,
             user_id=str(user.id),
+            notification_type='authentication',
         )
     except Exception as e:
         print(e)
@@ -128,6 +129,7 @@ Best Regards,
             ],
             fallback_body=f"{otp} is your verification code. For your security, do not share this code.",
             user_id=str(user.id),
+            notification_type='authentication',
         )
     except Exception as e:
         print(e)
@@ -204,6 +206,7 @@ Best Regards,
             ],
             fallback_body=text_content,
             user_id=str(user.id),
+            notification_type='authentication',
         )
     except Exception as e:
         print(e)
@@ -336,6 +339,7 @@ Best Regards,
             ],
             fallback_body=f"{otp} is your verification code. For your security, do not share this code.",
             user_id=str(user.id),
+            notification_type='authentication',
         )
     except Exception as e:
         print(e)
@@ -390,6 +394,7 @@ Best Regards,
             ],
             fallback_body=f"{otp} is your verification code. For your security, do not share this code.",
             user_id=str(user.id),
+            notification_type='authentication',
         )
     except Exception as e:
         print(e)

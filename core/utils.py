@@ -305,17 +305,33 @@ def notify_users_by_role(
     and send them a system notification.
     """
     from django.contrib.auth import get_user_model
-    from chat.notifications import send_system_notification
+    from chat.notifications import (
+        is_notification_allowed_for_super_admin,
+        send_system_notification,
+    )
+
+    roles_list = [roles] if isinstance(roles, str) else list(roles or [])
+    allow_super_admin = is_notification_allowed_for_super_admin(
+        notification_type=notification_type,
+        data=metadata,
+    )
+    if not allow_super_admin:
+        roles_list = [r for r in roles_list if r != 'super_admin']
+        if not roles_list:
+            return
 
     User = get_user_model()
-    qs = User.objects.filter(get_role_filter_q(roles), is_active=True)
+    qs = User.objects.filter(get_role_filter_q(roles_list), is_active=True)
+
+    if not allow_super_admin:
+        qs = qs.exclude(get_role_filter_q(['super_admin'])).exclude(is_superuser=True)
 
     if exclude_user_ids:
         qs = qs.exclude(id__in=exclude_user_ids)
 
     if branch:
         from django.db.models import Q
-        if 'super_admin' in roles:
+        if 'super_admin' in roles_list:
             sa_q = get_role_filter_q(['super_admin'])
             if organization:
                 sa_q &= (Q(organization=organization) | Q(organization__isnull=True))
@@ -324,13 +340,13 @@ def notify_users_by_role(
             qs = qs.filter(branch=branch)
     elif organization:
         from django.db.models import Q
-        if 'super_admin' in roles:
+        if 'super_admin' in roles_list:
             sa_q = get_role_filter_q(['super_admin']) & (Q(organization=organization) | Q(organization__isnull=True))
             qs = qs.filter(Q(organization=organization) | sa_q)
         else:
             qs = qs.filter(organization=organization)
 
-    for user in qs:
+    for user in qs.distinct():
         send_system_notification(
             user_id=str(user.id),
             title=title,
@@ -345,6 +361,80 @@ def notify_users_by_role(
 def mark_approval_notification_as_read(*args, **kwargs):
     from chat.notifications import mark_approval_notification_as_read as _fn
     return _fn(*args, **kwargs)
+
+
+def normalize_wa_phone(phone):
+    """
+    Normalize a WhatsApp ID / phone string into `(digits, phone_10)`.
+    Strips leading '+', spaces, hyphens, and handles Indian '91' / leading '0'.
+    """
+    import re
+    raw = str(phone or '').strip()
+    digits = re.sub(r'\D', '', raw)
+    if not digits:
+        return '', ''
+    if len(digits) == 12 and digits.startswith('91'):
+        phone_10 = digits[2:]
+    elif len(digits) == 11 and digits.startswith('0'):
+        phone_10 = digits[1:]
+    elif len(digits) > 10:
+        phone_10 = digits[-10:]
+    else:
+        phone_10 = digits
+    return digits, phone_10
+
+
+def find_users_by_wa_phone(sender_wa_id, *, active_only=True):
+    """
+    Find User records matching an incoming WhatsApp sender ID (e.g. '+917490021566' or '917490021566').
+    Handles DB phone numbers with or without '+', '91', leading '0', spaces, or hyphens.
+    """
+    from django.contrib.auth import get_user_model
+
+    raw = str(sender_wa_id or '').strip()
+    digits, phone_10 = normalize_wa_phone(raw)
+    if not digits:
+        return []
+
+    def _matches(user_phone):
+        u_digits, u_phone_10 = normalize_wa_phone(user_phone)
+        if not u_digits:
+            return False
+        if u_digits == digits:
+            return True
+        if len(phone_10) == 10 and u_phone_10 == phone_10 and (
+            u_digits in (phone_10, f'0{phone_10}', f'91{phone_10}')
+            or digits in (phone_10, f'0{phone_10}', f'91{phone_10}')
+        ):
+            return True
+        return False
+
+    User = get_user_model()
+    phone_filter = (
+        Q(phone=raw) |
+        Q(phone=digits) |
+        Q(phone=f'+{digits}') |
+        Q(phone=phone_10) |
+        Q(phone=f'0{phone_10}') |
+        Q(phone=f'91{phone_10}') |
+        Q(phone=f'+91{phone_10}')
+    )
+    if len(phone_10) == 10:
+        phone_filter |= Q(phone__endswith=phone_10)
+
+    qs = User.objects.filter(phone_filter)
+    if active_only:
+        qs = qs.filter(is_active=True)
+
+    candidates = [u for u in qs if _matches(u.phone)]
+    if candidates or len(phone_10) < 10:
+        return candidates
+
+    # Fallback for DB numbers containing internal spaces/hyphens (e.g. "+91 74900-21566")
+    fallback_qs = User.objects.exclude(phone__isnull=True).exclude(phone='')
+    if active_only:
+        fallback_qs = fallback_qs.filter(is_active=True)
+    return [u for u in fallback_qs if _matches(u.phone)]
 
 
 #whatsapp task

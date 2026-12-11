@@ -2239,10 +2239,10 @@ class OMRBulkUploadView(APIView):
 
         # WhatsApp: notify the uploader about bulk processing outcome
         try:
-            from chat.notifications import send_whatsapp_with_fallback
+            from chat.notifications import is_super_admin_user, send_whatsapp_with_fallback
             uploader_phone = getattr(request.user, 'phone', None)
             uploader_name = getattr(request.user, 'name', 'Admin')
-            if uploader_phone:
+            if uploader_phone and not is_super_admin_user(request.user):
                 if failed > 0:
                     send_whatsapp_with_fallback(
                         to=uploader_phone,

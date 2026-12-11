@@ -340,7 +340,8 @@ class LeadService:
 
             # 3. WhatsApp Notification to Assigned Counsellor (New Lead Arrived)
             # Note: `admission_process` template is sent ONLY to the student's phone above.
-            if assigned_counsellor and getattr(assigned_counsellor, 'phone', None):
+            from chat.notifications import is_super_admin_user
+            if assigned_counsellor and getattr(assigned_counsellor, 'phone', None) and not is_super_admin_user(assigned_counsellor):
                 try:
                     counsellor_wa_text = (
                         f"🔔 New Lead Arrived & Assigned!\n\n"
@@ -624,14 +625,105 @@ def send_sales_attendance_whatsapp_notification(approval, approver, is_step2=Fal
         logger.error("[WA SALES ATT] Failed sending approval notification for %s to %s: %s", approval.id, approver.id, e)
 
 
+def notify_sales_event_change(*, plan=None, activity=None, action: str = 'created', actor=None):
+    """
+    Notify active super_admin users when an employee creates, updates, or cancels
+    a sales event (SalesDailyPlan / SalesDailyActivity).
+    """
+    try:
+        from django.contrib.auth import get_user_model
+        from django.db.models import Q
+        from chat.notifications import send_system_notification
+        from core.utils import get_role_filter_q
+
+        employee = actor or getattr(plan, 'user', None) or getattr(activity, 'user', None)
+        if not employee:
+            return
+
+        employee_name = (
+            getattr(employee, 'name', None)
+            or getattr(employee, 'username', None)
+            or getattr(employee, 'email', None)
+            or 'Employee'
+        )
+
+        event_type_key = {
+            'created': 'sales_event_created',
+            'updated': 'sales_event_updated',
+            'cancelled': 'sales_event_cancelled',
+        }.get(action, 'sales_event_updated')
+
+        action_label = {
+            'created': 'Created',
+            'updated': 'Updated',
+            'cancelled': 'Cancelled',
+        }.get(action, 'Updated')
+
+        action_verb = {
+            'created': 'created a new sales event',
+            'updated': 'updated a sales event',
+            'cancelled': 'cancelled a sales event',
+        }.get(action, 'updated a sales event')
+
+        event_name = (
+            (getattr(plan, 'type', None) if plan else None)
+            or (getattr(activity, 'name', None) if activity else None)
+            or 'Sales Event'
+        )
+        event_date = (
+            (getattr(plan, 'plan_date', None) if plan else None)
+            or (getattr(activity, 'activity_date', None) if activity else None)
+        )
+        date_str = event_date.strftime('%d %b %Y') if hasattr(event_date, 'strftime') else str(event_date or '')
+        place = (getattr(plan, 'place', '') if plan else '') or ''
+        place_str = f" at {place}" if place else ""
+
+        title = f"Sales Event {action_label}: {event_name}"
+        date_part = f" on {date_str}" if date_str else ""
+        body = f"{employee_name} {action_verb}: {event_name}{date_part}{place_str}."
+
+        metadata = {
+            'module': 'sales',
+            'type': event_type_key,
+            'action': action,
+            'employee_id': str(employee.id),
+            'employee_name': employee_name,
+            'event_date': str(event_date or ''),
+            'route': '/crm?tab=field-activities',
+        }
+        if plan is not None and getattr(plan, 'id', None):
+            metadata['plan_id'] = str(plan.id)
+        if activity is not None and getattr(activity, 'id', None):
+            metadata['sales_activity_id'] = str(activity.id)
+
+        org = getattr(employee, 'organization', None) or getattr(getattr(employee, 'branch', None), 'organization', None)
+        User = get_user_model()
+        sa_qs = User.objects.filter(get_role_filter_q(['super_admin']), is_active=True).exclude(id=employee.id)
+        if org is not None:
+            sa_qs = sa_qs.filter(Q(organization=org) | Q(organization__isnull=True))
+
+        for sa in sa_qs.distinct():
+            send_system_notification(
+                user_id=str(sa.id),
+                title=title,
+                body=body,
+                metadata=metadata,
+                route='/crm?tab=field-activities',
+                notification_type='sales',
+            )
+    except Exception as exc:
+        logger.error("[SALES EVENT] Failed to notify super_admin of sales event %s: %s", action, exc)
+
+
 def send_sales_attendance_approval_requests(approval):
     """
-    Sends WhatsApp and in-app system notifications to both CMO and Super Admin.
+    Sends WhatsApp and in-app system notifications to eligible non-super_admin approvers (CMO).
+    Super Admin is restricted from sales attendance approval notifications across all channels.
     """
-    from chat.notifications import send_system_notification
-    approvers = get_sales_attendance_approvers(approval.user)
+    from chat.notifications import is_super_admin_user, send_system_notification
+    approvers = [u for u in get_sales_attendance_approvers(approval.user) if not is_super_admin_user(u)]
     if not approvers:
-        logger.warning("[SALES ATT] No CMO or Super Admin approvers found for user %s", approval.user.id)
+        logger.info("[SALES ATT] No non-super_admin approvers found for user %s", approval.user.id)
         return
 
     applicant_name = getattr(approval.user, 'name', 'Sales Employee')
@@ -657,45 +749,13 @@ def send_sales_attendance_approval_requests(approval):
 def send_sales_attendance_cmo_approved_to_super_admins(approval):
     """
     Called when CMO approves at Step 1.
-    Sends WhatsApp text and in-app system notifications to Super Admin(s)
-    alerting them that CMO has approved and their approval is pending.
-    (Does not re-send the approval template since they already received it initially).
+    Super Admin notifications for sales attendance approvals are restricted across all channels.
     """
-    from chat.notifications import send_system_notification, send_whatsapp_text
-    super_admins = get_sales_attendance_super_admins(approval.user)
-    if not super_admins:
-        logger.warning("[SALES ATT] No Super Admin found for user %s to receive final approval", approval.user.id)
-        return
-
-    applicant_name = getattr(approval.user, 'name', 'Sales Employee')
-    approval_type_display = approval.get_approval_type_display()
-    cmo_name = getattr(approval.cmo_approved_by, 'name', 'CMO')
-
-    for sa in super_admins:
-        # Simple WhatsApp message that CMO approved and approval is pending
-        if getattr(sa, 'phone', None):
-            try:
-                send_whatsapp_text(
-                    to=sa.phone,
-                    body=f"CMO {cmo_name} approved the {approval_type_display.lower()} request for {applicant_name} ({approval.date}). Your approval is pending."
-                )
-            except Exception as e:
-                logger.error("[SALES ATT] WhatsApp text to Super Admin %s failed: %s", sa.id, e)
-
-        # In-app notification
-        try:
-            send_system_notification(
-                user_id=str(sa.id),
-                title=f"CMO Approved: Sales Attendance for {applicant_name}",
-                body=f"CMO {cmo_name} approved this request. Your approval is pending.",
-                metadata={
-                    "approval_id": str(approval.id),
-                    "type": "sales_attendance_approval",
-                    "step": "super_admin_final"
-                }
-            )
-        except Exception as e:
-            logger.error("[SALES ATT] In-app notification to Super Admin %s failed: %s", sa.id, e)
+    logger.debug(
+        "[SALES ATT] Skipping CMO-approved notification to super_admin for approval %s (restricted).",
+        getattr(approval, 'id', None),
+    )
+    return
 
 
 def apply_sales_attendance_approval(approval, approver):
@@ -1051,22 +1111,9 @@ def handle_sales_attendance_whatsapp_approval(sender_wa_id, payload_str, text_st
         )
         return True
 
-    # Resolve approver user by sender phone number
-    User = get_user_model()
-    phone_clean = str(sender_wa_id or '').strip()
-    if phone_clean.startswith('+'):
-        phone_clean = phone_clean[1:]
-    phone_10 = phone_clean[2:] if (phone_clean.startswith('91') and len(phone_clean) == 12) else phone_clean
-
-    candidates = list(User.objects.filter(
-        Q(phone=sender_wa_id) |
-        Q(phone=phone_clean) |
-        Q(phone=phone_10) |
-        Q(phone=f'+91{phone_10}') |
-        Q(phone=f'91{phone_10}') |
-        Q(phone=f'+{phone_clean}'),
-        is_active=True
-    ))
+    # Resolve approver user by sender phone number (handles '+91...', '91...', '0...', spaces/hyphens)
+    from core.utils import find_users_by_wa_phone
+    candidates = find_users_by_wa_phone(sender_wa_id, active_only=True)
 
     if not candidates:
         logger.warning("[WA SALES ATT] No active user found for sender_wa_id=%s", sender_wa_id)

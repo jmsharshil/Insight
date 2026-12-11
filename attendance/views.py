@@ -377,6 +377,7 @@ class QRScanView(APIView):
             # Faculty specific tracking for payroll late/early logic (updated to prefer timetable_slot_obj when provided)
             # This ensures late/early mins are recorded accurately so payroll deducts the amount (fixes the reported bug).
             # Old profile-only calc kept as fallback; old code not deleted.
+            faculty_late_mins = 0
             if role == 'faculty':
                 try:
                     from faculty.models import FacultyQRScanLog, FacultyProfile
@@ -422,6 +423,7 @@ class QRScanView(APIView):
                             if diff > 0:
                                 early_mins = int(diff)
 
+                        faculty_late_mins = late_mins
                         FacultyQRScanLog.objects.create(
                             faculty=faculty_profile,
                             branch=branch,
@@ -582,6 +584,19 @@ class QRScanView(APIView):
                         )
                         message += f' Warning: Shift shortfall of {shortfall} minutes detected.'
             
+            if role == 'faculty':
+                try:
+                    from .notifications import notify_faculty_checkin
+                    notify_faculty_checkin(
+                        user,
+                        scan_type,
+                        now,
+                        is_late=(faculty_late_mins > 0),
+                        late_minutes=faculty_late_mins,
+                    )
+                except Exception as fn_err:
+                    logger.error(f"Faculty QRScanView notification failed: {fn_err}")
+
             return Response({
                 'success': True,
                 'message': message,
@@ -1862,6 +1877,7 @@ class EmployeeCheckInOutView(APIView):
         # NEW: Faculty late/early deduction logging (fixes amount not being deducted in payroll)
         # Uses resolved timetable_slot_obj if available (per-slot accuracy vs profile work times); 
         # falls back to existing profile-based calc. Old code/logic fully kept.
+        faculty_late_mins = 0
         if getattr(user, 'role', '') == 'faculty':
             try:
                 from faculty.models import FacultyQRScanLog, FacultyProfile
@@ -1906,6 +1922,7 @@ class EmployeeCheckInOutView(APIView):
                         if diff > 0:
                             early_mins = int(diff)
 
+                    faculty_late_mins = late_mins
                     FacultyQRScanLog.objects.create(
                         faculty=faculty_profile,
                         branch_id=bid,
@@ -1964,6 +1981,19 @@ class EmployeeCheckInOutView(APIView):
                             check_late_entry_threshold(user, today.month, today.year)
             except Exception as le_err:
                 logger.error(f"Late entry logging error in EmployeeCheckInOutView: {le_err}")
+
+        if getattr(user, 'role', '') == 'faculty':
+            try:
+                from .notifications import notify_faculty_checkin
+                notify_faculty_checkin(
+                    user,
+                    scan_type,
+                    now,
+                    is_late=(faculty_late_mins > 0),
+                    late_minutes=faculty_late_mins,
+                )
+            except Exception as fn_err:
+                logger.error(f"Faculty EmployeeCheckInOutView notification failed: {fn_err}")
 
         return Response({
             'success': True,

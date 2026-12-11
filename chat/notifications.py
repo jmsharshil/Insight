@@ -165,6 +165,270 @@ NOTIFICATION_TYPES = {
     'results', 'sales', 'support',
 }
 
+# ── Super Admin Notification Restriction Policy ──────────────────────────────
+# Super admins only receive notifications for these 8 business categories
+# (+ essential authentication messages such as Login OTP & Set/Reset Password):
+#   1. Violation of employee and sales
+#   2. Faculty attendance
+#   3. Reimbursement
+#   4. Leave of employees (excluding student leave & public holidays)
+#   5. Chat
+#   6. Inventory
+#   7. Support
+#   8. Event creation and changes by employees in the sales module
+# All other notifications are blocked across ALL channels (in-app, FCM, email, WhatsApp).
+
+EMPLOYEE_VIOLATION_TYPES = frozenset({
+    'late_entry',
+    'no_show',
+    'missing_checkout',
+    'sales_check_in_selfie',
+    'sales_missing_photo',
+})
+
+FACULTY_ATTENDANCE_EVENT_TYPES = frozenset({
+    'faculty_attendance',
+    'faculty_checkin',
+    'faculty_checkout',
+})
+
+SALES_EVENT_TYPES = frozenset({
+    'sales_event_created',
+    'sales_event_updated',
+    'sales_event_cancelled',
+})
+
+EMPLOYEE_LEAVE_EVENT_TYPES = frozenset({
+    'employee_leave',
+    'leave_request',
+    'leave_approved',
+    'leave_rejected',
+    'leave_pending_approval',
+})
+
+AUTH_EVENT_TYPES = frozenset({
+    'otp',
+    'login_otp',
+    'password_set',
+    'password_reset',
+})
+
+SUPER_ADMIN_ALLOWED_WHATSAPP_TEMPLATES = frozenset({
+    # Authentication
+    'password_set_',
+    'otp_verification',
+    'login_otp',
+    'resend_login_otp',
+    # Reimbursement
+    'reimbursement_claim_',
+    'reimbursement_claim_update_',
+    'reimbursement_status_update_',
+    # Employee leave
+    'leave_applied_',
+    'leave_status_update_',
+    'leave_auto_deducted_',
+})
+
+
+def is_super_admin_user(user) -> bool:
+    """Return True if the user has the super_admin role (primary, additional, or is_superuser)."""
+    if not user:
+        return False
+    if getattr(user, 'is_superuser', False):
+        return True
+    if getattr(user, 'role', None) == 'super_admin':
+        return True
+    add_roles = getattr(user, 'additional_roles', None)
+    if isinstance(add_roles, (list, tuple, set)) and 'super_admin' in add_roles:
+        return True
+    return False
+
+
+def is_super_admin_user_id(user_id) -> bool:
+    """Resolve user_id and check whether that user is a super_admin."""
+    if not user_id:
+        return False
+    try:
+        from django.contrib.auth import get_user_model
+        User = get_user_model()
+        user = User.objects.filter(id=user_id).only('id', 'role', 'additional_roles', 'is_superuser').first()
+        return is_super_admin_user(user)
+    except Exception as exc:
+        logger.warning("Failed checking super_admin status for user_id=%s: %s", user_id, exc)
+        return False
+
+
+def is_notification_allowed_for_super_admin(
+    notification_type: str = None,
+    data: dict = None,
+    template_name: str = None,
+) -> bool:
+    """
+    Strict allowlist determining whether a notification is permitted for super_admin.
+    Returns True ONLY for the 8 allowed business notification types + authentication.
+    """
+    data = data if isinstance(data, dict) else {}
+    raw_type = str(notification_type or '').strip().lower()
+    resolved_type = _resolve_notification_type(notification_type, data)
+    event_type = str(data.get('type') or '').strip().lower()
+    tmpl = str(template_name or '').strip()
+
+    # Authentication (Login OTP, Set/Reset Password)
+    if resolved_type == 'authentication' or raw_type == 'authentication' or event_type in AUTH_EVENT_TYPES:
+        return True
+
+    # Allowed WhatsApp templates (auth, reimbursement, employee leave)
+    if tmpl and tmpl in SUPER_ADMIN_ALLOWED_WHATSAPP_TEMPLATES:
+        # Guard against student leave reusing leave_status_update_
+        if 'student_leave_id' not in data:
+            return True
+
+    # 1. Violation of employee and sales (exclude student violations)
+    if event_type == 'employee_violation' or 'violation_key' in data:
+        return True
+    if (
+        'violation_type' in data
+        and 'student_id' not in data
+        and str(data.get('violation_type') or '').strip().lower() in EMPLOYEE_VIOLATION_TYPES
+    ):
+        return True
+
+    # 2. Faculty attendance
+    if event_type in FACULTY_ATTENDANCE_EVENT_TYPES:
+        return True
+    if resolved_type == 'attendance' and 'faculty_id' in data and 'student_id' not in data:
+        return True
+
+    # 3. Reimbursement (exclude general payroll/payslip notifications)
+    if (
+        'reimbursement_id' in data
+        or event_type.startswith('reimbursement')
+        or raw_type in {'reimbursement', 'reimbursements'}
+    ):
+        return True
+
+    # 4. Leave of employees (strictly exclude student leave and public holidays)
+    if 'student_leave_id' in data or 'holiday_id' in data or event_type == 'public_holiday':
+        return False
+    if 'leave_id' in data or event_type in EMPLOYEE_LEAVE_EVENT_TYPES or raw_type == 'employee_leave':
+        return True
+
+    # 5. Chat
+    if (
+        resolved_type == 'chat'
+        or raw_type == 'chat'
+        or event_type.startswith('chat.')
+        or event_type in {'new_message', 'typing', 'read_receipt'}
+        or 'room_id' in data
+        or 'message_id' in data
+    ):
+        return True
+
+    # 6. Inventory
+    if (
+        resolved_type == 'inventory'
+        or raw_type == 'inventory'
+        or 'allocation_id' in data
+        or 'item_id' in data
+        or str(data.get('module') or '').strip().lower() == 'inventory'
+    ):
+        return True
+
+    # 7. Support
+    if (
+        resolved_type == 'support'
+        or raw_type == 'support'
+        or event_type.startswith('support_')
+        or 'query_id' in data
+    ):
+        return True
+
+    # 8. Event creation and changes by employees in sales module
+    if event_type in SALES_EVENT_TYPES:
+        return True
+
+    return False
+
+
+def should_block_super_admin_notification(
+    *,
+    user=None,
+    user_id=None,
+    notification_type: str = None,
+    data: dict = None,
+    template_name: str = None,
+) -> bool:
+    """
+    Return True when the target recipient is a super_admin AND the notification
+    is NOT in the super_admin allowlist.
+    """
+    if user is not None:
+        is_sa = is_super_admin_user(user)
+    elif user_id is not None:
+        is_sa = is_super_admin_user_id(user_id)
+    else:
+        return False
+
+    if not is_sa:
+        return False
+
+    return not is_notification_allowed_for_super_admin(
+        notification_type=notification_type,
+        data=data,
+        template_name=template_name,
+    )
+
+
+def filter_notifications_for_user(qs, user):
+    """
+    Filter a NotificationHistory queryset for the given user.
+    Non-super_admin users see all their notifications; super_admin users
+    only see the 8 allowed categories (+ authentication).
+    """
+    if not is_super_admin_user(user):
+        return qs
+
+    allowed_q = (
+        # Authentication
+        Q(notification_type='authentication')
+        | Q(data__type__in=list(AUTH_EVENT_TYPES))
+        # 1. Employee & sales violations (exclude student violations)
+        | Q(data__type='employee_violation')
+        | Q(data__has_key='violation_key')
+        | (Q(data__violation_type__in=list(EMPLOYEE_VIOLATION_TYPES)) & ~Q(data__has_key='student_id'))
+        # 2. Faculty attendance
+        | Q(data__type__in=list(FACULTY_ATTENDANCE_EVENT_TYPES))
+        | (Q(notification_type='attendance') & Q(data__has_key='faculty_id') & ~Q(data__has_key='student_id'))
+        # 3. Reimbursements
+        | Q(data__has_key='reimbursement_id')
+        | Q(data__type__startswith='reimbursement')
+        # 4. Employee leave (strictly exclude student leave & public holidays, PostgreSQL JSONB NULL-safe)
+        | (
+            (Q(data__has_key='leave_id') | Q(data__type__in=list(EMPLOYEE_LEAVE_EVENT_TYPES)))
+            & ~Q(data__has_key='student_leave_id')
+            & ~Q(data__has_key='holiday_id')
+            & ~(Q(data__has_key='type') & Q(data__type='public_holiday'))
+        )
+        # 5. Chat
+        | Q(notification_type='chat')
+        | Q(data__type__in=['new_message', 'typing', 'read_receipt'])
+        | Q(data__type__startswith='chat.')
+        | Q(data__has_key='room_id')
+        | Q(data__has_key='message_id')
+        # 6. Inventory
+        | Q(notification_type='inventory')
+        | Q(data__has_key='allocation_id')
+        | Q(data__has_key='item_id')
+        | Q(data__module='inventory')
+        # 7. Support
+        | Q(notification_type='support')
+        | Q(data__type__startswith='support_')
+        | Q(data__has_key='query_id')
+        # 8. Sales event creation & changes by employees
+        | Q(data__type__in=list(SALES_EVENT_TYPES))
+    )
+    return qs.filter(allowed_q)
+
 
 def _resolve_notification_type(notification_type=None, data=None):
     """Resolve a history category without changing the push payload contract."""
@@ -174,6 +438,8 @@ def _resolve_notification_type(notification_type=None, data=None):
         candidate = 'exam'
     if candidate in {'reimbursement', 'reimbursements'}:
         return 'payroll'
+    if candidate == 'employee_leave':
+        return 'leave'
     if candidate in NOTIFICATION_TYPES:
         return candidate
 
@@ -188,13 +454,15 @@ def _resolve_notification_type(notification_type=None, data=None):
         return 'results'
     if event_type.startswith('reimbursement'):
         return 'payroll'
-    if event_type.startswith('odometer'):
+    if event_type.startswith('odometer') or event_type in SALES_EVENT_TYPES:
         return 'sales'
+    if event_type in FACULTY_ATTENDANCE_EVENT_TYPES or event_type == 'employee_violation':
+        return 'attendance'
 
     metadata_keys = set(data)
     for category, keys in {
         'admission': {'admission_id'},
-        'attendance': {'student_id', 'violation_type'},
+        'attendance': {'student_id', 'violation_type', 'violation_key', 'faculty_id'},
         'exam': {'exam_id', 'marksheet_id'},
         'fees': {'payment_id', 'receipt_id'},
         'inventory': {'allocation_id', 'item_id'},
@@ -202,11 +470,76 @@ def _resolve_notification_type(notification_type=None, data=None):
         'leave': {'leave_id', 'student_leave_id'},
         'payroll': {'payroll_id', 'payslip_id', 'reimbursement_id'},
         'results': {'recheck_id'},
-        'sales': {'odometer_reading_id', 'sales_activity_id'},
+        'sales': {'odometer_reading_id', 'sales_activity_id', 'plan_id'},
     }.items():
         if metadata_keys & keys:
             return category
     return 'system'
+
+
+NOTIFICATION_EVENT_ROUTES = {
+    'checkin_delay_30': '/attendance',
+    'timetable_publish': '/timetable',
+    'lead_assigned': '/crm',
+    'lead_transferred': '/crm',
+    'sales_plan_reminder': '/crm?tab=field-activities',
+    'sales_plan_custom_reminder': '/crm?tab=field-activities',
+    'sales_attendance_approval': '/crm?tab=field-activities',
+    'sales_event_created': '/crm?tab=field-activities',
+    'sales_event_updated': '/crm?tab=field-activities',
+    'sales_event_cancelled': '/crm?tab=field-activities',
+    'monthly_odometer_approved': '/payroll?tab=odometer',
+    'monthly_odometer_rejected': '/payroll?tab=odometer',
+    'public_holiday': '/leave',
+    'exam_result': '/results',
+    'test_notification': '',
+}
+
+NOTIFICATION_TYPE_ROUTES = {
+    'admission': '/students',
+    'attendance': '/attendance',
+    'timetable': '/timetable',
+    'chat': '/chat',
+    'exam': '/exams',
+    'fees': '/fees',
+    'inventory': '/inventory',
+    'leads': '/crm',
+    'leave': '/leave',
+    'payroll': '/payroll',
+    'results': '/results',
+    'sales': '/crm?tab=field-activities',
+    'support': '/support',
+    'system': '',
+    'authentication': '',
+}
+
+
+def resolve_notification_route(route: str = None, notification_type: str = None, data: dict = None) -> str:
+    """
+    Resolve a notification's relative frontend route (no frontend base URL).
+
+    Resolution order:
+      1. Explicit relative path starting with '/' (from `route` or `data['route']`).
+      2. Known event/route string mapping (`NOTIFICATION_EVENT_ROUTES`), checking
+         `route`, `data['route']`, and `data['type']`.
+      3. Fallback to `notification_type` mapping (`NOTIFICATION_TYPE_ROUTES`).
+      4. Empty string `""` for informational / non-navigable notifications
+         (`test_notification`, `system`, `authentication`).
+    """
+    data = data if isinstance(data, dict) else {}
+
+    raw_route = (route if route is not None else data.get('route')) or ''
+    raw_route = str(raw_route).strip()
+
+    if raw_route.startswith('/'):
+        return raw_route
+
+    event_key = raw_route.lower() if raw_route else str(data.get('type') or '').strip().lower()
+    if event_key in NOTIFICATION_EVENT_ROUTES:
+        return NOTIFICATION_EVENT_ROUTES[event_key]
+
+    resolved_type = _resolve_notification_type(notification_type, data)
+    return NOTIFICATION_TYPE_ROUTES.get(resolved_type, '')
 
 
 def send_fcm_notification(*, token: str, title: str, body: str, data: dict = None, route: str = None, user_id=None, notification_type: str = None):
@@ -214,9 +547,28 @@ def send_fcm_notification(*, token: str, title: str, body: str, data: dict = Non
     Send a push notification to a single FCM device token using the HTTP v1 API.
     Also saves a record in NotificationHistory.
     """
-    data_payload = data or {}
-    if route:
-        data_payload["route"] = route
+    data_payload = dict(data or {})
+    resolved_type = _resolve_notification_type(notification_type, data_payload)
+    resolved_route = resolve_notification_route(
+        route=route,
+        notification_type=resolved_type,
+        data=data_payload,
+    )
+    if resolved_route:
+        data_payload["route"] = resolved_route
+    elif "route" in data_payload and not str(data_payload.get("route") or "").startswith("/"):
+        data_payload["route"] = ""
+
+    if user_id and should_block_super_admin_notification(
+        user_id=user_id,
+        notification_type=notification_type,
+        data=data_payload,
+    ):
+        logger.debug(
+            "FCM/In-app notification blocked for super_admin user %s (type=%s, event=%s)",
+            user_id, notification_type, data_payload.get('type'),
+        )
+        return None
 
     if user_id:
         try:
@@ -226,7 +578,7 @@ def send_fcm_notification(*, token: str, title: str, body: str, data: dict = Non
                 title=title,
                 body=body,
                 data=data_payload,
-                notification_type=_resolve_notification_type(notification_type, data_payload),
+                notification_type=resolved_type,
             )
         except Exception as e:
             logger.error("FCM: Failed to save notification history: %s", e)
@@ -658,11 +1010,20 @@ def mark_approval_notification_as_read(
 #whatapp notifiation 
 from core.utils import queue_whatsapp_media, queue_whatsapp_template, queue_whatsapp_text 
 
-def send_whatsapp_text(*, to: str, body: str, delay_seconds: int = 0, user_id=None) -> Optional[str]:
+def send_whatsapp_text(*, to: str, body: str, delay_seconds: int = 0, user_id=None,
+                       notification_type: str = None, metadata: dict = None) -> Optional[str]:
     """Schedule a plain text WhatsApp message. Returns the ScheduledTask id
     (as a string) or None if `to` is empty. Mirrors send_fcm_notification's
     signature style."""
     if not to:
+        return None
+
+    if user_id and should_block_super_admin_notification(
+        user_id=user_id,
+        notification_type=notification_type,
+        data=metadata,
+    ):
+        logger.debug("WhatsApp text blocked for super_admin user %s", user_id)
         return None
  
     task = queue_whatsapp_text(to=to, body=body, delay_seconds=delay_seconds)
@@ -673,12 +1034,25 @@ def send_whatsapp_text(*, to: str, body: str, delay_seconds: int = 0, user_id=No
  
 def send_whatsapp_template(*, to: str, template_name: str, language_code: str = "en_US",
                             components: list = None, delay_seconds: int = 0,
-                            user_id=None, fallback_body: str = None) -> Optional[str]:
+                            user_id=None, fallback_body: str = None,
+                            notification_type: str = None, metadata: dict = None) -> Optional[str]:
     """Schedule a template WhatsApp message (works outside the 24h session
     window, unlike send_whatsapp_text).
     Pass `fallback_body` to automatically queue a plain-text message if the
     template send fails permanently in the scheduler."""
     if not to:
+        return None
+
+    if user_id and should_block_super_admin_notification(
+        user_id=user_id,
+        notification_type=notification_type,
+        data=metadata,
+        template_name=template_name,
+    ):
+        logger.debug(
+            "WhatsApp template '%s' blocked for super_admin user %s",
+            template_name, user_id,
+        )
         return None
  
     task = queue_whatsapp_template(
@@ -693,8 +1067,17 @@ def send_whatsapp_template(*, to: str, template_name: str, language_code: str = 
  
 def send_whatsapp_media(*, to: str, media_type: str, link: str = None, media_id: str = None,
                          caption: str = None, filename: str = None,
-                         delay_seconds: int = 0, user_id=None) -> Optional[str]:
+                         delay_seconds: int = 0, user_id=None,
+                         notification_type: str = None, metadata: dict = None) -> Optional[str]:
     if not to:
+        return None
+
+    if user_id and should_block_super_admin_notification(
+        user_id=user_id,
+        notification_type=notification_type,
+        data=metadata,
+    ):
+        logger.debug("WhatsApp media blocked for super_admin user %s", user_id)
         return None
  
     task = queue_whatsapp_media(
@@ -715,6 +1098,8 @@ def send_whatsapp_with_fallback(
     components: list = None,
     delay_seconds: int = 0,
     user_id=None,
+    notification_type: str = None,
+    metadata: dict = None,
 ) -> Optional[str]:
     """
     Send a WhatsApp message preferring a named template.
@@ -736,6 +1121,18 @@ def send_whatsapp_with_fallback(
     if not to:
         return None
 
+    if user_id and should_block_super_admin_notification(
+        user_id=user_id,
+        notification_type=notification_type,
+        data=metadata,
+        template_name=template_name,
+    ):
+        logger.debug(
+            "WhatsApp fallback (template=%s) blocked for super_admin user %s",
+            template_name, user_id,
+        )
+        return None
+
     if template_name:
         try:
             task_id = send_whatsapp_template(
@@ -746,6 +1143,8 @@ def send_whatsapp_with_fallback(
                 delay_seconds=delay_seconds,
                 user_id=user_id,
                 fallback_body=fallback_body,  # persisted in task_kwargs for scheduler-level fallback
+                notification_type=notification_type,
+                metadata=metadata,
             )
             logger.info(
                 "[WA] Template '%s' queued for %s (task=%s)",
@@ -764,6 +1163,8 @@ def send_whatsapp_with_fallback(
         body=fallback_body,
         delay_seconds=delay_seconds,
         user_id=user_id,
+        notification_type=notification_type,
+        metadata=metadata,
     )
  
  
@@ -782,6 +1183,8 @@ def notify_new_message_whatsapp(*, room_id: str, sender_name: str, content: str,
         to=recipient_phone,
         body=f"{sender_name}: {preview}",
         user_id=recipient_user_id,
+        notification_type='chat',
+        metadata={'type': 'new_message', 'room_id': str(room_id)},
     )
  
  
@@ -831,6 +1234,19 @@ def send_system_notification(
                 logger.warning("Notification failed: User %s not found.", user_id)
                 return
 
+            # Enforce super_admin allowlist across ALL channels (in-app, FCM, email, WhatsApp)
+            if should_block_super_admin_notification(
+                user=user,
+                notification_type=notification_type,
+                data=metadata,
+                template_name=whatsapp_template,
+            ):
+                logger.debug(
+                    "System notification blocked for super_admin user %s (type=%s, event=%s)",
+                    user.id, notification_type, (metadata or {}).get('type'),
+                )
+                return
+
             # 1. Send FCM Push Notification (and save NotificationHistory)
             send_fcm_notification(
                 token=getattr(user, 'fcm_token', None),
@@ -873,7 +1289,9 @@ def send_system_notification(
                         language_code=whatsapp_template_lang_code or 'en',
                         components=([{"type": "body", "parameters": [{"type": "text", "text": str(whatsapp_context.get(k, ''))} for k in whatsapp_context]}] if whatsapp_context else []),
                         user_id=str(user.id),
-                        delay_seconds=delay_seconds or 0
+                        delay_seconds=delay_seconds or 0,
+                        notification_type=notification_type,
+                        metadata=metadata,
                     )
                 elif whatsapp_media and getattr(user, 'phone', None):
                     send_whatsapp_media(
@@ -884,11 +1302,19 @@ def send_system_notification(
                         caption=whatsapp_media.get('caption'),
                         filename=whatsapp_media.get('filename'),
                         user_id=str(user.id),
-                        delay_seconds=delay_seconds or 0
+                        delay_seconds=delay_seconds or 0,
+                        notification_type=notification_type,
+                        metadata=metadata,
                     )
                 elif getattr(user, 'phone', None) and not (metadata and metadata.get('skip_whatsapp')):
                     # Fallback: send plain text WhatsApp if no template is specified and not skipped
-                    send_whatsapp_text(to=user.phone, body=body, user_id=str(user.id))
+                    send_whatsapp_text(
+                        to=user.phone,
+                        body=body,
+                        user_id=str(user.id),
+                        notification_type=notification_type,
+                        metadata=metadata,
+                    )
             except Exception as e:
                 logger.error("Failed to send WhatsApp notification to %s: %s", user.id, e)
 

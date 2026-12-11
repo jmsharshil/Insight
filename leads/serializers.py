@@ -102,16 +102,19 @@ class OdometerReadingSerializer(serializers.ModelSerializer):
     user_name = serializers.CharField(source='user.name', read_only=True)
     user_email = serializers.CharField(source='user.email', read_only=True)
     activity_date = serializers.DateField(source='activity.activity_date', read_only=True)
+    event_name = serializers.SerializerMethodField()
     vehicle_type_display = serializers.CharField(source='get_vehicle_type_display', read_only=True)
     approved_by_name = serializers.CharField(source='approved_by.name', read_only=True, default=None)
     rejected_by_name = serializers.CharField(source='rejected_by.name', read_only=True, default=None)
     start_odometer_photo = serializers.SerializerMethodField()
     end_odometer_photo = serializers.SerializerMethodField()
+    start_photo_coordinates = serializers.SerializerMethodField()
+    end_photo_coordinates = serializers.SerializerMethodField()
 
     class Meta:
         model = OdometerReading
         fields = [
-            'id', 'activity', 'activity_date', 'user', 'user_name', 'user_email',
+            'id', 'activity', 'activity_date', 'event_name', 'user', 'user_name', 'user_email',
             'vehicle_type', 'vehicle_type_display',
             'start_kms', 'end_kms', 'total_kms', 'expense_per_km', 'total_expense',
             'status', 'approved_by', 'approved_by_name', 'approved_at',
@@ -119,23 +122,58 @@ class OdometerReadingSerializer(serializers.ModelSerializer):
             'adjustment_reason',
             'payroll_run', 'payslip', 'is_paid',
             'start_odometer_photo', 'end_odometer_photo',
+            'start_photo_coordinates', 'end_photo_coordinates',
             'created_at', 'updated_at'
         ]
         read_only_fields = fields
 
+    def _get_photo_by_type(self, obj, photo_type):
+        activity = getattr(obj, 'activity', None)
+        if not activity:
+            return None
+        for photo in activity.photos.all():
+            if photo.photo_type == photo_type:
+                return photo
+        return None
+
+    def get_event_name(self, obj):
+        activity = getattr(obj, 'activity', None)
+        if not activity:
+            return None
+        if activity.name:
+            return activity.name
+        if activity.plan and activity.plan.type:
+            return activity.plan.type
+        return None
+
     def get_start_odometer_photo(self, obj):
-        photo = obj.activity.photos.filter(photo_type='start_odometer').first()
+        photo = self._get_photo_by_type(obj, 'start_odometer')
         if photo and photo.photo:
             request = self.context.get('request')
             return request.build_absolute_uri(photo.photo.url) if request else photo.photo.url
         return None
 
     def get_end_odometer_photo(self, obj):
-        photo = obj.activity.photos.filter(photo_type='end_odometer').first()
+        photo = self._get_photo_by_type(obj, 'end_odometer')
         if photo and photo.photo:
             request = self.context.get('request')
             return request.build_absolute_uri(photo.photo.url) if request else photo.photo.url
         return None
+
+    def _get_photo_coordinates(self, obj, photo_type):
+        photo = self._get_photo_by_type(obj, photo_type)
+        if photo and photo.latitude is not None and photo.longitude is not None:
+            return {
+                'latitude': str(photo.latitude),
+                'longitude': str(photo.longitude),
+            }
+        return None
+
+    def get_start_photo_coordinates(self, obj):
+        return self._get_photo_coordinates(obj, 'start_odometer')
+
+    def get_end_photo_coordinates(self, obj):
+        return self._get_photo_coordinates(obj, 'end_odometer')
 
 
 class OdometerApproveSerializer(serializers.Serializer):

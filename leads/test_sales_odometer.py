@@ -11,7 +11,7 @@ from rest_framework import status
 from attendance.models import EmployeeAttendanceRecord
 from auth_user.models import User, Organization, NotificationHistory
 from branch.models import Branch
-from leads.models import SalesDailyActivity, SalesActivityPhoto, OdometerReading
+from leads.models import SalesDailyPlan, SalesDailyActivity, SalesActivityPhoto, OdometerReading
 from payroll.models import PayrollRun, PaySlip
 from payroll.utils import (
     _get_odometer_expenses_for_user,
@@ -461,3 +461,87 @@ class SalesActivityAndOdometerTests(TestCase):
         items = res.data.get('data', [])
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]['notification_type'], 'sales')
+
+    def test_odometer_list_includes_event_name_and_photo_coordinates(self):
+        """Test GET /api/v1/sales/odometer-readings/ includes event_name and start/end photo coordinates."""
+        today = timezone.localdate()
+
+        # Case 1: activity.name set, both start and end odometer photos present
+        activity_named = SalesDailyActivity.objects.create(
+            user=self.sales_user1,
+            activity_date=today,
+            name="Morning School Visit",
+        )
+        SalesActivityPhoto.objects.create(
+            activity=activity_named,
+            photo_type='start_odometer',
+            photo=SimpleUploadedFile("start1.gif", TINY_GIF, content_type="image/gif"),
+            latitude=Decimal('23.022505'),
+            longitude=Decimal('72.571362'),
+            odometer_kms=Decimal('100.00'),
+        )
+        SalesActivityPhoto.objects.create(
+            activity=activity_named,
+            photo_type='end_odometer',
+            photo=SimpleUploadedFile("end1.gif", TINY_GIF, content_type="image/gif"),
+            latitude=Decimal('23.033863'),
+            longitude=Decimal('72.585022'),
+            odometer_kms=Decimal('140.00'),
+        )
+        reading1 = OdometerReading.objects.create(
+            activity=activity_named,
+            user=self.sales_user1,
+            start_kms=Decimal('100.00'),
+            end_kms=Decimal('140.00'),
+        )
+
+        # Case 2: activity.name blank -> falls back to plan.type; only start photo present
+        plan = SalesDailyPlan.objects.create(
+            user=self.sales_user1,
+            plan_date=today,
+            type="Seminar",
+        )
+        activity_from_plan = SalesDailyActivity.objects.create(
+            user=self.sales_user1,
+            activity_date=today,
+            name="",
+            plan=plan,
+        )
+        SalesActivityPhoto.objects.create(
+            activity=activity_from_plan,
+            photo_type='start_odometer',
+            photo=SimpleUploadedFile("start2.gif", TINY_GIF, content_type="image/gif"),
+            latitude=Decimal('22.303894'),
+            longitude=Decimal('70.802160'),
+            odometer_kms=Decimal('200.00'),
+        )
+        reading2 = OdometerReading.objects.create(
+            activity=activity_from_plan,
+            user=self.sales_user1,
+            start_kms=Decimal('200.00'),
+        )
+
+        self.client.force_authenticate(user=self.admin)
+        res = self.client.get(f'/api/v1/sales/odometer-readings/?user_id={self.sales_user1.id}')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+        by_id = {item['id']: item for item in res.data}
+
+        item1 = by_id[str(reading1.id)]
+        self.assertEqual(item1['event_name'], "Morning School Visit")
+        self.assertEqual(item1['start_photo_coordinates'], {
+            'latitude': '23.022505',
+            'longitude': '72.571362',
+        })
+        self.assertEqual(item1['end_photo_coordinates'], {
+            'latitude': '23.033863',
+            'longitude': '72.585022',
+        })
+
+        item2 = by_id[str(reading2.id)]
+        self.assertEqual(item2['event_name'], "Seminar")
+        self.assertEqual(item2['start_photo_coordinates'], {
+            'latitude': '22.303894',
+            'longitude': '70.802160',
+        })
+        self.assertIsNone(item2['end_photo_coordinates'])

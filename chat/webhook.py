@@ -102,11 +102,18 @@ class WhatsAppWebhookView(View):
 
         # ── Forward Webhook to CRM (Option 1) ──
         forward_url = getattr(settings, 'WHATSAPP_CRM_WEBHOOK_URL', None)
-        if forward_url:
+        already_forwarded = (
+            request.headers.get('X-Insight-Forwarded') == '1'
+            or request.headers.get('X-Forwarded-From-CRM') == '1'
+        )
+        if forward_url and not already_forwarded:
             def _forward_to_crm(p_body, p_headers):
                 try:
                     import requests
-                    f_headers = {'Content-Type': 'application/json'}
+                    f_headers = {
+                        'Content-Type': 'application/json',
+                        'X-Insight-Forwarded': '1',
+                    }
                     if 'X-Hub-Signature-256' in p_headers:
                         f_headers['X-Hub-Signature-256'] = p_headers['X-Hub-Signature-256']
                     requests.post(forward_url, json=p_body, headers=f_headers, timeout=10)
@@ -126,12 +133,30 @@ class WhatsAppWebhookView(View):
 
                 # ── Handle incoming messages ──
                 if 'messages' in value:
-                    contacts = {c['wa_id']: c.get('profile', {}).get('name', '')
-                                for c in value.get('contacts', [])}
+                    from core.utils import normalize_wa_phone
+                    contacts = {}
+                    for c in value.get('contacts', []):
+                        wa_id = c.get('wa_id', '')
+                        profile_name = c.get('profile', {}).get('name', '')
+                        if wa_id:
+                            contacts[wa_id] = profile_name
+                            wa_digits, wa_10 = normalize_wa_phone(wa_id)
+                            if wa_digits:
+                                contacts[wa_digits] = profile_name
+                            if wa_10:
+                                contacts[wa_10] = profile_name
                     for message in value['messages']:
+                        msg_from = message.get('from', '')
+                        from_digits, from_10 = normalize_wa_phone(msg_from)
+                        resolved_sender_name = (
+                            contacts.get(msg_from)
+                            or contacts.get(from_digits)
+                            or contacts.get(from_10)
+                            or ''
+                        )
                         self._handle_incoming_message(
                             message=message,
-                            sender_name=contacts.get(message.get('from'), ''),
+                            sender_name=resolved_sender_name,
                             phone_number_id=phone_number_id,
                         )
 
@@ -408,22 +433,11 @@ class WhatsAppWebhookView(View):
         Tries to match the sender phone number to a User in the system.
         """
         try:
-            from django.contrib.auth import get_user_model
-            User = get_user_model()
-
-            # Normalize: strip leading "91" country code if present for Indian numbers
-            phone_clean = sender_wa_id
-            if phone_clean.startswith('91') and len(phone_clean) == 12:
-                phone_clean = phone_clean[2:]
-
-            # Try to find user by phone
-            from django.db.models import Q
-            user = User.objects.filter(
-                Q(phone=sender_wa_id) |
-                Q(phone=phone_clean) |
-                Q(phone=f'+91{phone_clean}') |
-                Q(phone=f'+{sender_wa_id}')
-            ).first()
+            from core.utils import find_users_by_wa_phone
+            matched_users = find_users_by_wa_phone(sender_wa_id, active_only=False)
+            user = next((u for u in matched_users if getattr(u, 'is_active', False)), None) or (
+                matched_users[0] if matched_users else None
+            )
 
             from chat.models import WhatsAppMessage
             _, created = WhatsAppMessage.objects.get_or_create(

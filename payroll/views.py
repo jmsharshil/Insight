@@ -78,9 +78,12 @@ def _send_payslip_emails_async(payslips_list):
     logger = logging.getLogger(__name__)
 
     def _send():
+        from chat.notifications import is_super_admin_user
         for ps in payslips_list:
             recipient_user = ps.faculty.user if ps.faculty else ps.user
             if not recipient_user or not getattr(recipient_user, 'email', None):
+                continue
+            if is_super_admin_user(recipient_user):
                 continue
                 
             try:
