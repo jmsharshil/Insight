@@ -550,6 +550,12 @@ def _reportlab_receipt_pdf(context):
     ]))
     elements.append(footer_table)
 
+    # Measure exact vertical offset of the bottom of the orange RECEIPT bar
+    # so the watermark logo starts cleanly right underneath it.
+    _, header_h = header_table.wrap(doc.width, doc.height)
+    _, title_h = title_table.wrap(doc.width, doc.height)
+    receipt_bar_offset_from_top = doc.topMargin + header_h + (5 * mm) + title_h
+
     # Background institute logo watermark (drawn before page flowables)
     wm_bytes = _get_watermark_logo_png_bytes(
         context.get('logo_url') or DEFAULT_RECEIPT_LOGO_URL,
@@ -562,20 +568,21 @@ def _reportlab_receipt_pdf(context):
         try:
             from reportlab.lib.utils import ImageReader
             page_w, page_h = doc_obj.pagesize
-            max_box = 20.8 * cm
-            x = (page_w - max_box) / 2.0
-            # Center large logo prominently behind the receipt body (below header, above footer)
-            y = (page_h * 0.56) - (max_box / 2.0)
+            top_y = page_h - receipt_bar_offset_from_top - (3 * mm)
+            max_w = 19.8 * cm
+            max_h = min(20.8 * cm, max(top_y - doc_obj.bottomMargin, 5 * cm))
+            x = (page_w - max_w) / 2.0
+            y = top_y - max_h
             canvas_obj.saveState()
             canvas_obj.drawImage(
                 ImageReader(BytesIO(wm_bytes)),
                 x,
                 y,
-                width=max_box,
-                height=max_box,
+                width=max_w,
+                height=max_h,
                 mask='auto',
                 preserveAspectRatio=True,
-                anchor='c',
+                anchor='n',
             )
             canvas_obj.restoreState()
         except Exception as wm_err:
