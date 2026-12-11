@@ -64,6 +64,7 @@ def send_sales_plan_reminders():
                     'type': 'sales_plan_reminder',
                     'plan_date': str(plan.plan_date),
                     'reminder_type': 'two_days_before',
+                    'skip_whatsapp': True,
                 },
                 notification_type='sales',
             )
@@ -120,6 +121,7 @@ def send_sales_plan_reminders():
                     'type': 'sales_plan_reminder',
                     'plan_date': str(plan.plan_date),
                     'reminder_type': 'one_day_before',
+                    'skip_whatsapp': True,
                 },
                 notification_type='sales',
             )
@@ -176,6 +178,7 @@ def send_sales_plan_reminders():
                     'type': 'sales_plan_reminder',
                     'plan_date': str(plan.plan_date),
                     'reminder_type': 'day_of_event',
+                    'skip_whatsapp': True,
                 },
                 notification_type='sales',
             )
@@ -282,6 +285,7 @@ def send_custom_sales_plan_reminders():
                     'reminder_id': str(reminder.id),
                     'type': 'sales_plan_custom_reminder',
                     'plan_date': str(plan.plan_date),
+                    'skip_whatsapp': True,
                 },
                 notification_type='sales',
             )

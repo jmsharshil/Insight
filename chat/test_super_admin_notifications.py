@@ -508,19 +508,19 @@ class SuperAdminNotificationRestrictionTests(TestCase):
         self.assertEqual(NotificationHistory.objects.filter(user=self.cmo).count(), 1)
         self.assertEqual(NotificationHistory.objects.filter(user=self.super_admin).count(), 1)
 
-        # Step 2: when CMO approves, Super Admin receives Step 2 WhatsApp template (is_step2=True) + in-app notification
+        # Step 2: when CMO approves, Super Admin receives ONE short status text + in-app notification
+        # (and does NOT re-send the Approve/Reject template since Super Admin already got it initially)
         mock_wa_sales_att.reset_mock()
+        mock_wa_text.reset_mock()
         approval.cmo_approved_by = self.cmo
         send_sales_attendance_cmo_approved_to_super_admins(approval)
 
-        step2_recipients = [call.args[1].id for call in mock_wa_sales_att.call_args_list]
-        self.assertIn(self.super_admin.id, step2_recipients)
-        self.assertIn(self.additional_sa.id, step2_recipients)
-        for call in mock_wa_sales_att.call_args_list:
-            self.assertTrue(call.kwargs.get("is_step2"))
+        mock_wa_sales_att.assert_not_called()
+        step2_wa_phones = [call.kwargs.get("to") for call in mock_wa_text.call_args_list]
+        self.assertIn(self.super_admin.phone, step2_wa_phones)
+        self.assertIn(self.additional_sa.phone, step2_wa_phones)
+        self.assertEqual(step2_wa_phones.count(self.super_admin.phone), 1)
         self.assertEqual(NotificationHistory.objects.filter(user=self.super_admin).count(), 2)
-        # No duplicate plain-text WhatsApp sent alongside the template
-        mock_wa_text.assert_not_called()
 
     # ── 7. Onboarding Level 2 payment WhatsApp blocked for super_admin ───────
 
