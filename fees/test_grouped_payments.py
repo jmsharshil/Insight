@@ -971,6 +971,249 @@ class ChequePaymentFlowTest(TestCase):
         self.assertEqual(pay_data['payments'][1]['payment_mode'], 'cash')
         self.assertIsNotNone(pay_data['payments'][1]['payment_proof_url'])
 
+    @patch('fees.services.send_payment_receipt')
+    @patch('fees.razorpay_service.send_admission_payment_notification')
+    @patch('fees.razorpay_service.transfer_payment_to_linked_account')
+    @patch('fees.razorpay_service.create_payment_link')
+    @patch('onboarding.utils.send_student_login_credentials')
+    @patch('onboarding.utils.send_parent_login_credentials')
+    @patch('chat.notifications.send_whatsapp_with_fallback')
+    @patch('core.sender.send_email')
+    def test_cheque_bounced_then_razorpay_online_token_keeps_45000_remaining_and_no_bounced_receipt(
+        self,
+        mock_email,
+        mock_wa,
+        mock_parent_cred,
+        mock_student_cred,
+        mock_create_link,
+        mock_transfer,
+        mock_adm_notif,
+        mock_receipt,
+    ):
+        """
+        Regression test for:
+        Total fees = 60,000, token = 15,000.
+        1. Student pays 15,000 token by cheque -> cheque bounces.
+        2. Student returns to admission form, switches to online, pays 15,000 via Razorpay.
+        Expected:
+        - Bounced cheque stays status='bounced', has NO payment_document, and NEVER receives a receipt.
+        - Razorpay payment is status='verified' (15,000) and ONLY it gets a receipt.
+        - StudentFee.amount_paid == 15,000 and amount_due == 45,000 (NOT 30,000).
+        - Admission.paid_amount == 15,000 and remaining_fees == 45,000 (NOT 30,000).
+        - /api/v1/payments/<admission_id>/ reports total_paid=15000.00, remaining_fees=45000.00.
+        """
+        from fees.razorpay_service import process_payment_link_paid_event
+        from onboarding.utils import sync_admission_payment
+
+        self.fee_structure.total_amount = Decimal('60000.00')
+        self.fee_structure.institute_fees_all_modules = Decimal('60000.00')
+        self.fee_structure.token_amount = Decimal('15000.00')
+        self.fee_structure.save()
+
+        self.admission.dob = date(2005, 5, 15)
+        self.admission.payment_type = 'token'
+        self.admission.payment_choice = 'cheque'
+        self.admission.payment_amount = Decimal('15000.00')
+        self.admission.transaction_id = 'CHQ-TOKEN-001'
+        self.admission.payment_screenshot = SimpleUploadedFile(
+            'cheque_token.jpg', b'\xff\xd8\xff\xe0cheque-token', content_type='image/jpeg'
+        )
+        self.admission.save()
+
+        # 1. Create pending cheque payment and bounce it (collected -> deposited -> bounced)
+        cheque_payment = sync_admission_payment(self.admission, force=True)
+        self.assertIsNotNone(cheque_payment)
+        self.assertEqual(cheque_payment.amount, Decimal('15000.00'))
+        self.assertEqual(cheque_payment.payment_mode, 'cheque')
+
+        self.assertEqual(
+            self.acc_client.post(
+                f'/api/v1/payments/{cheque_payment.id}/verify/',
+                data={'status': 'collected'},
+                content_type='application/json',
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.acc_client.post(
+                f'/api/v1/payments/{cheque_payment.id}/verify/',
+                data={
+                    'status': 'deposited',
+                    'payer_bank_name': 'HDFC Bank',
+                    'cheque_number': 'CHQ-15000',
+                    'name_on_cheque': 'Meera Joshi',
+                    'cheque_date': '2026-12-01',
+                    'deposited_amount': '15000.00',
+                    'deposit_bank_account': str(self.bank_account.id),
+                },
+                content_type='application/json',
+            ).status_code,
+            200,
+        )
+        bounce_res = self.acc_client.post(
+            f'/api/v1/payments/{cheque_payment.id}/verify/',
+            data={'status': 'bounced', 'bounce_reason': 'Insufficient funds'},
+            content_type='application/json',
+        )
+        self.assertEqual(bounce_res.status_code, 200)
+        # Cheque bounce email must use valid send_email kwargs (to=, text=)
+        bounce_email_calls = [
+            call for call in mock_email.call_args_list
+            if 'Cheque Bounced' in str(call.kwargs.get('subject', ''))
+        ]
+        self.assertEqual(len(bounce_email_calls), 1)
+        self.assertIn('to', bounce_email_calls[0].kwargs)
+        self.assertIn('text', bounce_email_calls[0].kwargs)
+
+        cheque_payment.refresh_from_db()
+        self.admission.refresh_from_db()
+        self.assertEqual(cheque_payment.status, 'bounced')
+        self.assertEqual(self.admission.status, 'payment_pending')
+        self.assertIsNone(self.admission.payment_choice)
+
+        # 1b. Simulate user returning to admission form and saving/patching form BEFORE switching
+        # to online (including if frontend submits stale payment_choice='cheque' with no proof).
+        # Must NOT create a phantom 2nd approval_pending cheque payment!
+        form_patch_res = self.sa_client.patch(
+            f'/api/v1/admissions/{self.admission.id}/',
+            data={'payment_choice': 'cheque', 'payment_type': 'token'},
+            content_type='application/json',
+        )
+        self.assertEqual(form_patch_res.status_code, 200)
+        self.assertEqual(
+            Payment.objects.filter(admission=self.admission).count(),
+            1,
+            "Form PATCH after cheque bounce must NOT create a phantom second cheque Payment!",
+        )
+
+        # 2. User arrives again on admission form, selects online, and generates Razorpay link
+        mock_create_link.return_value = {
+            'success': True,
+            'data': {
+                'id': 'plink_retry_15k',
+                'short_url': 'https://rzp.io/i/retry15k',
+            },
+        }
+        setup_res = self.sa_client.post(
+            f'/api/v1/admissions/{self.admission.id}/setup/',
+            data={'payment_choice': 'online', 'payment_type': 'token'},
+            content_type='application/json',
+        )
+        self.assertEqual(setup_res.status_code, 200)
+        self.admission.refresh_from_db()
+        self.assertEqual(self.admission.payment_choice, 'online')
+        self.assertEqual(self.admission.razorpay_payment_link_id, 'plink_retry_15k')
+        self.assertEqual(Payment.objects.filter(admission=self.admission).count(), 1)
+        setup_history = setup_res.json()['data']['payment_history']
+        self.assertEqual(len(setup_history), 2, f'Expected only bounced + online link, got: {setup_history}')
+        self.assertEqual(setup_history[0]['status'], 'bounced')
+        self.assertEqual(setup_history[1]['event'], 'payment_link_created')
+        self.assertEqual(setup_history[1]['payment_choice'], 'online')
+
+        # 3. User pays 15,000 via Razorpay webhook
+        webhook_payload = {
+            'event': 'payment_link.paid',
+            'payload': {
+                'payment_link': {
+                    'entity': {
+                        'id': 'plink_retry_15k',
+                        'reference_id': f'ADM_{self.admission.id}_retry',
+                        'amount_paid': 1500000,
+                    }
+                },
+                'payment': {
+                    'entity': {
+                        'id': 'pay_rzp_retry_15k',
+                        'amount': 1500000,
+                    }
+                },
+            },
+        }
+        proc_res = process_payment_link_paid_event(webhook_payload, async_dispatch=False)
+        self.assertTrue(proc_res['success'], proc_res)
+
+        # 4. Assert bounced cheque was NEVER flipped to verified and NEVER received a receipt
+        cheque_payment.refresh_from_db()
+        self.assertEqual(cheque_payment.status, 'bounced')
+        self.assertFalse(bool(cheque_payment.payment_document and cheque_payment.payment_document.name))
+
+        online_payment = Payment.objects.get(admission=self.admission, transaction_ref='pay_rzp_retry_15k')
+        self.assertEqual(online_payment.status, 'verified')
+        self.assertEqual(online_payment.payment_mode, 'online')
+        self.assertEqual(online_payment.amount, Decimal('15000.00'))
+
+        # send_payment_receipt must NEVER have been called with the bounced cheque payment
+        for call in mock_receipt.call_args_list:
+            passed_payment = call.args[0] if call.args else call.kwargs.get('payment')
+            self.assertNotEqual(
+                passed_payment.id,
+                cheque_payment.id,
+                "send_payment_receipt was erroneously called for the bounced cheque!",
+            )
+            self.assertEqual(passed_payment.id, online_payment.id)
+        self.assertGreaterEqual(mock_receipt.call_count, 1)
+
+        # 5. Assert remaining fees == 45,000 (60,000 - 15,000), NOT 30,000!
+        self.admission.refresh_from_db()
+        self.assertEqual(self.admission.status, 'enrolled')
+        self.assertEqual(self.admission.paid_amount, Decimal('15000.00'))
+        self.assertEqual(self.admission.remaining_fees, Decimal('45000.00'))
+
+        student = Student.objects.get(admission=self.admission)
+        student_fee = StudentFee.objects.get(student=student)
+        self.assertEqual(student_fee.total_amount, Decimal('60000.00'))
+        self.assertEqual(student_fee.amount_paid, Decimal('15000.00'))
+        self.assertEqual(student_fee.amount_due, Decimal('45000.00'))
+        self.assertEqual(student_fee.status, 'partial')
+
+        # 6. Assert API responses match 15,000 paid and 45,000 remaining
+        pay_res = self.sa_client.get(f'/api/v1/payments/{self.admission.id}/')
+        self.assertEqual(pay_res.status_code, 200)
+        pay_data = pay_res.json()['data']
+        self.assertEqual(pay_data['total_fees'], '60000.00')
+        self.assertEqual(pay_data['total_paid'], '15000.00')
+        self.assertEqual(pay_data['remaining_fees'], '45000.00')
+        self.assertEqual(pay_data['payment_count'], 2)
+        statuses_by_mode = {p['payment_mode']: p['status'] for p in pay_data['payments']}
+        self.assertEqual(statuses_by_mode, {'cheque': 'bounced', 'online': 'verified'})
+
+        adm_res = self.sa_client.get(f'/api/v1/admissions/{self.admission.id}/')
+        self.assertEqual(adm_res.status_code, 200)
+        adm_data = adm_res.json()['data']
+        self.assertEqual(Decimal(str(adm_data['paid_amount'])), Decimal('15000.00'))
+        self.assertEqual(Decimal(str(adm_data['remaining_fees'])), Decimal('45000.00'))
+
+    @patch('fees.pdf_services.generate_payment_receipt_pdf')
+    @patch('core.sender.send_email')
+    def test_bounced_cheque_cannot_generate_or_regenerate_fee_receipt(self, mock_email, mock_pdf):
+        from fees.services import send_payment_receipt
+
+        bounced_cheque = Payment.objects.create(
+            admission=self.admission,
+            amount=Decimal('15000.00'),
+            payment_mode='cheque',
+            transaction_ref='CHQ-BOUNCE-RCPT',
+            cheque_number='CHQ-BOUNCE-RCPT',
+            status='bounced',
+            bounce_reason='Insufficient funds',
+            payment_date=date(2026, 12, 1),
+        )
+
+        # Direct call to send_payment_receipt must do nothing for bounced payments
+        send_payment_receipt(bounced_cheque, force_regenerate=True, resend_notifications=True)
+        self.assertFalse(mock_pdf.called)
+        self.assertFalse(mock_email.called)
+
+        # Regenerate receipt API endpoint must reject bounced payments with 400
+        regen_res = self.sa_client.post(
+            f'/api/v1/payments/{bounced_cheque.id}/regenerate-receipt/',
+            content_type='application/json',
+        )
+        self.assertEqual(regen_res.status_code, 400)
+        self.assertFalse(regen_res.json()['success'])
+        self.assertFalse(mock_pdf.called)
+        self.assertFalse(mock_email.called)
+
 
 
 class BankAccountRotationCycleTest(TestCase):

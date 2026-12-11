@@ -396,8 +396,8 @@ def send_admission_payment_notification(
             try:
                 from .models import Payment as _Payment
                 from django.core.files.base import ContentFile as _ContentFile
-                # Prefer the payment that matches this specific Razorpay transaction ID
-                _qs = _Payment.objects.filter(admission=admission)
+                # Prefer the active payment that matches this specific Razorpay transaction ID
+                _qs = _Payment.objects.filter(admission=admission).exclude(status__in=('bounced', 'rejected'))
                 if rp_payment_id:
                     adm_payment_obj = _qs.filter(transaction_ref=rp_payment_id).first()
                 if adm_payment_obj is None:
@@ -979,7 +979,7 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
             from auth_user.models import User as AuthUser
             from students.models import Student
             from students.utils import StudentService
-            from .models import Payment, StudentFee
+            from .models import Payment, StudentFee, FINAL_APPROVED_PAYMENT_STATUSES
             from .services import send_payment_receipt
             from django.db.models import Sum
 
@@ -1014,7 +1014,7 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
                     ).order_by('-created_at').first()
                 previous_total = Payment.objects.filter(
                     admission=admission,
-                    status='verified',
+                    status__in=FINAL_APPROVED_PAYMENT_STATUSES,
                 ).exclude(transaction_ref=rp_payment_id).aggregate(
                     total=Sum('amount'),
                 )['total'] or Decimal('0')
@@ -1030,13 +1030,14 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
                     payment_note += f". {token_note}"
                     history_note += f". {token_note}"
 
+                admission.payment_choice = 'online'
                 admission.transaction_id = rp_payment_id
                 admission.payment_note = payment_note
                 admission.payment_submitted_at = admission.payment_submitted_at or now
                 admission.payment_amount = cumulative_paid
                 admission.razorpay_payment_id = rp_payment_id
                 save_fields = [
-                    'transaction_id', 'payment_note', 'payment_submitted_at', 'payment_amount',
+                    'payment_choice', 'transaction_id', 'payment_note', 'payment_submitted_at', 'payment_amount',
                     'razorpay_payment_id', 'updated_at',
                 ]
                 if not is_partial:
@@ -1048,7 +1049,39 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
                 admission.save(update_fields=save_fields)
 
                 student = Student.objects.filter(admission=admission).first()
+                try:
+                    from onboarding.utils import cleanup_unsubmitted_offline_payments
+                    cleanup_unsubmitted_offline_payments(admission)
+                except Exception as cleanup_err:
+                    logger.warning(
+                        f"[Razorpay] Failed cleaning stale offline payments for admission {admission.id}: {cleanup_err}"
+                    )
                 payment = existing_payment
+                payment_created_here = payment is None
+                if payment_created_here:
+                    payment = Payment.objects.create(
+                        admission=admission,
+                        student=student,
+                        amount=transaction_amount,
+                        payment_mode='online',
+                        transaction_ref=rp_payment_id,
+                        status='verified',
+                        verified_at=now,
+                        payment_date=now.date(),
+                        note=f"Auto-verified via Razorpay: {rp_payment_id}",
+                    )
+                else:
+                    payment.admission = payment.admission or admission
+                    payment.student = student or payment.student
+                    payment.amount = transaction_amount
+                    payment.payment_mode = 'online'
+                    payment.transaction_ref = rp_payment_id
+                    payment.status = 'verified'
+                    payment.verified_at = payment.verified_at or now
+                    payment.payment_date = now.date()
+                    payment.note = f"Auto-verified via Razorpay: {rp_payment_id}"
+                    payment.save()
+
                 if not is_partial:
                     if admission.status != 'enrolled':
                         AdmissionService.update_status(
@@ -1097,46 +1130,24 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
                             f"Student profile was not created for admission {adm_id}."
                         )
 
-                    if payment is None:
-                        payment = Payment.objects.filter(
-                            admission=admission,
-                            transaction_ref=rp_payment_id,
-                        ).first()
+                    payment.refresh_from_db()
 
-                payment_created_here = payment is None
-                if payment_created_here:
-                    payment = Payment.objects.create(
-                        admission=admission,
-                        student=student,
-                        amount=transaction_amount,
-                        payment_mode='online',
-                        transaction_ref=rp_payment_id,
-                        status='verified',
-                        verified_at=now,
-                        payment_date=now.date(),
-                        note=f"Auto-verified via Razorpay: {rp_payment_id}",
-                    )
-                else:
-                    payment.admission = payment.admission or admission
-                    payment.student = student or payment.student
-                    payment.amount = transaction_amount
-                    payment.payment_mode = 'online'
-                    payment.transaction_ref = rp_payment_id
-                    payment.status = 'verified'
-                    payment.verified_at = payment.verified_at or now
-                    payment.payment_date = now.date()
-                    payment.note = f"Auto-verified via Razorpay: {rp_payment_id}"
-                    payment.save()
-
-                if student and not payment.student_fee_id:
-                    student_fee = StudentFee.objects.filter(student=student).order_by('-created_at').first()
-                    if student_fee:
-                        payment.student_fee = student_fee
-                        payment.save(update_fields=['student_fee', 'updated_at'])
+                if student:
+                    link_fields = []
+                    if not payment.student_id:
+                        payment.student = student
+                        link_fields.append('student')
+                    if not payment.student_fee_id:
+                        student_fee = StudentFee.objects.filter(student=student).order_by('-created_at').first()
+                        if student_fee:
+                            payment.student_fee = student_fee
+                            link_fields.append('student_fee')
+                    if link_fields:
+                        payment.save(update_fields=link_fields + ['updated_at'])
 
                 total_paid = Payment.objects.filter(
                     admission=admission,
-                    status='verified',
+                    status__in=FINAL_APPROVED_PAYMENT_STATUSES,
                 ).aggregate(total=Sum('amount'))['total'] or Decimal('0')
                 admission.payment_amount = total_paid
                 admission.save(update_fields=['payment_amount', 'updated_at'])

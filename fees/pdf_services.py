@@ -562,17 +562,15 @@ def _reportlab_receipt_pdf(context):
         try:
             from reportlab.lib.utils import ImageReader
             page_w, page_h = doc_obj.pagesize
-            max_box = 12.5 * cm
-            cx = page_w / 2.0
+            max_box = 10.5 * cm
+            x = (page_w - max_box) / 2.0
             # Center in the main receipt body area (slightly below the header)
-            cy = page_h * 0.48
+            y = (page_h - max_box) * 0.46
             canvas_obj.saveState()
-            canvas_obj.translate(cx, cy)
-            canvas_obj.rotate(35)
             canvas_obj.drawImage(
                 ImageReader(BytesIO(wm_bytes)),
-                -max_box / 2.0,
-                -max_box / 2.0,
+                x,
+                y,
                 width=max_box,
                 height=max_box,
                 mask='auto',

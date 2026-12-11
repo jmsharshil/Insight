@@ -70,7 +70,14 @@ def get_payment_screenshot_url(admission) -> str:
         field = getattr(admission, 'payment_screenshot', None)
         if not field:
             from fees.models import Payment
-            p = Payment.objects.filter(admission=admission).exclude(payment_proof='').exclude(payment_proof__isnull=True).first()
+            p = (
+                Payment.objects.filter(admission=admission)
+                .exclude(status__in=('bounced', 'rejected'))
+                .exclude(payment_proof='')
+                .exclude(payment_proof__isnull=True)
+                .order_by('-created_at')
+                .first()
+            )
             if p and p.payment_proof:
                 field = p.payment_proof
 
@@ -495,7 +502,9 @@ def handle_admission_payment_whatsapp_approval(sender_wa_id: str, payload_str: s
             user=approver,
         )
         from fees.models import Payment
-        Payment.objects.filter(admission=admission).exclude(status__in=['verified', 'refunded']).update(
+        Payment.objects.filter(admission=admission).exclude(
+            status__in=['verified', 'approved', 'credited', 'bounced', 'refunded']
+        ).update(
             status='rejected',
             note=reject_note,
         )
@@ -573,9 +582,14 @@ def handle_admission_payment_whatsapp_approval(sender_wa_id: str, payload_str: s
                 'note': level1_note,
             })
 
-            # Synchronize Payment status to level_1_approved
+            # Synchronize active Payment status to level_1_approved (never touch bounced/rejected)
             from fees.models import Payment
-            payment = Payment.objects.filter(admission=admission).first()
+            payment = (
+                Payment.objects.filter(admission=admission)
+                .exclude(status__in=('bounced', 'rejected'))
+                .order_by('-created_at')
+                .first()
+            )
             if payment:
                 payment.status = 'level_1_approved'
                 payment.verified_by = approver
@@ -711,7 +725,12 @@ def handle_admission_payment_whatsapp_approval(sender_wa_id: str, payload_str: s
             if 'student' in locals() and student and hasattr(student, 'student_fees'):
                 student_fee = student.student_fees.first()
 
-            payment = Payment.objects.filter(admission=admission).first()
+            payment = (
+                Payment.objects.filter(admission=admission)
+                .exclude(status__in=('bounced', 'rejected'))
+                .order_by('-created_at')
+                .first()
+            )
             if payment:
                 payment.status = 'verified'
                 if student_user and 'student' in locals() and student:
