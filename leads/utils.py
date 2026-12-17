@@ -8,7 +8,7 @@ from .models import Lead, LeadStage, LeadAssignmentLog, STAGE_NEW
 logger = logging.getLogger(__name__)
 
 # Azure Blob URL of the brochure PDF sent with the `contact_form_brochure_` WhatsApp template
-CONTACT_FORM_BROCHURE_URL = ""
+CONTACT_FORM_BROCHURE_URL = "https://insightsinstitutes.blob.core.windows.net/media/Receipt_RCT-202612-0010.pdf"
 
 
 class LeadService:
