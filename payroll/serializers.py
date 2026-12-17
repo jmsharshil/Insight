@@ -303,11 +303,16 @@ class PaySlipSerializer(serializers.ModelSerializer):
             start = max(leave.from_date, month_start)
             end = min(leave.to_date, month_end)
             days = Decimal('0.5') if leave.is_half_day else Decimal(str((end - start).days + 1))
+            is_sw = bool(getattr(leave, 'is_sandwich', False)) or leave.leave_type == 'sandwich'
             notes.append({
                 'date_from': str(start),
                 'date_to': str(end),
                 'leave_type': leave.leave_type,
-                'is_unpaid': leave.leave_type in ('unpaid', 'casual'),
+                'effective_leave_type': 'sandwich' if is_sw else leave.leave_type,
+                'is_sandwich': is_sw,
+                'sandwich_days': float(getattr(leave, 'sandwich_days', 0) or 0),
+                'sandwich_dates': list(getattr(leave, 'sandwich_dates', []) or []),
+                'is_unpaid': leave.leave_type in ('unpaid', 'casual', 'sandwich'),
                 'is_half_day': leave.is_half_day,
                 'days': float(days),
             })

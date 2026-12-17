@@ -1441,6 +1441,7 @@ class OdometerReadingApproveView(APIView):
                 record_id=reading.id,
                 is_final=True,
                 exclude_user=reading.user,
+                action_status='approved',
             )
         except Exception as notif_e:
             logger.error(f"Failed to mark odometer approval notification as read: {notif_e}")
@@ -1513,6 +1514,7 @@ class OdometerReadingRejectView(APIView):
                 record_id=reading.id,
                 is_final=True,
                 exclude_user=reading.user,
+                action_status='rejected',
             )
         except Exception as notif_e:
             logger.error(f"Failed to mark odometer rejection notification as read: {notif_e}")
@@ -1656,6 +1658,7 @@ class MonthlyOdometerApproveView(APIView):
                     record_id=reading.id,
                     is_final=True,
                     exclude_user=target_user,
+                    action_status='approved',
                 )
         except Exception as notif_e:
             logger.error(f"Failed to mark monthly odometer approval notifications as read: {notif_e}")
@@ -1838,6 +1841,7 @@ class MonthlyOdometerRejectView(APIView):
                     record_id=rid,
                     is_final=True,
                     exclude_user=target_user,
+                    action_status='rejected',
                 )
         except Exception as notif_e:
             logger.error(f"Failed to mark monthly odometer rejection notifications as read: {notif_e}")
@@ -2993,6 +2997,7 @@ class LeadTransferRequestReviewView(APIView):
                 record_id=str(lead_id),
                 user=request.user,
                 is_final=True,
+                action_status='completed',
             )
         except Exception as exc:
             logger.error(f"Failed to mark lead reassignment notification as read: {exc}")
@@ -3108,9 +3113,11 @@ class SalesAttendanceApprovalApproveView(APIView):
             mark_approval_notification_as_read(
                 approval_type='sales_attendance',
                 record_id=approval.id,
+                user=request.user if not is_final else None,
                 step=1 if not is_final else None,
                 is_final=is_final,
                 exclude_user=approval.user,
+                action_status='approved',
             )
         except Exception as notif_e:
             logger.error(f"Failed to mark sales attendance notification as read: {notif_e}")
@@ -3156,6 +3163,7 @@ class SalesAttendanceApprovalRejectView(APIView):
                 record_id=approval.id,
                 is_final=True,
                 exclude_user=approval.user,
+                action_status='rejected',
             )
         except Exception as notif_e:
             logger.error(f"Failed to mark sales attendance rejection notification as read: {notif_e}")

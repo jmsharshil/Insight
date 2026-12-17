@@ -6,7 +6,7 @@ import uuid
 
 from django.conf import settings
 from django.db import models
-from django.core.validators import MaxValueValidator, MinValueValidator
+from django.core.validators import MinValueValidator
 from django.utils import timezone
 
 from onboarding.models import Admission
@@ -66,6 +66,11 @@ def student_photo_path(instance, filename):
 
 def id_card_path(instance, filename):
     return f"students/{instance.student.admission_number}/id_card/{filename}"
+
+
+def course_upgrade_result_path(instance, filename):
+    adm = instance.student.admission_number if instance.student_id else 'unknown'
+    return f"students/{adm}/upgrade_results/{filename}"
 
 
 # ── Admission Number Generator ────────────────────────────────────────────────
@@ -164,8 +169,8 @@ class Student(models.Model):
         )
     cseet_marks = models.DecimalField(
         max_digits=5, decimal_places=2, null=True, blank=True,
-        validators=[MinValueValidator(0), MaxValueValidator(100)],
-        verbose_name='CSEET Marks (%)'
+        validators=[MinValueValidator(0)],
+        verbose_name='CSEET Marks'
     )
     cs_executive_registration_no = models.CharField(
         max_length=50, blank=True,
@@ -177,8 +182,8 @@ class Student(models.Model):
     )
     cs_executive_marks = models.DecimalField(
         max_digits=5, decimal_places=2, null=True, blank=True,
-        validators=[MinValueValidator(0), MaxValueValidator(100)],
-        verbose_name='CS Executive Marks (%)'
+        validators=[MinValueValidator(0)],
+        verbose_name='CS Executive Marks'
     )
     cs_professional_registration_no = models.CharField(
         max_length=50, blank=True,
@@ -190,8 +195,8 @@ class Student(models.Model):
     )
     cs_professional_marks = models.DecimalField(
         max_digits=5, decimal_places=2, null=True, blank=True,
-        validators=[MinValueValidator(0), MaxValueValidator(100)],
-        verbose_name='CS Professional Marks (%)'
+        validators=[MinValueValidator(0)],
+        verbose_name='CS Professional Marks'
     )
 
     # ── Photo (mandatory for ID card) ─────────────────────────────────────────
@@ -406,7 +411,7 @@ UPGRADE_STATUS_CHOICES = [
 
 class CourseUpgrade(models.Model):
     """
-    Tracks a student's upgrade from CSEET → CS Executive.
+    Tracks a student's course upgrade (CSEET → CS Executive, CS Executive → CS Professional).
     The actual transfer happens only after the upgrade fee payment is verified.
     """
     id           = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -442,9 +447,15 @@ class CourseUpgrade(models.Model):
         settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
         related_name='completed_upgrades',
     )
-    initiated_at  = models.DateTimeField(auto_now_add=True)
-    completed_at  = models.DateTimeField(null=True, blank=True)
-    notes         = models.TextField(blank=True)
+    initiated_at    = models.DateTimeField(auto_now_add=True)
+    completed_at    = models.DateTimeField(null=True, blank=True)
+    result_document = models.FileField(
+        upload_to=course_upgrade_result_path,
+        null=True,
+        blank=True,
+        help_text='Uploaded passing result/marksheet for the previous course',
+    )
+    notes           = models.TextField(blank=True)
 
     class Meta:
         db_table = 'student_course_upgrades'

@@ -19,7 +19,7 @@ from .models import (
     FeeStructure, StudentFee,
     InstallmentPlan, InstallmentItem,
     Payment, Refund, BankAccount,
-    FEE_STATUS_CHOICES, FINAL_APPROVED_PAYMENT_STATUSES,
+    FEE_STATUS_CHOICES, FINAL_APPROVED_PAYMENT_STATUSES, PENDING_PAYMENT_STATUSES,
 )
 from .serializers import (
     FeeStructureListSerializer, FeeStructureDetailSerializer, FeeStructureCreateUpdateSerializer,
@@ -322,9 +322,29 @@ class InstallmentPlanListView(APIView):
         return paginate_queryset(queryset, request, InstallmentPlanListSerializer)
 
 
+INSTALLMENT_PLAN_CREATOR_ROLES = {
+    'super_admin',
+    'admin',
+    'accountant',
+    'branch_manager',
+    'admin_senior_executive',
+    'admin_executive',
+}
+
+
 class InstallmentPlanCreateView(APIView):
 
     def post(self, request):
+        from onboarding.notifications import user_has_payment_role
+        if not user_has_payment_role(request.user, INSTALLMENT_PLAN_CREATOR_ROLES):
+            return Response(
+                {
+                    'success': False,
+                    'message': 'Permission denied. Only Admin or Accountant can create an installment plan.',
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         serializer = InstallmentPlanCreateSerializer(data=request.data)
         if not serializer.is_valid():
             return Response(
@@ -450,6 +470,7 @@ class InstallmentPlanApproveView(APIView):
                 approval_type='installment_plan',
                 record_id=plan.id,
                 is_final=True,
+                action_status='approved' if new_status == 'approved' else 'rejected',
             )
         except Exception as notif_e:
             logger.error(f"[Installment Approve] mark_approval_notification_as_read error: {notif_e}")
@@ -851,6 +872,7 @@ class PaymentListView(APIView):
                 },
                 email_subject='Pending Payment Approval',
                 notification_type='fees',
+                action_required=True,
             )
             admission = getattr(payment.student, 'admission', None)
             if admission:
@@ -964,7 +986,7 @@ class PaymentDetailView(APIView):
         return Response({'success': True, 'data': PaymentDetailSerializer(obj).data})
 
 
-def _mark_payment_notifications_read(payment, admission=None, user=None, step=None, is_final=False):
+def _mark_payment_notifications_read(payment, admission=None, user=None, step=None, is_final=False, action_status='approved'):
     """Marks pending payment (and linked admission) approval notifications as read on action."""
     try:
         from chat.notifications import mark_approval_notification_as_read
@@ -974,6 +996,7 @@ def _mark_payment_notifications_read(payment, admission=None, user=None, step=No
             user=user,
             step=step,
             is_final=is_final,
+            action_status=action_status,
         )
         if admission:
             mark_approval_notification_as_read(
@@ -982,6 +1005,7 @@ def _mark_payment_notifications_read(payment, admission=None, user=None, step=No
                 user=user,
                 step=step,
                 is_final=is_final,
+                action_status=action_status,
             )
     except Exception as notif_e:
         logger.error(f"[PaymentVerify] mark_approval_notification_as_read error: {notif_e}")
@@ -1024,12 +1048,12 @@ class PaymentVerifyView(APIView):
         is_cash = mode_lower == 'cash'
         is_cheque = mode_lower in ('cheque', 'check')
 
-        # Front Desk is only authorized to handle cash payments
-        if not is_cash and not (is_super_admin or is_accountant):
+        # Front Desk is authorized to handle cash payments and mark cheque payments as collected
+        if not (is_cash or is_cheque) and not (is_super_admin or is_accountant):
             return Response(
                 {
                     'success': False,
-                    'message': 'Permission denied. Front Desk can only process cash payments; cheque and other payments require Accountant or Super Admin.',
+                    'message': 'Permission denied. Front Desk can only process cash payments and mark cheque payments as collected; other payments require Accountant or Super Admin.',
                 },
                 status=status.HTTP_403_FORBIDDEN,
             )
@@ -1186,6 +1210,7 @@ class PaymentVerifyView(APIView):
                         },
                         email_subject=f'Cash Payment Approval Required: {target_name}',
                         notification_type='fees',
+                        action_required=True,
                     )
                 except Exception as exc:
                     logger.error(f"Failed to notify super_admin: {exc}")
@@ -1300,8 +1325,17 @@ class PaymentVerifyView(APIView):
                     )
                 # Fall through to shared rejection handler below
 
-        # ── CHEQUE PAYMENT FLOW: approval_pending -> collected -> deposited -> credited / bounced (Accountant & Super Admin)
+        # ── CHEQUE PAYMENT FLOW: approval_pending -> collected (Front Desk / Accountant / Super Admin) -> deposited -> credited / bounced (Accountant & Super Admin)
         if is_cheque:
+            if not (is_super_admin or is_accountant) and new_status != 'collected':
+                return Response(
+                    {
+                        'success': False,
+                        'message': "Permission denied. Front Desk can only mark cheque payments as 'collected'. Depositing, crediting, bouncing, or rejecting requires Accountant or Super Admin.",
+                    },
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
             if new_status in ('received', 'approved', 'verified'):
                 return Response(
                     {
@@ -1689,7 +1723,7 @@ class PaymentVerifyView(APIView):
                     except Exception as mail_exc:
                         logger.error(f"Failed to send cheque bounce email: {mail_exc}")
 
-                _mark_payment_notifications_read(payment, admission=admission, is_final=True)
+                _mark_payment_notifications_read(payment, admission=admission, is_final=True, action_status='rejected')
 
                 return Response({
                     'success': True,
@@ -1794,6 +1828,7 @@ class PaymentVerifyView(APIView):
                         },
                         email_subject=f'Final Approval Required: Admission #{admission.id}',
                         notification_type='admission',
+                        action_required=True,
                     )
                 except Exception as exc:
                     logger.error(f"Failed to notify super_admin: {exc}")
@@ -1895,7 +1930,7 @@ class PaymentVerifyView(APIView):
             payment.verified_at = timezone.now()
             payment.save(update_fields=['status', 'note', 'verified_by', 'verified_at'])
 
-            _mark_payment_notifications_read(payment, admission=admission, is_final=True)
+            _mark_payment_notifications_read(payment, admission=admission, is_final=True, action_status='rejected')
 
             if admission:
                 from onboarding.utils import AdmissionService
@@ -2323,6 +2358,7 @@ class RefundUpdateView(APIView):
                 approval_type='refund',
                 record_id=refund.id,
                 is_final=True,
+                action_status='completed' if new_status == 'completed' else 'rejected',
             )
         except Exception as notif_e:
             logger.error(f"[Refund Update] mark_approval_notification_as_read error: {notif_e}")
@@ -2603,11 +2639,185 @@ def _user_role(user):
     from core.utils import get_user_role
     return get_user_role(user)
 
+
+def _ordinal_installment_label(index: int) -> str:
+    """Return human-readable ordinal installment label (e.g. 1 -> '1st Installment')."""
+    if 10 <= (index % 100) <= 20:
+        suffix = 'th'
+    else:
+        suffix = {1: 'st', 2: 'nd', 3: 'rd'}.get(index % 10, 'th')
+    return f"{index}{suffix} Installment"
+
+
+def _is_default_lumpsum_plan(plan, items) -> bool:
+    """
+    Detect auto-created single-item lumpsum placeholder plans generated during
+    enrollment/fee-structure auto-assignment (1 item equal to StudentFee.total_amount).
+    Explicit installment plans created by Admin/Accountant (2+ items or partial
+    installment amounts) return False and are surfaced in the student portal.
+    """
+    if len(items) != 1:
+        return False
+    sf = getattr(plan, 'student_fee', None)
+    if sf is None:
+        return False
+    return abs(Decimal(str(items[0].amount)) - Decimal(str(sf.total_amount))) <= Decimal('0.01')
+
+
+def _get_installment_item_label(item) -> str:
+    """Resolve the chronological ordinal label for an InstallmentItem within its plan."""
+    plan_items = list(
+        InstallmentItem.objects.filter(plan_id=item.plan_id).order_by('due_date', 'id')
+    )
+    for idx, plan_item in enumerate(plan_items, start=1):
+        if plan_item.id == item.id:
+            return _ordinal_installment_label(idx)
+    return 'Installment'
+
+
+def _build_student_portal_installments(student_fees, payments):
+    """
+    Build the installment plans payload for GET /api/v1/fees/my-fees/.
+    Returns (serialized_plans, installments_enabled, installment_payment_options, has_unpaid_installments).
+    """
+    today = timezone.now().date()
+
+    approved_by_item = {}
+    pending_by_item = {}
+    for p in payments:
+        item_id = getattr(p, 'installment_item_id', None)
+        if not item_id:
+            continue
+        amt = Decimal(str(p.amount or 0))
+        if p.status in FINAL_APPROVED_PAYMENT_STATUSES:
+            approved_by_item[item_id] = approved_by_item.get(item_id, Decimal('0')) + amt
+        elif p.status in PENDING_PAYMENT_STATUSES:
+            pending_by_item[item_id] = pending_by_item.get(item_id, Decimal('0')) + amt
+
+    plans_qs = (
+        InstallmentPlan.objects.filter(student_fee__in=student_fees)
+        .exclude(status='rejected')
+        .select_related('student_fee__student', 'student_fee__fee_structure')
+        .prefetch_related('items')
+        .order_by('-created_at')
+    )
+
+    serialized_plans = []
+    next_payable_item = None
+    total_installments_remaining = Decimal('0')
+    has_unpaid_installments = False
+
+    for plan in plans_qs:
+        items = list(plan.items.all().order_by('due_date', 'id'))
+        if not items or _is_default_lumpsum_plan(plan, items):
+            continue
+
+        plan_payable = plan.status in ('approved', 'active')
+        serialized_items = []
+        plan_total = Decimal('0')
+        plan_paid = Decimal('0')
+        plan_remaining = Decimal('0')
+        paid_count = 0
+
+        for idx, item in enumerate(items, start=1):
+            item_amount = Decimal(str(item.amount or 0))
+            item_paid = approved_by_item.get(item.id, Decimal('0'))
+            item_pending = pending_by_item.get(item.id, Decimal('0'))
+            item_remaining = Decimal('0') if item.is_paid else max(Decimal('0'), item_amount - item_paid)
+            is_overdue = bool((not item.is_paid) and item.due_date and item.due_date < today)
+
+            if item.is_paid or item_remaining <= Decimal('0'):
+                item_payment_status = 'paid'
+                paid_count += 1
+            elif item_pending > Decimal('0'):
+                item_payment_status = 'approval_pending'
+            elif is_overdue:
+                item_payment_status = 'overdue'
+            else:
+                item_payment_status = 'pending'
+
+            can_pay = bool(plan_payable and (not item.is_paid) and item_remaining > Decimal('0') and item_pending == Decimal('0'))
+
+            if plan_payable and not item.is_paid and item_remaining > Decimal('0'):
+                has_unpaid_installments = True
+                total_installments_remaining += item_remaining
+
+            label = _ordinal_installment_label(idx)
+            item_payload = {
+                'id': str(item.id),
+                'plan_id': str(plan.id),
+                'student_fee_id': str(plan.student_fee_id),
+                'installment_number': idx,
+                'label': label,
+                'amount': float(item_amount),
+                'due_date': item.due_date.isoformat() if item.due_date else None,
+                'is_paid': bool(item.is_paid),
+                'paid_at': item.paid_at.isoformat() if item.paid_at else None,
+                'amount_paid': float(item_paid),
+                'amount_remaining': float(item_remaining),
+                'pending_payment_amount': float(item_pending),
+                'payment_status': item_payment_status,
+                'is_overdue': is_overdue,
+                'can_pay': can_pay,
+                'payment_choices': ['online', 'cash', 'cheque'] if can_pay else [],
+            }
+            serialized_items.append(item_payload)
+
+            if can_pay and next_payable_item is None:
+                next_payable_item = item_payload
+
+            plan_total += item_amount
+            plan_paid += min(item_amount, item_paid) if not item.is_paid else item_amount
+            plan_remaining += item_remaining
+
+        serialized_plans.append({
+            'id': str(plan.id),
+            'student_fee': str(plan.student_fee_id),
+            'student_name': plan.student_fee.student.full_name if plan.student_fee and plan.student_fee.student else '',
+            'fee_name': plan.student_fee.fee_structure.name if plan.student_fee and plan.student_fee.fee_structure else '',
+            'status': plan.status,
+            'status_display': plan.get_status_display(),
+            'approved_by': str(plan.approved_by_id) if plan.approved_by_id else None,
+            'approved_at': plan.approved_at.isoformat() if plan.approved_at else None,
+            'rejection_reason': plan.rejection_reason,
+            'created_at': plan.created_at.isoformat() if plan.created_at else None,
+            'total_installment_amount': float(plan_total),
+            'total_paid_amount': float(plan_paid),
+            'total_remaining_amount': float(plan_remaining),
+            'paid_installments_count': paid_count,
+            'total_installments_count': len(serialized_items),
+            'items': serialized_items,
+        })
+
+    installments_enabled = len(serialized_plans) > 0
+    installment_payment_options = None
+    if installments_enabled and has_unpaid_installments:
+        installment_payment_options = {
+            'next_installment': next_payable_item,
+            'total_installments_remaining': float(total_installments_remaining),
+            'payment_type': 'installment',
+            'payment_choices': [
+                {'key': 'online', 'label': 'Online Transfer (Razorpay)'},
+                {'key': 'cash', 'label': 'Cash'},
+                {'key': 'cheque', 'label': 'Cheque'},
+            ],
+            'instruction': (
+                'To pay an installment, submit POST /api/v1/fees/my-fees/ with '
+                'payment_type="installment", installment_item_id, and payment_choice ("online", "cash", or "cheque"). '
+                'If online: Razorpay link is generated for the installment amount. '
+                'If cash/cheque: payment entry is recorded and pending verification.'
+            ),
+        }
+
+    return serialized_plans, installments_enabled, installment_payment_options, has_unpaid_installments
+
+
 class MyFeesAPIView(APIView):
     """
-    Returns the fee and payment records for the authenticated student based on their token.
-    Allows submitting remaining fee payment:
-      - payment_type: 'full_payment' | 'finance'
+    Returns the fee, installment plan, and payment records for the authenticated student based on their token.
+    Allows submitting remaining fee or installment payment:
+      - payment_type: 'full_payment' | 'finance' | 'installment'
+      - installment_item_id: UUID of InstallmentItem (when payment_type='installment')
       - payment_choice: 'online' (generates Razorpay link) | 'cash' | 'cheque' (uploads proof)
     """
     # permission_classes = [IsAuthenticated]
@@ -2666,6 +2876,11 @@ class MyFeesAPIView(APIView):
         admission_id = getattr(student, 'admission_id', None)
         admission_number = getattr(student, 'admission_number', None)
 
+        # ── Admin/Accountant-Created Installment Plans ─────────────────────────
+        installments_data, installments_enabled, installment_payment_options, has_unpaid_installments = (
+            _build_student_portal_installments(student_fees, payments)
+        )
+
         # ── 15-Day Finance Rule Notice ─────────────────────────────────────────
         finance_notice = None
         remaining_fee_options = None
@@ -2716,13 +2931,17 @@ class MyFeesAPIView(APIView):
                 'note': note_message,
             }
 
+            payment_type_options = [
+                {'key': 'full_payment', 'label': 'Full Payment'},
+                {'key': 'finance', 'label': 'Installment/Finance (No Immediate Payment)'},
+            ]
+            if installments_enabled and has_unpaid_installments:
+                payment_type_options.append({'key': 'installment', 'label': 'Pay Installment'})
+
             remaining_fee_options = {
                 'amount_due': float(total_due),
                 'finance_notice': finance_notice,
-                'payment_types': [
-                    {'key': 'full_payment', 'label': 'Full Payment'},
-                    {'key': 'finance', 'label': 'Installment/Finance (No Immediate Payment)'},
-                ],
+                'payment_types': payment_type_options,
                 'payment_choices': [
                     {'key': 'online', 'label': 'Online Transfer (Razorpay)'},
                     {'key': 'cash', 'label': 'Cash'},
@@ -2733,6 +2952,7 @@ class MyFeesAPIView(APIView):
                     'To pay remaining fees, submit POST /api/v1/fees/my-fees/ with payment_type and payment_choice. '
                     'If full_payment and online: Razorpay link is generated. '
                     'If full_payment and cash/cheque: upload payment_proof and transaction_ref. '
+                    'If installment: pass installment_item_id with payment_choice (online/cash/cheque). '
                     'If finance: finance option is registered.'
                 ),
             }
@@ -2780,7 +3000,7 @@ class MyFeesAPIView(APIView):
             'data': {
                 'admission_id': admission_id,
                 'admission_number': admission_number,
-                'is_fully_paid': (total_due == 0),
+                'is_fully_paid': (total_due == 0 and not has_unpaid_installments),
                 'summary': {
                     'total_billed': total_billed,
                     'total_discount': total_discount,
@@ -2789,9 +3009,10 @@ class MyFeesAPIView(APIView):
                 },
                 'finance_notice': finance_notice,
                 'remaining_fee_options': remaining_fee_options,
+                'installment_payment_options': installment_payment_options,
                 'fees': fee_serializer.data,
-                'installments': [],  # Installments disabled for this flow (models/tables retained)
-                'installments_enabled': False,
+                'installments': installments_data,
+                'installments_enabled': installments_enabled,
                 'payments': payment_serializer.data,
                 'refunds': refund_serializer.data,
                 'payment_history': payment_history,
@@ -2834,32 +3055,145 @@ class MyFeesAPIView(APIView):
         except (Student.DoesNotExist, ParentLink.DoesNotExist):
             return Response({'success': False, 'message': 'Student profile not found or access denied.'}, status=404)
 
-        student_fee = StudentFee.objects.select_related('fee_structure').filter(student=student).order_by('-created_at').first()
-        if not student_fee:
-            return Response({'success': False, 'message': 'No student fee record found.'}, status=404)
+        installment_item_id = request.data.get('installment_item_id') or request.data.get('installment_item')
+        raw_payment_type = (request.data.get('payment_type') or '').strip().lower()
+        if raw_payment_type:
+            payment_type = raw_payment_type
+        elif installment_item_id:
+            payment_type = 'installment'
+        else:
+            payment_type = 'full_payment'
 
-        amount_due = student_fee.amount_due
-        if amount_due <= 0:
-            return Response({
-                'success': False,
-                'message': 'No remaining fees due. Your fee has already been fully paid.',
-                'data': {
-                    'total_amount': float(student_fee.total_amount),
-                    'amount_paid': float(student_fee.amount_paid),
-                    'amount_due': 0,
-                    'status': student_fee.status,
-                }
-            }, status=status.HTTP_400_BAD_REQUEST)
-
-        payment_type = (request.data.get('payment_type') or 'full_payment').strip().lower()
         payment_choice = (request.data.get('payment_choice') or request.data.get('payment_mode') or 'online').strip().lower()
 
         # Validate payment_type
-        if payment_type not in ('full_payment', 'finance'):
+        if payment_type not in ('full_payment', 'finance', 'installment'):
             return Response({
                 'success': False,
-                'message': "Invalid payment_type. Must be 'full_payment' or 'finance'."
+                'message': "Invalid payment_type. Must be 'full_payment', 'finance', or 'installment'."
             }, status=status.HTTP_400_BAD_REQUEST)
+
+        installment_item = None
+        installment_label = None
+        student_fee_id_param = request.data.get('student_fee_id')
+
+        if payment_type == 'installment':
+            if installment_item_id:
+                try:
+                    installment_item = InstallmentItem.objects.select_related(
+                        'plan', 'plan__student_fee', 'plan__student_fee__fee_structure'
+                    ).get(
+                        pk=installment_item_id,
+                        plan__student_fee__student=student,
+                    )
+                except (InstallmentItem.DoesNotExist, ValueError):
+                    return Response(
+                        {'success': False, 'message': 'Installment item not found for this student.'},
+                        status=status.HTTP_404_NOT_FOUND,
+                    )
+                student_fee = installment_item.plan.student_fee
+            else:
+                # Auto-select earliest unpaid item from an approved/active admin/accountant installment plan
+                candidate_plans = (
+                    InstallmentPlan.objects.filter(
+                        student_fee__student=student,
+                        status__in=('approved', 'active'),
+                    )
+                    .select_related('student_fee', 'student_fee__fee_structure')
+                    .prefetch_related('items')
+                    .order_by('-created_at')
+                )
+                for plan in candidate_plans:
+                    plan_items = list(plan.items.all().order_by('due_date', 'id'))
+                    if not plan_items or _is_default_lumpsum_plan(plan, plan_items):
+                        continue
+                    unpaid = next((it for it in plan_items if not it.is_paid), None)
+                    if unpaid is not None:
+                        installment_item = unpaid
+                        student_fee = plan.student_fee
+                        break
+                if installment_item is None:
+                    return Response(
+                        {'success': False, 'message': 'No unpaid approved installment item found for this student.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+            plan = installment_item.plan
+            if plan.status == 'pending_approval':
+                return Response(
+                    {'success': False, 'message': 'This installment plan is pending approval and cannot be paid yet.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if plan.status == 'rejected':
+                return Response(
+                    {'success': False, 'message': 'This installment plan has been rejected.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if installment_item.is_paid or plan.status == 'completed':
+                return Response(
+                    {'success': False, 'message': 'This installment has already been paid.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # Prevent duplicate pending offline payment submissions for the same installment item
+            existing_pending_inst_payment = Payment.objects.filter(
+                installment_item=installment_item,
+                status__in=PENDING_PAYMENT_STATUSES,
+            ).order_by('-created_at').first()
+            if existing_pending_inst_payment is not None:
+                return Response(
+                    {
+                        'success': False,
+                        'message': 'A payment for this installment is already submitted and pending verification.',
+                        'data': {
+                            'payment_id': str(existing_pending_inst_payment.id),
+                            'installment_item_id': str(installment_item.id),
+                            'amount': float(existing_pending_inst_payment.amount),
+                            'payment_mode': existing_pending_inst_payment.payment_mode,
+                            'status': existing_pending_inst_payment.status,
+                        },
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            item_paid_sum = Payment.objects.filter(
+                installment_item=installment_item,
+                status__in=FINAL_APPROVED_PAYMENT_STATUSES,
+            ).aggregate(total=Sum('amount'))['total'] or Decimal('0')
+            target_amount = max(Decimal('0'), Decimal(str(installment_item.amount)) - Decimal(str(item_paid_sum)))
+            if target_amount <= Decimal('0'):
+                return Response(
+                    {'success': False, 'message': 'This installment has already been fully paid.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            installment_label = _get_installment_item_label(installment_item)
+            amount_due = student_fee.amount_due
+        else:
+            if student_fee_id_param:
+                student_fee = StudentFee.objects.select_related('fee_structure').filter(
+                    id=student_fee_id_param, student=student
+                ).first()
+            else:
+                student_fee = StudentFee.objects.select_related('fee_structure').filter(
+                    student=student
+                ).order_by('-created_at').first()
+            if not student_fee:
+                return Response({'success': False, 'message': 'No student fee record found.'}, status=404)
+
+            amount_due = student_fee.amount_due
+            if amount_due <= 0:
+                return Response({
+                    'success': False,
+                    'message': 'No remaining fees due. Your fee has already been fully paid.',
+                    'data': {
+                        'total_amount': float(student_fee.total_amount),
+                        'amount_paid': float(student_fee.amount_paid),
+                        'amount_due': 0,
+                        'status': student_fee.status,
+                    }
+                }, status=status.HTTP_400_BAD_REQUEST)
+            target_amount = Decimal(str(amount_due))
 
         # ── 1. Finance Option ──────────────────────────────────────────────────
         if payment_type == 'finance':
@@ -2888,15 +3222,13 @@ class MyFeesAPIView(APIView):
                 }
             }, status=status.HTTP_200_OK)
 
-        # ── 2. Full Payment ───────────────────────────────────────────────────
+        # ── 2. Full Payment or Installment Payment ────────────────────────────
         if payment_choice not in ('online', 'cash', 'cheque'):
             return Response({
                 'success': False,
                 'message': "Invalid payment_choice. Must be 'online', 'cash', or 'cheque'."
             }, status=status.HTTP_400_BAD_REQUEST)
 
-        from django.db import transaction
-        from decimal import Decimal
         from .razorpay_service import create_payment_link, fetch_payment_link, cancel_payment_link
 
         # ── Reuse guard: an active unpaid Razorpay link for these dues already exists ──
@@ -2925,7 +3257,13 @@ class MyFeesAPIView(APIView):
                         pending_amount = Decimal(str(pending_entry.get('amount') or 0))
                     except Exception:
                         pending_amount = Decimal('0')
-                    same_amount = pending_amount == Decimal(str(amount_due))
+
+                    current_inst_id = str(installment_item.id) if installment_item else None
+                    pending_inst_id = pending_entry.get('installment_item_id')
+                    same_target = (
+                        pending_amount == target_amount
+                        and pending_inst_id == current_inst_id
+                    )
 
                     if live_status in ('expired', 'cancelled'):
                         # Dead link -> allow generating a fresh one or paying offline.
@@ -2933,13 +3271,13 @@ class MyFeesAPIView(APIView):
                         pending_entry['whatsapp_sent'] = pending_entry.get('whatsapp_sent', False)
                         admission.payment_history = history
                         admission.save(update_fields=['payment_history', 'updated_at'])
-                    elif live_status == 'paid':
+                    elif live_status == 'paid' and same_target:
                         return Response({
                             'success': False,
                             'message': 'Your payment for this link has already been received and is being processed. Please check the payment history.',
                             'data': {'payment_link_id': old_link_id, 'status': 'paid'},
                         }, status=status.HTTP_409_CONFLICT)
-                    elif same_amount:
+                    elif same_target:
                         # live_status is 'created' / 'partially_paid' / unknown (fetch failed)
                         # An active unpaid link exists: block both online generation and cash/cheque submission.
                         return Response({
@@ -2949,14 +3287,15 @@ class MyFeesAPIView(APIView):
                                 'payment_link_url': pending_entry.get('razorpay_payment_link') or admission.razorpay_payment_link,
                                 'payment_link_id': old_link_id,
                                 'amount': float(pending_amount),
+                                'installment_item_id': current_inst_id,
                                 'status': 'link_already_generated',
                             },
                         }, status=status.HTTP_409_CONFLICT)
-                    else:
-                        # Amount due changed since the old link was made -> replace it.
+                    elif live_status != 'paid':
+                        # Amount or target installment changed since the old link was made -> cancel old link.
                         cancel_payment_link(old_link_id)
                         pending_entry['status'] = 'cancelled'
-                        pending_entry['note'] = 'Link cancelled: amount due changed.'
+                        pending_entry['note'] = 'Link cancelled: payment target or amount changed.'
                         admission.payment_history = history
                         admission.save(update_fields=['payment_history', 'updated_at'])
 
@@ -2968,7 +3307,11 @@ class MyFeesAPIView(APIView):
                 if (student_fee.fee_structure and student_fee.fee_structure.name)
                 else 'Insight Institute'
             )
-            description = f"Remaining Fee Payment ({course_name})"
+            description = (
+                f"{installment_label} Payment ({course_name})"
+                if installment_item is not None
+                else f"Remaining Fee Payment ({course_name})"
+            )
 
             customer_phone = (
                 student.phone_student
@@ -2983,11 +3326,13 @@ class MyFeesAPIView(APIView):
             notes = {
                 'student_fee_id': str(student_fee.id),
                 'student_id': str(student.id),
-                'payment_type': 'full_payment',
+                'payment_type': payment_type,
             }
+            if installment_item is not None:
+                notes['installment_item_id'] = str(installment_item.id)
 
             result = create_payment_link(
-                amount=float(amount_due),
+                amount=float(target_amount),
                 reference_id=unique_ref,
                 customer_name=student.full_name,
                 customer_email=student.email or '',
@@ -3011,16 +3356,24 @@ class MyFeesAPIView(APIView):
                 student.admission.razorpay_payment_link = link_url
                 student.admission.razorpay_payment_link_id = link_id
                 student.admission.save(update_fields=['razorpay_payment_link', 'razorpay_payment_link_id', 'updated_at'])
-                student.admission.add_payment_history_entry('payment_link_created', {
+                history_payload = {
                     'payment_choice': 'online',
-                    'payment_type': 'full_payment',
-                    'amount': float(amount_due),
+                    'payment_type': payment_type,
+                    'amount': float(target_amount),
                     'razorpay_payment_link': link_url,
                     'razorpay_payment_link_id': link_id,
                     'status': 'payment_pending',
                     'date': timezone.now().date().isoformat(),
-                    'note': 'Remaining fee payment link generated via Razorpay.',
-                })
+                    'note': (
+                        f'{installment_label} payment link generated via Razorpay.'
+                        if installment_item is not None
+                        else 'Remaining fee payment link generated via Razorpay.'
+                    ),
+                }
+                if installment_item is not None:
+                    history_payload['installment_item_id'] = str(installment_item.id)
+                    history_payload['installment_label'] = installment_label
+                student.admission.add_payment_history_entry('payment_link_created', history_payload)
 
             # Send WhatsApp razorpay_link template to student if phone is available
             recipient_phone = clean_phone or getattr(student, 'phone_student', None) or (getattr(student.admission, 'phone_student', None) if getattr(student, 'admission', None) else None)
@@ -3041,7 +3394,7 @@ class MyFeesAPIView(APIView):
                             {
                                 "type": "body",
                                 "parameters": [
-                                    {"type": "text", "text": f"{float(amount_due):,.0f}"},
+                                    {"type": "text", "text": f"{float(target_amount):,.0f}"},
                                 ]
                             },
                             {
@@ -3054,7 +3407,7 @@ class MyFeesAPIView(APIView):
                             }
                         ],
                         fallback_body=(
-                            f"INSIGHT INSTITUTE OF PROFESSIONAL STUDIES has requested payment of INR {float(amount_due):,.0f}. "
+                            f"INSIGHT INSTITUTE OF PROFESSIONAL STUDIES has requested payment of INR {float(target_amount):,.0f}. "
                             f"You can pay through clicking below: {link_url}"
                         ),
                     )
@@ -3062,23 +3415,31 @@ class MyFeesAPIView(APIView):
                 except Exception as wa_err:
                     logger.error(f"[MyFees] Failed to send WhatsApp razorpay_link to {recipient_phone}: {wa_err}")
 
+            response_data = {
+                'student_id': str(student.id),
+                'admission_id': getattr(student, 'admission_id', None),
+                'student_fee_id': str(student_fee.id),
+                'amount': float(target_amount),
+                'payment_link_url': link_url,
+                'payment_link_id': link_id,
+                'payment_mode': 'online',
+                'status': 'link_generated',
+            }
+            if installment_item is not None:
+                response_data['installment_item_id'] = str(installment_item.id)
+                response_data['installment_label'] = installment_label
+
             return Response({
                 'success': True,
-                'payment_type': 'full_payment',
+                'payment_type': payment_type,
                 'payment_choice': 'online',
-                'message': 'Razorpay payment link generated successfully for remaining fees.',
-                'data': {
-                    'student_id': str(student.id),
-                    'admission_id': getattr(student, 'admission_id', None),
-                    'student_fee_id': str(student_fee.id),
-                    'amount': float(amount_due),
-                    'payment_link_url': link_url,
-                    'payment_link_id': link_id,
-                    'payment_mode': 'online',
-                    'status': 'link_generated',
-                }
+                'message': (
+                    f'Razorpay payment link generated successfully for {installment_label}.'
+                    if installment_item is not None
+                    else 'Razorpay payment link generated successfully for remaining fees.'
+                ),
+                'data': response_data,
             }, status=status.HTTP_200_OK)
-
 
         # ── 2B. Cash / Cheque with Proof Upload ──────────────────────────────
         payment_proof = request.FILES.get('payment_proof') or request.FILES.get('payment_screenshot')
@@ -3091,18 +3452,45 @@ class MyFeesAPIView(APIView):
                 'message': 'Please provide the cheque number (transaction_ref) or upload a photo of the cheque (payment_proof).'
             }, status=status.HTTP_400_BAD_REQUEST)
 
-        amount_to_pay = float(request.data.get('amount') or amount_due)
-        if amount_to_pay <= 0:
-            amount_to_pay = float(amount_due)
+        raw_amount = request.data.get('amount')
+        if raw_amount is not None and str(raw_amount).strip() != '':
+            try:
+                amount_to_pay = Decimal(str(raw_amount))
+            except Exception:
+                amount_to_pay = target_amount
+        else:
+            amount_to_pay = target_amount
+        if amount_to_pay <= Decimal('0'):
+            amount_to_pay = target_amount
+        if installment_item is not None and amount_to_pay > target_amount + Decimal('0.01'):
+            return Response({
+                'success': False,
+                'message': f"Payment amount (₹{amount_to_pay}) exceeds the remaining installment amount (₹{target_amount}).",
+            }, status=status.HTTP_400_BAD_REQUEST)
 
-        note_text = f"Remaining fee payment ({payment_choice.upper()}) submitted by student."
+        if installment_item is not None:
+            note_text = f"{installment_label} payment ({payment_choice.upper()}) submitted by student."
+        else:
+            note_text = f"Remaining fee payment ({payment_choice.upper()}) submitted by student."
         if payment_note:
             note_text += f" Note: {payment_note}"
+
+        cheque_kwargs = {}
+        if payment_choice == 'cheque':
+            if request.data.get('payer_bank_name'):
+                cheque_kwargs['payer_bank_name'] = str(request.data.get('payer_bank_name')).strip()
+            if request.data.get('cheque_number') or transaction_ref:
+                cheque_kwargs['cheque_number'] = str(request.data.get('cheque_number') or transaction_ref).strip()
+            if request.data.get('name_on_cheque'):
+                cheque_kwargs['name_on_cheque'] = str(request.data.get('name_on_cheque')).strip()
+            if request.data.get('cheque_date'):
+                cheque_kwargs['cheque_date'] = request.data.get('cheque_date')
 
         payment = Payment.objects.create(
             student=student,
             admission=getattr(student, 'admission', None),
             student_fee=student_fee,
+            installment_item=installment_item,
             amount=amount_to_pay,
             payment_mode=payment_choice,
             transaction_ref=transaction_ref,
@@ -3110,62 +3498,92 @@ class MyFeesAPIView(APIView):
             status='approval_pending',
             payment_date=timezone.now().date(),
             note=note_text,
+            **cheque_kwargs,
         )
 
         if getattr(student, 'admission', None):
-            student.admission.add_payment_history_entry('offline_payment_selected', {
+            offline_history_payload = {
                 'payment_choice': payment_choice,
-                'payment_type': 'full_payment',
+                'payment_type': payment_type,
                 'amount_to_pay': float(amount_to_pay),
                 'transaction_id': transaction_ref,
+                'receipt_number': payment.receipt_number,
                 'status': 'approval_pending',
                 'date': timezone.now().date().isoformat(),
                 'note': note_text,
-            })
+            }
+            if installment_item is not None:
+                offline_history_payload['installment_item_id'] = str(installment_item.id)
+                offline_history_payload['installment_label'] = installment_label
+            student.admission.add_payment_history_entry('offline_payment_selected', offline_history_payload)
 
         try:
             from core.utils import notify_users_by_role
+            notif_subject = (
+                f'{installment_label} Payment Proof Submitted ({payment_choice.title()})'
+                if installment_item is not None
+                else f'Remaining Fee Payment Proof Submitted ({payment_choice.title()})'
+            )
+            notif_body = (
+                f"Student {student.full_name} submitted {installment_label.lower()} payment proof of ₹{float(amount_to_pay):,.0f} "
+                f"via {payment_choice.title()}. Transaction/Ref: {transaction_ref or 'N/A'}. Pending verification."
+                if installment_item is not None
+                else (
+                    f"Student {student.full_name} submitted remaining fee payment proof of ₹{float(amount_to_pay):,.0f} "
+                    f"via {payment_choice.title()}. Transaction/Ref: {transaction_ref or 'N/A'}. Pending verification."
+                )
+            )
             notify_users_by_role(
                 roles=['accountant', 'super_admin'],
-                title=f'Remaining Fee Payment Proof Submitted ({payment_choice.title()})',
-                body=(
-                    f"Student {student.full_name} submitted remaining fee payment proof of ₹{amount_to_pay:,.0f} "
-                    f"via {payment_choice.title()}. Transaction/Ref: {transaction_ref or 'N/A'}. Pending verification."
-                ),
+                title=notif_subject,
+                body=notif_body,
                 organization=student.branch.organization if getattr(student, 'branch', None) else None,
                 branch=student.branch if getattr(student, 'branch', None) else None,
                 metadata={
                     'payment_id': str(payment.id),
+                    'installment_item_id': str(installment_item.id) if installment_item else None,
                     'type': 'payment_approval_pending',
                 },
                 notification_type='fees',
+                action_required=True,
             )
         except Exception as notify_err:
-            logger.error(f"Failed to notify admins of remaining fee payment: {notify_err}")
+            logger.error(f"Failed to notify admins of fee payment: {notify_err}")
 
         proof_url = request.build_absolute_uri(payment.payment_proof.url) if payment.payment_proof else None
 
+        response_data = {
+            'payment_id': str(payment.id),
+            'receipt_number': payment.receipt_number,
+            'student_id': str(student.id),
+            'admission_id': getattr(student, 'admission_id', None),
+            'student_fee_id': str(student_fee.id),
+            'amount': float(payment.amount),
+            'payment_mode': payment.payment_mode,
+            'transaction_ref': payment.transaction_ref,
+            'status': payment.status,
+            'status_display': payment.get_status_display(),
+            'payment_date': payment.payment_date.isoformat(),
+            'payment_proof_url': proof_url,
+        }
+        if installment_item is not None:
+            response_data['installment_item_id'] = str(installment_item.id)
+            response_data['installment_label'] = installment_label
+
         return Response({
             'success': True,
-            'payment_type': 'full_payment',
+            'payment_type': payment_type,
             'payment_choice': payment_choice,
             'message': (
-                f"Remaining fee payment proof for {payment_choice.title()} submitted successfully! "
+                f"{installment_label} payment proof for {payment_choice.title()} submitted successfully! "
                 "It is pending verification by the accountant and super admin."
+                if installment_item is not None
+                else (
+                    f"Remaining fee payment proof for {payment_choice.title()} submitted successfully! "
+                    "It is pending verification by the accountant and super admin."
+                )
             ),
-            'data': {
-                'payment_id': str(payment.id),
-                'student_id': str(student.id),
-                'admission_id': getattr(student, 'admission_id', None),
-                'student_fee_id': str(student_fee.id),
-                'amount': float(payment.amount),
-                'payment_mode': payment.payment_mode,
-                'transaction_ref': payment.transaction_ref,
-                'status': payment.status,
-                'status_display': payment.get_status_display(),
-                'payment_date': payment.payment_date.isoformat(),
-                'payment_proof_url': proof_url,
-            }
+            'data': response_data,
         }, status=status.HTTP_201_CREATED)
 
 import json

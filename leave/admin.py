@@ -19,8 +19,8 @@ class LeaveBalanceAdmin(admin.ModelAdmin):
 
 @admin.register(LeaveApplication)
 class LeaveApplicationAdmin(admin.ModelAdmin):
-    list_display = ('id', 'applied_by', 'branch', 'leave_type', 'from_date', 'to_date', 'is_half_day', 'half_day_session', 'total_days', 'reason',)
-    list_filter = ('second_approver', 'first_approved_at', 'second_approved_at', 'status', 'leave_type', 'branch', 'from_date', 'reviewed_at',)
+    list_display = ('id', 'applied_by', 'branch', 'leave_type', 'from_date', 'to_date', 'is_half_day', 'half_day_session', 'total_days', 'is_sandwich', 'sandwich_days', 'reason',)
+    list_filter = ('second_approver', 'first_approved_at', 'second_approved_at', 'status', 'leave_type', 'is_sandwich', 'branch', 'from_date', 'reviewed_at',)
 
 @admin.register(LateEntryRecord)
 class LateEntryRecordAdmin(admin.ModelAdmin):

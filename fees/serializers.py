@@ -709,18 +709,41 @@ class PaymentCreateSerializer(serializers.ModelSerializer):
     def validate(self, data):
         student_fee = data.get('student_fee')
         amount = data.get('amount')
+        installment_item = data.get('installment_item')
 
         if student_fee and amount:
             from django.db.models import Sum
             from decimal import Decimal
-            from .models import Payment
+            from .models import Payment, FINAL_APPROVED_PAYMENT_STATUSES, PENDING_PAYMENT_STATUSES
+
+            # If paying against a specific installment item, validate against the item's remaining balance
+            # (handles FeeStructure installment totals that include installment surcharges > total_amount).
+            if installment_item is not None:
+                if installment_item.plan.student_fee_id != student_fee.id:
+                    raise serializers.ValidationError({
+                        "installment_item": "Installment item does not belong to the specified student fee."
+                    })
+                item_paid = Payment.objects.filter(
+                    installment_item=installment_item,
+                    status__in=FINAL_APPROVED_PAYMENT_STATUSES,
+                ).aggregate(total=Sum('amount'))['total'] or Decimal('0')
+                item_pending = Payment.objects.filter(
+                    installment_item=installment_item,
+                    status__in=PENDING_PAYMENT_STATUSES,
+                ).aggregate(total=Sum('amount'))['total'] or Decimal('0')
+                item_remaining = Decimal(str(installment_item.amount)) - Decimal(str(item_paid)) - Decimal(str(item_pending))
+                if Decimal(str(amount)) > item_remaining + Decimal('0.01'):
+                    raise serializers.ValidationError({
+                        "amount": f"Payment amount (₹{amount}) exceeds the remaining installment amount (₹{max(Decimal('0'), item_remaining)})."
+                    })
+                return data
 
             # Calculate the sum of pending payments
             pending_payments = Payment.objects.filter(
                 student_fee=student_fee,
-                status__in=('approval_pending', 'received', 'collected', 'deposited', 'level_1_approved'),
+                status__in=PENDING_PAYMENT_STATUSES,
             ).aggregate(total=Sum('amount'))['total'] or 0
-            
+
             pending_payments = Decimal(str(pending_payments))
 
             amount_due = student_fee.total_amount - student_fee.discount - student_fee.amount_paid

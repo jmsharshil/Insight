@@ -51,7 +51,7 @@ def get_exam_attempt_year(course: str, batch_attempt: str, group_module: str, fo
     Returns:
         int — the 4-digit exam year the student can realistically target
     """
-    is_both = group_module in ('both', 'full')
+    is_both = group_module in ('both', 'full', 'all')
     y = form_date.year  # start candidate search from current year
 
     def _deadline(attempt: str, year: int) -> date:
@@ -120,7 +120,7 @@ def get_batch_dates(course: str, batch_attempt: str, group_module: str, attempt_
     def _last_day(y: int, m: int) -> date:
         return date(y, m, monthrange(y, m)[1])
 
-    is_both = group_module in ('both', 'full')
+    is_both = group_module in ('both', 'full', 'all')
     y = attempt_year
 
     if course == 'cseet':

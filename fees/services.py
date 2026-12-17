@@ -215,6 +215,7 @@ def create_student_fee(student, acting_user=None):
                     },
                     email_subject='Pending Payment Approval',
                     notification_type='fees',
+                    action_required=True,
                 )
             except Exception as e:
                 logger.error(f"Failed to notify admins of pending payment: {e}")
@@ -662,6 +663,12 @@ def send_payment_receipt(payment, force_regenerate=False, resend_notifications=T
                         and 'remaining fee' not in payment_note_lower
                         and not has_prior_adm_payment
                     )
+                    from .pdf_services import resolve_payment_type_display
+                    payment_type_display = resolve_payment_type_display(
+                        payment=payment,
+                        admission=direct_adm or adm,
+                        is_admission_payment=is_admission_payment,
+                    )
                     adm_code = None
                     admission_form_link = None
                     if is_admission_payment:
@@ -679,6 +686,7 @@ def send_payment_receipt(payment, force_regenerate=False, resend_notifications=T
                             f"Your admission fee payment of ₹{payment.amount:,.2f} has been successfully verified.\n\n"
                             f"Receipt No: {payment.receipt_number or 'N/A'}\n"
                             f"Payment Mode: {getattr(payment, 'payment_mode', 'N/A').title()}\n"
+                            f"Payment Type: {payment_type_display}\n"
                             f"Transaction Ref: {payment.transaction_ref or 'N/A'}\n"
                             f"Admission ID: {adm_code}\n\n"
                             f"Please complete your admission form and upload the required documents here:\n"
@@ -692,6 +700,7 @@ def send_payment_receipt(payment, force_regenerate=False, resend_notifications=T
                             f"A payment of ₹{payment.amount:,.2f} has been successfully verified.\n\n"
                             f"Receipt No: {payment.receipt_number or 'N/A'}\n"
                             f"Payment Mode: {getattr(payment, 'payment_mode', 'N/A').title()}\n"
+                            f"Payment Type: {payment_type_display}\n"
                             f"Transaction Ref: {payment.transaction_ref or 'N/A'}\n\n"
                             f"Thank you,\n"
                             f"Insight Institute of Professional Studies"
@@ -714,6 +723,7 @@ def send_payment_receipt(payment, force_regenerate=False, resend_notifications=T
                                 {"type": "text", "text": f"{payment.amount:,.2f}"},
                                 {"type": "text", "text": payment.receipt_number or "N/A"},
                                 {"type": "text", "text": getattr(payment, 'payment_mode', 'N/A').title()},
+                                {"type": "text", "text": payment_type_display or "Full Payment"},
                                 {"type": "text", "text": payment.transaction_ref or "N/A"},
                             ]
                             components = [{

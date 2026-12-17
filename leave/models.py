@@ -7,6 +7,7 @@ LEAVE_TYPE_CHOICES = [
     ('paid', 'Paid Leave'), 
     ('sick', 'Sick Leave'), 
     ('casual', 'Unpaid/Casual Leave'),
+    ('sandwich', 'Sandwich Leave'),
 ]
 
 STUDENT_LEAVE_TYPE_CHOICES = [
@@ -63,7 +64,7 @@ class LeavePolicy(models.Model):
     max_carry_days = models.IntegerField(default=0)
     min_advance_days = models.IntegerField(default=3)
     allow_half_day = models.BooleanField(default=True)
-    sandwich_rule = models.BooleanField(default=False)
+    sandwich_rule = models.BooleanField(default=True)
     # if True: weekends AND public holidays between leave dates counted as leave
     is_active = models.BooleanField(default=True)
 
@@ -106,6 +107,27 @@ class LeaveApplication(models.Model):
     is_half_day = models.BooleanField(default=False)
     half_day_session = models.CharField(max_length=10, choices=HALF_DAY_CHOICES, blank=True)
     total_days = models.DecimalField(max_digits=5, decimal_places=1, default=0)
+    is_sandwich = models.BooleanField(
+        default=False,
+        help_text="True when this leave spans or brackets a Sunday/weekly off/public holiday.",
+    )
+    sandwich_days = models.DecimalField(
+        max_digits=5,
+        decimal_places=1,
+        default=0,
+        help_text="Number of intervening Sunday/weekly off/public holiday days counted under the sandwich rule.",
+    )
+    sandwich_dates = models.JSONField(
+        default=list,
+        blank=True,
+        help_text="ISO date strings of intervening off days (Sunday/weekly off/public holiday) that triggered sandwich leave.",
+    )
+    balance_deducted_days = models.DecimalField(
+        max_digits=5,
+        decimal_places=1,
+        default=0,
+        help_text="Days actually deducted from LeaveBalance on approval (refunded automatically if converted to sandwich leave).",
+    )
     reason = models.TextField()
 
     supporting_document = models.FileField(upload_to='leave/documents/', null=True, blank=True)

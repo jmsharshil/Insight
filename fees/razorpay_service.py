@@ -484,6 +484,12 @@ def send_admission_payment_notification(
             if not phones:
                 logger.info(f"[Razorpay] No WhatsApp phones for ADM {admission.id} — skipping WA.")
             else:
+                from .pdf_services import resolve_payment_type_display
+                payment_type_display = resolve_payment_type_display(
+                    payment=adm_payment_obj,
+                    admission=admission,
+                    is_partial=is_partial,
+                )
                 adm_code = (
                     getattr(admission, 'admission_code', None)
                     or getattr(admission, 'admission_number', None)
@@ -501,6 +507,8 @@ def send_admission_payment_notification(
                     f"Dear {student_name},\n\n"
                     f"Your payment of ₹{amount_paid:,.0f} has been received via Razorpay.\n"
                     f"Receipt No    : {receipt_number}\n"
+                    f"Payment Mode  : Razorpay (Online)\n"
+                    f"Payment Type  : {payment_type_display}\n"
                     f"Transaction ID: {rp_payment_id or 'N/A'}\n"
                     f"Admission ID  : {adm_code}\n"
                     f"Date          : {receipt_date}\n\n"
@@ -548,6 +556,7 @@ def send_admission_payment_notification(
                                     {"type": "text", "text": f"{float(amount_paid):,.2f}"},
                                     {"type": "text", "text": receipt_number},
                                     {"type": "text", "text": "Razorpay (Online)"},
+                                    {"type": "text", "text": payment_type_display},
                                     {"type": "text", "text": rp_payment_id or "N/A"},
                                     {"type": "text", "text": str(adm_code)},
                                 ],

@@ -299,6 +299,7 @@ def notify_users_by_role(
     email_subject=None,
     notification_type=None,
     exclude_user_ids=None,
+    action_required=None,
 ):
     """
     Find users with the given roles (optionally scoped by organization or branch)
@@ -356,6 +357,7 @@ def notify_users_by_role(
             email_context=email_context,
             email_subject=email_subject,
             notification_type=notification_type,
+            action_required=action_required,
         )
 
 def mark_approval_notification_as_read(*args, **kwargs):

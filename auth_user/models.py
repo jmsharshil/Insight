@@ -410,6 +410,15 @@ class NotificationHistory(models.Model):
         ('support', 'Support'),
     ]
 
+    ACTION_STATUS_CHOICES = [
+        ('none', 'None'),
+        ('pending', 'Pending'),
+        ('approved', 'Approved'),
+        ('rejected', 'Rejected'),
+        ('cancelled', 'Cancelled'),
+        ('completed', 'Completed'),
+    ]
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='notifications')
     title = models.CharField(max_length=255)
@@ -417,6 +426,14 @@ class NotificationHistory(models.Model):
     data = models.JSONField(default=dict, blank=True)
     notification_type = models.CharField(max_length=50, choices=NOTIFICATION_TYPE_CHOICES, default='system')
     is_read = models.BooleanField(default=False)
+    action_required = models.BooleanField(default=False, db_index=True)
+    action_status = models.CharField(
+        max_length=20,
+        choices=ACTION_STATUS_CHOICES,
+        default='none',
+        db_index=True,
+    )
+    action_taken_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

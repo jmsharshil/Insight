@@ -1329,8 +1329,50 @@ class FinanceCoursesListView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
-        courses = CourseMapping.objects.filter(is_active=True)
-        if courses.exists():
+        # Fetch live courses from SchoFee and auto-sync into local CourseMapping
+        try:
+            client = SchoFeeClient()
+            courses_data = client.list_courses(page=1, page_size=100)
+            items = courses_data.get("items", [])
+
+            live_ids = []
+            for item in items:
+                c_id = item.get("id")
+                if not c_id:
+                    continue
+                live_ids.append(c_id)
+                c_name = item.get("courseName") or "Unnamed Course"
+                c_code = item.get("courseCode") or ""
+                c_fees = Decimal(str(item.get("courseFees") or 0))
+                max_emi = int(item.get("maxEmiMonths") or 12)
+
+                defaults = {
+                    "schofee_course_name": c_name,
+                    "schofee_course_code": c_code,
+                    "schofee_course_fees": c_fees,
+                    "max_emi_months": max_emi,
+                    "is_active": True,
+                }
+                existing = CourseMapping.objects.filter(schofee_course_id=c_id).first()
+                if not existing or not existing.local_course_slug:
+                    name_lower = c_name.lower()
+                    if "cseet" in name_lower:
+                        defaults["local_course_slug"] = "cseet"
+                    elif "executive" in name_lower:
+                        defaults["local_course_slug"] = "cs_executive"
+                    elif "professional" in name_lower:
+                        defaults["local_course_slug"] = "cs_professional"
+
+                CourseMapping.objects.update_or_create(
+                    schofee_course_id=c_id,
+                    defaults=defaults,
+                )
+
+            if live_ids:
+                courses = CourseMapping.objects.filter(schofee_course_id__in=live_ids, is_active=True)
+            else:
+                courses = CourseMapping.objects.filter(is_active=True)
+
             return Response(
                 {
                     "success": True,
@@ -1338,22 +1380,28 @@ class FinanceCoursesListView(APIView):
                 },
                 status=status.HTTP_200_OK,
             )
-
-        # Fallback: Live fetch if no mappings exist in DB yet
-        try:
-            client = SchoFeeClient()
-            courses_data = client.list_courses(page=1, page_size=100)
-            items = courses_data.get("items", [])
-            return Response(
-                {
-                    "success": True,
-                    "data": items,
-                },
-                status=status.HTTP_200_OK,
-            )
         except SchoFeeAPIError as e:
+            # Fallback to cached local mappings if SchoFee API fails
+            courses = CourseMapping.objects.filter(is_active=True)
+            if courses.exists():
+                return Response(
+                    {
+                        "success": True,
+                        "data": CourseMappingSerializer(courses, many=True).data,
+                    },
+                    status=status.HTTP_200_OK,
+                )
             return _handle_schofee_error(e)
         except Exception as e:
+            courses = CourseMapping.objects.filter(is_active=True)
+            if courses.exists():
+                return Response(
+                    {
+                        "success": True,
+                        "data": CourseMappingSerializer(courses, many=True).data,
+                    },
+                    status=status.HTTP_200_OK,
+                )
             return Response(
                 {"success": False, "message": f"Failed to retrieve courses: {str(e)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,

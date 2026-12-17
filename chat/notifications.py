@@ -192,6 +192,10 @@ FACULTY_ATTENDANCE_EVENT_TYPES = frozenset({
     'faculty_checkout',
 })
 
+FACULTY_SESSION_EVENT_TYPES = frozenset({
+    'session_report_completed',
+})
+
 SALES_EVENT_TYPES = frozenset({
     'sales_event_created',
     'sales_event_updated',
@@ -352,6 +356,10 @@ def is_notification_allowed_for_super_admin(
     if 'approval_id' in data and resolved_type in {'sales', 'attendance', 'system'}:
         return True
 
+    # 9. Faculty chapter / session completion (with PYQ discussion status)
+    if event_type in FACULTY_SESSION_EVENT_TYPES or 'session_report_id' in data:
+        return True
+
     return False
 
 
@@ -434,6 +442,9 @@ def filter_notifications_for_user(qs, user):
         | Q(data__type='sales_attendance_approval')
         | Q(data__has_key='approval_id')
         | Q(data__has_key='sales_attendance_id')
+        # 9. Faculty chapter / session completion (with PYQ discussion status)
+        | Q(data__type__in=list(FACULTY_SESSION_EVENT_TYPES))
+        | Q(data__has_key='session_report_id')
     )
     return qs.filter(allowed_q)
 
@@ -550,7 +561,17 @@ def resolve_notification_route(route: str = None, notification_type: str = None,
     return NOTIFICATION_TYPE_ROUTES.get(resolved_type, '')
 
 
-def send_fcm_notification(*, token: str, title: str, body: str, data: dict = None, route: str = None, user_id=None, notification_type: str = None):
+def send_fcm_notification(
+    *,
+    token: str,
+    title: str,
+    body: str,
+    data: dict = None,
+    route: str = None,
+    user_id=None,
+    notification_type: str = None,
+    action_required: bool = None,
+):
     """
     Send a push notification to a single FCM device token using the HTTP v1 API.
     Also saves a record in NotificationHistory.
@@ -566,6 +587,15 @@ def send_fcm_notification(*, token: str, title: str, body: str, data: dict = Non
         data_payload["route"] = resolved_route
     elif "route" in data_payload and not str(data_payload.get("route") or "").startswith("/"):
         data_payload["route"] = ""
+
+    if action_required is not None:
+        is_action_required = bool(action_required)
+    else:
+        raw_ar = data_payload.get("action_required")
+        if isinstance(raw_ar, str):
+            is_action_required = raw_ar.strip().lower() in ("true", "1", "yes")
+        else:
+            is_action_required = bool(raw_ar)
 
     if user_id and should_block_super_admin_notification(
         user_id=user_id,
@@ -587,6 +617,8 @@ def send_fcm_notification(*, token: str, title: str, body: str, data: dict = Non
                 body=body,
                 data=data_payload,
                 notification_type=resolved_type,
+                action_required=is_action_required,
+                action_status='pending' if is_action_required else 'none',
             )
         except Exception as e:
             logger.error("FCM: Failed to save notification history: %s", e)
@@ -730,10 +762,12 @@ def mark_approval_notification_as_read(
     step=None,
     is_final: bool = False,
     exclude_user=None,
+    action_status: str = None,
 ) -> int:
     """
-    Marks the corresponding unread approval request notification(s) in NotificationHistory
-    as read when an approval request is acted on / approved / rejected (via WhatsApp or API).
+    Marks the corresponding approval request notification(s) in NotificationHistory
+    as read AND clears `action_required=False` (with `action_status` & `action_taken_at`)
+    when an approval request is acted on / approved / rejected / cancelled (via WhatsApp or API).
 
     Parameters:
     - approval_type: 'leave' | 'student_leave' | 'reimbursement' | 'admission' |
@@ -741,22 +775,31 @@ def mark_approval_notification_as_read(
                      'installment_plan' | 'refund' | 'odometer' | 'payroll' |
                      'recheck' | 'support_query'
     - record_id: Primary key / ID of the approval item (leave, reimbursement, etc.)
-    - user: Optional specific approver User instance or ID whose notification to mark read
+    - user: Optional specific approver User instance or ID whose notification to mark read/resolved
     - step: Optional step (e.g. 1, 2, 'parent_approval', 'level_1', 'level_1_approval')
-    - is_final: If True, marks all approvers' pending notifications for this record as read
+    - is_final: If True, marks all approvers' pending notifications for this record as read/resolved
     - exclude_user: Optional User instance or ID to exclude (e.g. the applicant, so their status notifications stay unread)
+    - action_status: Optional outcome status: 'approved' | 'rejected' | 'cancelled' | 'completed' (defaults to 'completed')
 
     Returns the number of notifications updated.
     """
     try:
         from auth_user.models import NotificationHistory
         from django.db.models import Q
+        from django.utils import timezone
 
         str_id = str(record_id or "").strip()
         if not str_id:
             return 0
 
-        qs = NotificationHistory.objects.filter(is_read=False)
+        valid_action_statuses = {'approved', 'rejected', 'cancelled', 'completed'}
+        resolved_action_status = (
+            str(action_status).strip().lower()
+            if action_status and str(action_status).strip().lower() in valid_action_statuses
+            else 'completed'
+        )
+
+        qs = NotificationHistory.objects.filter(Q(is_read=False) | Q(action_required=True))
 
         if exclude_user:
             ex_id = getattr(exclude_user, 'id', exclude_user)
@@ -776,17 +819,21 @@ def mark_approval_notification_as_read(
                 if user:
                     uid = getattr(user, 'id', user)
                     user_role = getattr(user, 'role', None)
+                    add_roles = getattr(user, 'additional_roles', None)
+                    user_roles = set()
+                    if user_role:
+                        user_roles.add(user_role)
+                    if isinstance(add_roles, (list, tuple, set)):
+                        user_roles.update(add_roles)
                     # On non-final step 1 approvals (e.g. CMO / Head Coordinator / Branch Manager),
                     # Super Admin also receives approval_step=1 initially and must keep their
-                    # notification unread until final approval. Mark only the acting approver
-                    # (and peer approvers of the same step role) as read.
-                    if user_role and user_role != 'super_admin':
-                        peer_roles = (
-                            ['branch_manager', 'admin_senior_executive']
-                            if user_role in ('branch_manager', 'admin_senior_executive')
-                            else [user_role]
-                        )
-                        qs = qs.filter(Q(user_id=uid) | Q(user__role__in=peer_roles))
+                    # notification unread/action_required until final approval. Mark only the acting
+                    # approver (and peer approvers of the same step role) as resolved.
+                    if user_roles and not is_super_admin_user(user):
+                        peer_roles = set(user_roles)
+                        if peer_roles & {'branch_manager', 'admin_senior_executive'}:
+                            peer_roles.update({'branch_manager', 'admin_senior_executive'})
+                        qs = qs.filter(Q(user_id=uid) | Q(user__role__in=list(peer_roles)))
                     else:
                         qs = qs.filter(user_id=uid)
 
@@ -1003,10 +1050,21 @@ def mark_approval_notification_as_read(
             logger.warning("[WA APPROVAL] Unknown approval_type '%s'", approval_type)
             return 0
 
-        count = qs.update(is_read=True)
+        now = timezone.now()
+        action_updated = qs.filter(Q(action_required=True) | Q(action_status='pending')).update(
+            is_read=True,
+            action_required=False,
+            action_status=resolved_action_status,
+            action_taken_at=now,
+        )
+        read_only_updated = qs.filter(is_read=False).update(
+            is_read=True,
+            action_required=False,
+        )
+        count = action_updated + read_only_updated
         logger.info(
-            "[WA APPROVAL] Marked %d notification(s) as read for type=%s, id=%s (is_final=%s)",
-            count, approval_type, str_id, is_final,
+            "[WA APPROVAL] Resolved %d notification(s) (action=%d, read_only=%d, status=%s) for type=%s, id=%s (is_final=%s)",
+            count, action_updated, read_only_updated, resolved_action_status, approval_type, str_id, is_final,
         )
         return count
 
@@ -1224,7 +1282,8 @@ def send_system_notification(
     whatsapp_template_lang_code: str = "en_US",
     delay_seconds: int = 0,
     whatsapp_media: dict = None,
-    notification_type: str = None
+    notification_type: str = None,
+    action_required: bool = None,
 ):
     """
     Centralized helper to send a push notification (FCM) and/or an email.
@@ -1264,6 +1323,7 @@ def send_system_notification(
                 route=route,
                 user_id=str(user.id),
                 notification_type=notification_type,
+                action_required=action_required,
             )
 
             # 2. Send Email Notification

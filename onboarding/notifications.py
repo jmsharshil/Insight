@@ -525,12 +525,14 @@ def handle_admission_payment_whatsapp_approval(sender_wa_id: str, payload_str: s
                 approval_type='admission',
                 record_id=admission.id,
                 is_final=True,
+                action_status='rejected',
             )
             if approver:
                 mark_approval_notification_as_read(
                     approval_type='admission',
                     record_id=admission.id,
                     user=approver,
+                    action_status='rejected',
                 )
         except Exception as notif_e:
             logger.error("[WA ADMISSION] Failed to mark notification as read: %s", notif_e)
@@ -616,12 +618,14 @@ def handle_admission_payment_whatsapp_approval(sender_wa_id: str, payload_str: s
                     record_id=admission.id,
                     user=approver,
                     step=1,
+                    action_status='approved',
                 )
                 if approver:
                     mark_approval_notification_as_read(
                         approval_type='admission',
                         record_id=admission.id,
                         user=approver,
+                        action_status='approved',
                     )
             except Exception as notif_e:
                 logger.error("[WA ADMISSION] Failed to mark notification as read: %s", notif_e)
@@ -652,6 +656,7 @@ def handle_admission_payment_whatsapp_approval(sender_wa_id: str, payload_str: s
                     email_subject=f'Final Approval Required: Admission {adm_code}',
                     metadata={'admission_id': str(admission.id), 'admission_code': adm_code, 'step': 'level_2_approval'},
                     notification_type='admission',
+                    action_required=True,
                 )
             except Exception as exc:
                 logger.error("[WA ADMISSION] Failed to notify super_admin of level 1 approval: %s", exc)
@@ -707,12 +712,14 @@ def handle_admission_payment_whatsapp_approval(sender_wa_id: str, payload_str: s
                     approval_type='admission',
                     record_id=admission.id,
                     is_final=True,
+                    action_status='approved',
                 )
                 if approver:
                     mark_approval_notification_as_read(
                         approval_type='admission',
                         record_id=admission.id,
                         user=approver,
+                        action_status='approved',
                     )
             except Exception as notif_e:
                 logger.error("[WA ADMISSION] Failed to mark notification as read: %s", notif_e)

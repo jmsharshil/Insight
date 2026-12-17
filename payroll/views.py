@@ -55,7 +55,7 @@ def _user_role(user):
     return get_user_role(user)
 
 
-def notify(recipient_user_id, title, body, metadata=None, email_template=None, email_context=None, email_subject=None):
+def notify(recipient_user_id, title, body, metadata=None, email_template=None, email_context=None, email_subject=None, action_required=None):
     from chat.notifications import send_system_notification
     if recipient_user_id:
         send_system_notification(
@@ -66,6 +66,7 @@ def notify(recipient_user_id, title, body, metadata=None, email_template=None, e
             email_template=email_template,
             email_context=email_context,
             email_subject=email_subject,
+            action_required=action_required,
         )
 
 
@@ -809,6 +810,7 @@ class PayrollApproveView(APIView):
                 record_id=pr.id,
                 is_final=True,
                 exclude_user=pr.generated_by,
+                action_status='approved',
             )
         except Exception as notif_e:
             logger.error(f"[Payroll Approve] mark_approval_notification_as_read error: {notif_e}")

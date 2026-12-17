@@ -23,7 +23,16 @@ from .serializers import (
     PublicHolidaySerializer, PublicHolidayCreateSerializer,
     StudentLeaveListSerializer, StudentLeaveDetailSerializer, StudentLeaveCreateSerializer,
 )
-from .utils import calculate_leave_days, check_leave_overlap, check_late_entry_threshold
+from .utils import (
+    calculate_leave_days,
+    check_leave_overlap,
+    check_late_entry_threshold,
+    evaluate_sandwich_for_leaves,
+    get_public_holiday_dates_in_range,
+    is_sandwich_off_day,
+    sync_user_sandwich_leaves,
+    _deduct_leave_balance_for_app,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +108,7 @@ def _validate_leave_submission_window(user, leave_type, from_date, policy=None, 
     return None
 
 
-def notify(recipient_user_id, title, body, metadata=None, email_template=None, email_context=None, email_subject=None):
+def notify(recipient_user_id, title, body, metadata=None, email_template=None, email_context=None, email_subject=None, action_required=None):
     from chat.notifications import send_system_notification
     if recipient_user_id:
         meta = dict(metadata or {})
@@ -112,6 +121,7 @@ def notify(recipient_user_id, title, body, metadata=None, email_template=None, e
             email_template=email_template,
             email_context=email_context,
             email_subject=email_subject,
+            action_required=action_required,
         )
 
 
@@ -130,9 +140,9 @@ class LeaveListCreateView(APIView):
     # permission_classes = [IsAuthenticated]
     parser_classes = [MultiPartParser, FormParser, JSONParser]
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
-    filterset_fields = ['status', 'leave_type', 'applied_by']
+    filterset_fields = ['status', 'applied_by']
     search_fields = ['applied_by__name', 'reason']
-    ordering_fields = ['created_at', 'from_date', 'to_date', 'status', 'leave_type', 'total_days']
+    ordering_fields = ['created_at', 'from_date', 'to_date', 'status', 'leave_type', 'total_days', 'is_sandwich']
 
     def get(self, request):
         role = _user_role(request.user)
@@ -154,10 +164,22 @@ class LeaveListCreateView(APIView):
         else:
             qs = LeaveApplication.objects.filter(applied_by=request.user)
 
-        for param, field in [('status', 'status'), ('leave_type', 'leave_type'), ('applied_by', 'applied_by_id')]:
+        for param, field in [('status', 'status'), ('applied_by', 'applied_by_id')]:
             val = request.GET.get(param)
             if val:
                 qs = qs.filter(**{field: val})
+
+        leave_type_param = request.GET.get('leave_type')
+        if leave_type_param:
+            if leave_type_param == 'sandwich':
+                qs = qs.filter(models.Q(leave_type='sandwich') | models.Q(is_sandwich=True))
+            else:
+                qs = qs.filter(leave_type=leave_type_param)
+
+        is_sandwich_param = request.GET.get('is_sandwich')
+        if is_sandwich_param is not None and is_sandwich_param != '':
+            is_sw_bool = str(is_sandwich_param).strip().lower() in ('true', '1', 'yes')
+            qs = qs.filter(is_sandwich=is_sw_bool)
 
         from_date = request.GET.get('from_date')
         to_date = request.GET.get('to_date')
@@ -224,27 +246,22 @@ class LeaveListCreateView(APIView):
         # Holiday check
         from branch.models import Branch
         branch_obj = Branch.objects.filter(id=bid).first() if bid else None
-        
-        holidays = PublicHoliday.objects.filter(
-            date__gte=d['from_date'],
-            date__lte=d['to_date']
+
+        holiday_dates = get_public_holiday_dates_in_range(
+            d['from_date'], d['to_date'], user=request.user, branch=branch_obj
         )
-        if branch_obj and getattr(branch_obj, 'organization_id', None):
-            holidays = holidays.filter(
-                models.Q(organization_id=branch_obj.organization_id) | 
-                models.Q(branch_id=bid)
-            )
-        elif bid:
-            holidays = holidays.filter(branch_id=bid)
-        else:
-            holidays = holidays.none()
-            
-        if holidays.exists():
+        # Allow spanning across an intervening public holiday (triggers sandwich leave),
+        # while blocking leave requests that start or end directly on a public holiday.
+        boundary_holidays = [dt for dt in (d['from_date'], d['to_date']) if dt in holiday_dates]
+        if boundary_holidays:
+            holidays_qs = PublicHoliday.objects.filter(date__in=boundary_holidays)
             unique_holidays = {}
-            for h in holidays:
+            for h in holidays_qs:
                 if h.date not in unique_holidays:
                     unique_holidays[h.date] = h.name
-            holiday_names = ", ".join([f"{name} ({date})" for date, name in unique_holidays.items()])
+            holiday_names = ", ".join(
+                [f"{unique_holidays.get(dt, 'Public Holiday')} ({dt})" for dt in sorted(set(boundary_holidays))]
+            )
             return Response({
                 'success': False,
                 'message': f"Cannot apply for leave on public holidays: {holiday_names}."
@@ -260,11 +277,11 @@ class LeaveListCreateView(APIView):
             if notice_error:
                 return Response({'success': False, 'message': notice_error}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Calculate total days
-        sandwich = policy.sandwich_rule if policy else False
+        # Calculate total days (sandwich rule is always active by default)
+        sandwich = True
         total_days = calculate_leave_days(
             d['from_date'], d['to_date'], d.get('is_half_day', False), sandwich,
-            branch=branch_obj, user_role=role
+            branch=branch_obj, user_role=role, user=request.user
         )
 
         if total_days <= 0:
@@ -273,9 +290,38 @@ class LeaveListCreateView(APIView):
                 'message': "Total leave days calculated is 0. Please ensure you are not exclusively applying on Sundays or holidays."
             }, status=status.HTTP_400_BAD_REQUEST)
 
-        # Max 3 days limit (sick, unpaid, and unconfigured casual leaves are exempt)
+        # Preview whether this leave will trigger sandwich leave (either by spanning
+        # or by bracketing a Sunday/public holiday with another existing active leave)
+        from types import SimpleNamespace
+        existing_active = list(
+            LeaveApplication.objects.filter(
+                applied_by=request.user,
+                status__in=['approved', 'approval_pending'],
+                is_auto_generated=False,
+            )
+        )
+        prospective_leave = SimpleNamespace(
+            id='__prospective__',
+            from_date=d['from_date'],
+            to_date=d['to_date'],
+            is_half_day=d.get('is_half_day', False),
+            leave_type=d['leave_type'],
+            is_auto_generated=False,
+        )
+        preview_eval = evaluate_sandwich_for_leaves(
+            existing_active + [prospective_leave],
+            user=request.user,
+            branch=branch_obj,
+        )
+        prospective_info = preview_eval['per_leave'].get('__prospective__', {})
+        will_be_sandwich = bool(prospective_info.get('is_sandwich', False)) or d['leave_type'] == 'sandwich'
+        working_days_requested = prospective_info.get('working_days', total_days)
+
+        # Max 3 days limit (sick, unpaid, sandwich, and unconfigured casual leaves are exempt;
+        # for sandwich leaves, cap checks working days requested so intervening holidays don't block submission)
         is_casual_unpaid = (d['leave_type'] == 'casual' and not policy)
-        if d['leave_type'] not in ['sick', 'unpaid'] and not is_casual_unpaid and total_days > Decimal(3):
+        cap_days = working_days_requested if will_be_sandwich else total_days
+        if d['leave_type'] not in ['sick', 'unpaid', 'sandwich'] and not is_casual_unpaid and cap_days > Decimal(3):
             return Response({
                 'success': False,
                 'message': "Maximum 3 days of leave allowed at once for this leave type."
@@ -298,23 +344,50 @@ class LeaveListCreateView(APIView):
                 return Response({'success': False, 'message': f"Club leave cap exceeded (max {policy.max_club_days} days/year)."}, status=status.HTTP_400_BAD_REQUEST)
 
         # Balance check
-        # Unpaid leave (and casual leave without a defined quota policy) does not require a leave balance
-        if d['leave_type'] != 'unpaid' and not is_casual_unpaid:
+        # Paid and sick leaves (and casual leaves with a configured policy) require sufficient
+        # LeaveBalance, including any extra sandwich off-days triggered with same-type leaves.
+        if d['leave_type'] not in ('unpaid', 'sandwich') and not is_casual_unpaid:
+            bal_year = d['from_date'].year
             balance = LeaveBalance.objects.filter(
-                user=request.user, leave_type=d['leave_type'], year=today.year,
+                user=request.user, leave_type=d['leave_type'], year=bal_year,
             ).first()
             
             if not balance:
                 # Auto-initialize and try again
                 from .utils import initialize_leave_balances_for_year
                 if branch_obj:
-                    initialize_leave_balances_for_year(branch_obj, today.year)
+                    initialize_leave_balances_for_year(branch_obj, bal_year)
                     balance = LeaveBalance.objects.filter(
-                        user=request.user, leave_type=d['leave_type'], year=today.year,
+                        user=request.user, leave_type=d['leave_type'], year=bal_year,
                     ).first()
 
-            if not balance or balance.remaining_days < total_days:
-                remaining = balance.remaining_days if balance else 0
+            same_type_year_leaves = [
+                l for l in existing_active
+                if l.leave_type == d['leave_type'] and l.from_date.year == bal_year
+            ]
+            required_delta = Decimal('0')
+            for l in same_type_year_leaves + [prospective_leave]:
+                lid = getattr(l, 'id', id(l))
+                eff_days = preview_eval['per_leave'].get(lid, {}).get('effective_balance_days', Decimal('0'))
+                already_ded = Decimal(str(getattr(l, 'balance_deducted_days', 0) or 0))
+                required_delta += (eff_days - already_ded)
+            if required_delta <= 0:
+                required_delta = total_days
+
+            if not balance or balance.remaining_days < required_delta:
+                remaining = balance.remaining_days if balance else Decimal('0')
+                if will_be_sandwich:
+                    sw_extra = prospective_info.get('sandwich_days', Decimal('0'))
+                    if sw_extra <= 0:
+                        sw_extra = Decimal(len(prospective_info.get('sandwich_dates', [])))
+                    return Response({
+                        'success': False,
+                        'message': (
+                            f"Insufficient balance. Required: {required_delta} days "
+                            f"(including {sw_extra} sandwich day{'s' if sw_extra != 1 else ''}), "
+                            f"Remaining: {remaining} days."
+                        ),
+                    }, status=status.HTTP_400_BAD_REQUEST)
                 return Response({'success': False, 'message': f"Insufficient balance. Remaining: {remaining} days."}, status=status.HTTP_400_BAD_REQUEST)
 
         # Overlap check
@@ -328,7 +401,12 @@ class LeaveListCreateView(APIView):
             is_half_day=d['is_half_day'], half_day_session=d.get('half_day_session', ''),
             total_days=total_days, reason=d['reason'],
             supporting_document=d.get('supporting_document'),
+            is_sandwich=will_be_sandwich,
+            sandwich_days=prospective_info.get('sandwich_days', Decimal('0')),
+            sandwich_dates=prospective_info.get('sandwich_dates', []),
         )
+        sync_user_sandwich_leaves(request.user, branch=branch_obj)
+        app.refresh_from_db()
 
         # ── Notify the correct approver(s) based on applicant role ──
         from django.contrib.auth import get_user_model
@@ -365,14 +443,24 @@ class LeaveListCreateView(APIView):
                     metadata={"leave_id": str(app.id), "approval_step": 1},
                     email_template='emails/leave_applied.html',
                     email_context=notif_ctx,
+                    action_required=True,
                 )
                 try:
                     send_employee_leave_whatsapp_notification(app, approver, approval_step=1)
                 except Exception as wa_err:
                     logger.error(f"[Leave Applied] WhatsApp to approver {approver.id} failed: {wa_err}")
 
+        if app.is_sandwich:
+            if app.leave_type in ('casual', 'unpaid', 'sandwich'):
+                submit_msg = 'Leave application submitted (flagged as Sandwich Leave — intervening off days will be deducted from leave balance and salary).'
+            else:
+                submit_msg = 'Leave application submitted (flagged as Sandwich Leave — intervening off days will be deducted from leave balance).'
+        else:
+            submit_msg = 'Leave application submitted.'
+
         return Response({
-            'success': True, 'message': 'Leave application submitted.',
+            'success': True,
+            'message': submit_msg,
             'data': LeaveApplicationDetailSerializer(app, context={'request': request}).data,
         }, status=status.HTTP_201_CREATED)
 
@@ -457,9 +545,27 @@ class LeaveDetailView(APIView):
             if timing_error:
                 return Response({'success': False, 'message': timing_error}, status=status.HTTP_400_BAD_REQUEST)
 
+            holiday_dates = get_public_holiday_dates_in_range(
+                new_from_date, new_to_date, user=request.user, branch=app.branch
+            )
+            boundary_holidays = [dt for dt in (new_from_date, new_to_date) if dt in holiday_dates]
+            if boundary_holidays:
+                return Response({
+                    'success': False,
+                    'message': f"Cannot apply for leave on public holidays: {', '.join(str(dt) for dt in sorted(set(boundary_holidays)))}.",
+                }, status=status.HTTP_400_BAD_REQUEST)
+
+            new_is_half_day = updates.get('is_half_day', app.is_half_day)
+            updates['total_days'] = calculate_leave_days(
+                new_from_date, new_to_date, new_is_half_day, True,
+                branch=app.branch, user_role=role, user=request.user
+            )
+
         for key, val in updates.items():
             setattr(app, key, val)
         app.save()
+        sync_user_sandwich_leaves(request.user, branch=app.branch)
+        app.refresh_from_db()
         return Response({'success': True, 'message': 'Leave updated.', 'data': LeaveApplicationDetailSerializer(app, context={'request': request}).data})
 
     def delete(self, request, leave_id):
@@ -473,6 +579,7 @@ class LeaveDetailView(APIView):
 
         app.status = 'cancelled'
         app.save(update_fields=['status'])
+        sync_user_sandwich_leaves(app.applied_by, branch=app.branch)
 
         try:
             from chat.notifications import mark_approval_notification_as_read
@@ -481,6 +588,7 @@ class LeaveDetailView(APIView):
                 record_id=app.id,
                 is_final=True,
                 exclude_user=app.applied_by,
+                action_status='cancelled',
             )
         except Exception as notif_e:
             logger.error(f"[Leave Cancel] mark_approval_notification_as_read error: {notif_e}")
@@ -496,27 +604,29 @@ class LeaveApproveView(APIView):
     # permission_classes = [IsAuthenticated]
 
     def _finalise_approval(self, app, approver, now):
-        """Deduct leave balance and notify the applicant."""
-        balance = LeaveBalance.objects.filter(
-            user=app.applied_by, leave_type=app.leave_type, year=app.from_date.year,
-        ).first()
-        if balance:
-            balance.used_days += app.total_days
-            balance.save(update_fields=['used_days'])
+        """Sync sandwich leaves & exact LeaveBalance deduction, update attendance, and notify applicant."""
+        affected_months = sync_user_sandwich_leaves(app.applied_by, branch=app.branch)
+        app.refresh_from_db()
 
         # Update or create EmployeeAttendanceRecord with approved leave type
         try:
             from datetime import timedelta
             from attendance.models import EmployeeAttendanceRecord
             from attendance.utils import get_leave_type_status
-            leave_status = get_leave_type_status(app.leave_type)
+            leave_status = 'sandwich_leave' if app.is_sandwich else get_leave_type_status(app.leave_type)
+            holiday_dates = get_public_holiday_dates_in_range(
+                app.from_date, app.to_date, user=app.applied_by, branch=app.branch
+            )
             curr_date = app.from_date
             while curr_date <= app.to_date:
+                if is_sandwich_off_day(curr_date, holiday_dates, user=app.applied_by):
+                    curr_date += timedelta(days=1)
+                    continue
                 existing_rec = EmployeeAttendanceRecord.objects.filter(
                     user=app.applied_by, date=curr_date
                 ).first()
                 if existing_rec:
-                    if existing_rec.status in ['absent', 'on_leave']:
+                    if existing_rec.status in ['absent', 'on_leave', 'paid_leave', 'sick_leave', 'casual_leave']:
                         existing_rec.status = leave_status
                         existing_rec.save(update_fields=['status'])
                 else:
@@ -530,6 +640,18 @@ class LeaveApproveView(APIView):
         except Exception as att_err:
             logger.error(f"[Leave Approved] Failed to update EmployeeAttendanceRecord: {att_err}")
 
+        if affected_months:
+            try:
+                from payroll.utils import sync_payslips_for_attendance_change
+                for y, m in affected_months:
+                    sync_payslips_for_attendance_change(
+                        user=app.applied_by,
+                        target_date=date(y, m, 1),
+                        branch=app.branch or getattr(app.applied_by, 'branch', None),
+                    )
+            except Exception as ps_err:
+                logger.error(f"[Leave Approved] Failed syncing affected sandwich payslip months: {ps_err}")
+
         try:
             from chat.notifications import mark_approval_notification_as_read
             mark_approval_notification_as_read(
@@ -537,19 +659,27 @@ class LeaveApproveView(APIView):
                 record_id=app.id,
                 is_final=True,
                 exclude_user=app.applied_by,
+                action_status='approved',
             )
         except Exception as notif_e:
             logger.error(f"[Leave Finalise] mark_approval_notification_as_read error: {notif_e}")
 
+        if app.is_sandwich:
+            if app.leave_type in ('casual', 'unpaid', 'sandwich'):
+                sandwich_note = f" (Sandwich leave: {', '.join(app.sandwich_dates)} included — deducted from leave balance and salary)"
+            else:
+                sandwich_note = f" (Sandwich leave: {', '.join(app.sandwich_dates)} included — deducted from leave balance)"
+        else:
+            sandwich_note = ""
         notify(
             str(app.applied_by.id),
             title="Leave Approved",
-            body=f"Your {app.leave_type} leave from {app.from_date} to {app.to_date} has been approved.",
-            metadata={"leave_id": str(app.id), "status": "approved"},
+            body=f"Your {app.leave_type} leave from {app.from_date} to {app.to_date} has been approved.{sandwich_note}",
+            metadata={"leave_id": str(app.id), "status": "approved", "is_sandwich": app.is_sandwich},
             email_template='emails/leave_status_update.html',
             email_context={
                 'applicant_name': app.applied_by.name,
-                'leave_type': app.leave_type,
+                'leave_type': 'Sandwich Leave' if app.is_sandwich else app.leave_type,
                 'status': 'Approved',
                 'reviewer_name': approver.name,
             },
@@ -632,6 +762,7 @@ class LeaveApproveView(APIView):
                         user=request.user,
                         step=1,
                         exclude_user=app.applied_by,
+                        action_status='approved',
                     )
                 except Exception as notif_e:
                     logger.error(f"[Leave CMO Step1] mark_approval_notification_as_read error: {notif_e}")
@@ -659,6 +790,7 @@ class LeaveApproveView(APIView):
                         user=request.user,
                         step=1,
                         exclude_user=app.applied_by,
+                        action_status='approved',
                     )
                 except Exception as notif_e:
                     logger.error(f"[Leave HC Step1] mark_approval_notification_as_read error: {notif_e}")
@@ -682,6 +814,7 @@ class LeaveApproveView(APIView):
                     user=request.user,
                     step=1,
                     exclude_user=app.applied_by,
+                    action_status='approved',
                 )
             except Exception as notif_e:
                 logger.error(f"[Leave Staff Step1] mark_approval_notification_as_read error: {notif_e}")
@@ -710,7 +843,8 @@ class LeaveApproveView(APIView):
                         'from_date': app.from_date,
                         'to_date': app.to_date,
                         'reason': app.reason,
-                    }
+                    },
+                    action_required=True,
                 )
                 try:
                     send_employee_leave_whatsapp_notification(app, bm, approval_step=2)
@@ -785,6 +919,7 @@ class LeaveRejectView(APIView):
         app.reviewed_by = request.user
         app.reviewed_at = timezone.now()
         app.save()
+        sync_user_sandwich_leaves(app.applied_by, branch=app.branch)
 
         try:
             from chat.notifications import mark_approval_notification_as_read
@@ -793,6 +928,7 @@ class LeaveRejectView(APIView):
                 record_id=app.id,
                 is_final=True,
                 exclude_user=app.applied_by,
+                action_status='rejected',
             )
         except Exception as notif_e:
             logger.error(f"[Leave Reject] mark_approval_notification_as_read error: {notif_e}")
@@ -1867,6 +2003,7 @@ class StudentLeaveListCreateView(APIView):
                         title="Student Leave Request - Parent Approval Needed",
                         body=f"{student.full_name or student.first_name} applied for {d['leave_type']} leave ({d['from_date']} to {d['to_date']}). Please review and approve via the app.",
                         metadata={"student_leave_id": str(app.id), "step": "parent_approval"},
+                        action_required=True,
                     )
             except:
                 pass
@@ -1896,6 +2033,7 @@ class StudentLeaveListCreateView(APIView):
                             title="New Student Leave Application by Parent",
                             body=f"Parent has submitted leave for student. Ready for your approval.",
                             metadata={"student_leave_id": str(app.id), "step": "admin_approval"},
+                            action_required=True,
                         )
             except:
                 pass
@@ -1975,6 +2113,7 @@ class StudentLeaveDetailView(APIView):
 
         app.status = 'cancelled'
         app.save(update_fields=['status'])
+        sync_user_sandwich_leaves(app.applied_by, branch=app.branch)
 
         try:
             from chat.notifications import mark_approval_notification_as_read
@@ -1983,6 +2122,7 @@ class StudentLeaveDetailView(APIView):
                 record_id=app.id,
                 is_final=True,
                 exclude_user=getattr(app.student, 'user', None),
+                action_status='cancelled',
             )
         except Exception as notif_e:
             logger.error(f"[Student Leave Cancel] mark_approval_notification_as_read error: {notif_e}")
@@ -2015,6 +2155,7 @@ class StudentLeaveApproveView(APIView):
                     title="Student Leave Ready for Admin Approval",
                     body=f"Parent approval completed for {app.student}'s {app.leave_type} leave. Please review.",
                     metadata={"student_leave_id": str(app.id), "step": "admin_approval"},
+                    action_required=True,
                 )
         except Exception:
             pass  # non-blocking
@@ -2052,6 +2193,7 @@ class StudentLeaveApproveView(APIView):
                         user=request.user,
                         step='parent_approval',
                         exclude_user=getattr(app.student, 'user', None),
+                        action_status='approved',
                     )
                 except Exception as notif_e:
                     logger.error(f"[Student Leave Parent Approve] mark_approval_notification_as_read error: {notif_e}")
@@ -2087,6 +2229,7 @@ class StudentLeaveApproveView(APIView):
                 record_id=app.id,
                 is_final=True,
                 exclude_user=getattr(app.student, 'user', None),
+                action_status='approved',
             )
         except Exception as notif_e:
             logger.error(f"[Student Leave Approve] mark_approval_notification_as_read error: {notif_e}")
@@ -2159,6 +2302,7 @@ class StudentLeaveRejectView(APIView):
                     record_id=app.id,
                     is_final=True,
                     exclude_user=getattr(app.student, 'user', None),
+                    action_status='rejected',
                 )
             except Exception as notif_e:
                 logger.error(f"[Student Leave Parent Reject] mark_approval_notification_as_read error: {notif_e}")
@@ -2194,6 +2338,7 @@ class StudentLeaveRejectView(APIView):
                 record_id=app.id,
                 is_final=True,
                 exclude_user=getattr(app.student, 'user', None),
+                action_status='rejected',
             )
         except Exception as notif_e:
             logger.error(f"[Student Leave Reject] mark_approval_notification_as_read error: {notif_e}")

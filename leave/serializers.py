@@ -21,12 +21,12 @@ class LeavePolicySerializer(serializers.ModelSerializer):
 
 
 class LeavePolicyInputSerializer(serializers.Serializer):
-    leave_type = serializers.ChoiceField(choices=['paid', 'sick', 'casual'])
+    leave_type = serializers.ChoiceField(choices=['paid', 'sick', 'casual', 'sandwich'])
     annual_quota = serializers.IntegerField()
     max_club_days = serializers.IntegerField(default=5)
     min_advance_days = serializers.IntegerField(default=3)
     allow_half_day = serializers.BooleanField(default=True)
-    sandwich_rule = serializers.BooleanField(default=False)
+    sandwich_rule = serializers.BooleanField(default=True)
     carry_forward = serializers.BooleanField(default=False)
     max_carry_days = serializers.IntegerField(default=0)
 
@@ -50,6 +50,8 @@ class LeaveApplicationListSerializer(serializers.ModelSerializer):
     is_first_approval_done = serializers.SerializerMethodField()
 
     leave_type_display = serializers.CharField(source="get_leave_type_display", read_only=True)
+    effective_leave_type = serializers.SerializerMethodField()
+    effective_leave_type_display = serializers.SerializerMethodField()
     half_day_session_display = serializers.CharField(source="get_half_day_session_display", read_only=True)
     status_display = serializers.CharField(source="get_status_display", read_only=True)
 
@@ -58,9 +60,19 @@ class LeaveApplicationListSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'applied_by', 'applied_by_name', 'applied_by_role', 'leave_type',
             'from_date', 'to_date', 'is_half_day', 'total_days',
+            'is_sandwich', 'sandwich_days', 'sandwich_dates',
+            'effective_leave_type', 'effective_leave_type_display',
             'status', 'status_display', 'is_auto_generated', 'supporting_document_url', 'created_at',
             'leave_type_display', 'half_day_session_display', 'status_display', 'is_first_approval_done'
         ]
+
+    def get_effective_leave_type(self, obj):
+        return 'sandwich' if (getattr(obj, 'is_sandwich', False) or obj.leave_type == 'sandwich') else obj.leave_type
+
+    def get_effective_leave_type_display(self, obj):
+        if getattr(obj, 'is_sandwich', False) or obj.leave_type == 'sandwich':
+            return 'Sandwich Leave'
+        return obj.get_leave_type_display()
 
     def get_is_first_approval_done(self, obj):
         return obj.first_approver is not None
@@ -93,6 +105,8 @@ class LeaveApplicationDetailSerializer(serializers.ModelSerializer):
 
 
     leave_type_display = serializers.CharField(source="get_leave_type_display", read_only=True)
+    effective_leave_type = serializers.SerializerMethodField()
+    effective_leave_type_display = serializers.SerializerMethodField()
     half_day_session_display = serializers.CharField(source="get_half_day_session_display", read_only=True)
     status_display = serializers.CharField(source="get_status_display", read_only=True)
 
@@ -101,12 +115,22 @@ class LeaveApplicationDetailSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'applied_by', 'applied_by_name', 'applied_by_role', 'branch', 'leave_type',
             'from_date', 'to_date', 'is_half_day', 'half_day_session', 'total_days',
+            'is_sandwich', 'sandwich_days', 'sandwich_dates',
+            'effective_leave_type', 'effective_leave_type_display',
             'reason', 'supporting_document', 'supporting_document_url',
             'is_auto_generated', 'status', 'status_display',
             'first_approver', 'first_approver_name', 'first_approved_at',
             'second_approver', 'second_approver_name', 'second_approved_at',
             'reviewed_by', 'reviewed_at', 'rejection_reason', 'created_at',
          'leave_type_display', 'half_day_session_display', 'status_display']
+
+    def get_effective_leave_type(self, obj):
+        return 'sandwich' if (getattr(obj, 'is_sandwich', False) or obj.leave_type == 'sandwich') else obj.leave_type
+
+    def get_effective_leave_type_display(self, obj):
+        if getattr(obj, 'is_sandwich', False) or obj.leave_type == 'sandwich':
+            return 'Sandwich Leave'
+        return obj.get_leave_type_display()
 
     def get_applied_by_name(self, obj):
         return obj.applied_by.name if obj.applied_by else ''
@@ -171,7 +195,7 @@ class LeaveApplicationDetailSerializer(serializers.ModelSerializer):
 
 
 class LeaveApplicationCreateSerializer(serializers.Serializer):
-    leave_type = serializers.ChoiceField(choices=['paid', 'sick', 'casual'], required=False, default='casual')
+    leave_type = serializers.ChoiceField(choices=['paid', 'sick', 'casual', 'sandwich'], required=False, default='casual')
     from_date = serializers.DateField()
     to_date = serializers.DateField(required=False)
     is_half_day = serializers.BooleanField(default=False)

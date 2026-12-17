@@ -1632,6 +1632,7 @@ class AdmissionApproveView(APIView):
                     email_subject=f'Final Approval Required: Admission #{admission.id}',
                     metadata={'admission_id': str(admission.id), 'step': 'level_2_approval'},
                     notification_type='admission',
+                    action_required=True,
                 )
             except Exception as exc:
                 logger.error(f"Failed to notify super_admin of level 1 approval for admission {admission.id}: {exc}")
@@ -1688,6 +1689,7 @@ class AdmissionApproveView(APIView):
                     record_id=admission.id,
                     user=acting_user,
                     step=1,
+                    action_status='approved',
                 )
             except Exception as notif_e:
                 logger.error(f"Failed to mark level 1 notification as read: {notif_e}")
@@ -1978,6 +1980,7 @@ class AdmissionRejectView(APIView):
                 approval_type='admission',
                 record_id=admission.id,
                 is_final=True,
+                action_status='rejected',
             )
         except Exception as notif_e:
             logger.error(f"Failed to mark admission rejection notification as read: {notif_e}")

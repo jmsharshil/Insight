@@ -337,3 +337,189 @@ class SessionReportFieldRemovalTests(TestCase):
         self.assertEqual(by_ch['Chapter 1']['delay_hours'], 0.0)
         self.assertEqual(by_ch['Chapter 2']['completion_duration_hours'], 4.0)
         self.assertEqual(by_ch['Chapter 2']['delay_hours'], 1.0)
+
+
+class SessionReportPYQNotificationTests(TestCase):
+    def setUp(self):
+        self.factory = APIRequestFactory()
+        self.org = Organization.objects.create(name='PYQ Test Org')
+        with patch.object(
+            Branch,
+            'save',
+            autospec=True,
+            side_effect=lambda instance, *args, **kwargs: Model.save(instance, *args, **kwargs),
+        ):
+            self.branch = Branch.objects.create(
+                name='PYQ Branch',
+                organization=self.org,
+                address='123 Main St',
+                city='Ahmedabad',
+                state='Gujarat',
+                pincode='380001',
+                phone='9876543210',
+                email='pyq@example.com',
+            )
+
+        self.super_admin = User.objects.create_user(
+            username='pyq_super_admin',
+            email='pyq_sa@example.com',
+            password='test-password',
+            name='Super Admin',
+            role='super_admin',
+            organization=self.org,
+            is_active=True,
+        )
+        self.faculty_user = User.objects.create_user(
+            username='pyq_faculty',
+            email='pyq_faculty@example.com',
+            password='test-password',
+            name='Prof. Mehta',
+            role='faculty',
+            branch=self.branch,
+            organization=self.org,
+            is_active=True,
+        )
+        self.faculty = FacultyProfile.objects.create(
+            user=self.faculty_user,
+            branch=self.branch,
+            qualification='CS',
+            specialization='Law',
+            joining_date=date(2026, 1, 1),
+        )
+        self.course = Course.objects.create(organization=self.org, name='CS Executive')
+        self.subject = Subject.objects.create(organization=self.org, name='Company Law')
+        self.batch = Batch.objects.create(
+            organization=self.org,
+            branch=self.branch,
+            course=self.course,
+            name='Batch PYQ',
+            start_date=date(2026, 1, 1),
+            end_date=date(2026, 12, 31),
+        )
+        self.ch1 = Chapter.objects.create(subject=self.subject, name='Chapter 1', order=1, duration_hours=4)
+        BatchFaculty.objects.create(batch=self.batch, faculty=self.faculty, subject=self.subject)
+
+    @patch('chat.notifications.send_system_notification')
+    def test_in_progress_allows_null_pyq_and_does_not_notify(self, mock_notify):
+        req = self.factory.post(
+            '/api/v1/faculty/sessions/',
+            {
+                'batch_id': str(self.batch.id),
+                'subject_id': str(self.subject.id),
+                'chapter_ids': [str(self.ch1.id)],
+                'status': 'in_progress',
+                'start_time': '09:00',
+                'end_time': '10:30',
+            },
+            format='json',
+        )
+        force_authenticate(req, user=self.faculty_user)
+        resp = SessionListCreateView.as_view()(req)
+        self.assertEqual(resp.status_code, 201)
+        data = resp.data['data']
+        self.assertIsNone(data['pyq_discussed'])
+        self.assertIsNone(data['pyq_discussed_display'])
+        mock_notify.assert_not_called()
+
+    @patch('chat.notifications.send_system_notification')
+    def test_completed_notifies_super_admin_with_pyq_yes_and_no(self, mock_notify):
+        # 1. Completed with PYQ = "yes"
+        req_yes = self.factory.post(
+            '/api/v1/faculty/sessions/',
+            {
+                'batch_id': str(self.batch.id),
+                'subject_id': str(self.subject.id),
+                'chapter_ids': [str(self.ch1.id)],
+                'status': 'completed',
+                'pyq_discussed': 'yes',
+                'start_time': '09:00',
+                'end_time': '10:30',
+            },
+            format='json',
+        )
+        force_authenticate(req_yes, user=self.faculty_user)
+        resp_yes = SessionListCreateView.as_view()(req_yes)
+        self.assertEqual(resp_yes.status_code, 201)
+        self.assertIs(resp_yes.data['data']['pyq_discussed'], True)
+        self.assertEqual(resp_yes.data['data']['pyq_discussed_display'], 'Yes')
+
+        mock_notify.assert_called_once()
+        kwargs = mock_notify.call_args.kwargs
+        self.assertEqual(kwargs['user_id'], str(self.super_admin.id))
+        self.assertIn('Prof. Mehta', kwargs['body'])
+        self.assertIn('Chapter 1', kwargs['body'])
+        self.assertIn('PYQ discussed: Yes', kwargs['body'])
+        self.assertEqual(kwargs['metadata']['type'], 'session_report_completed')
+        self.assertIs(kwargs['metadata']['pyq_discussed'], True)
+
+        # 2. Completed with PYQ = "no"
+        mock_notify.reset_mock()
+        req_no = self.factory.post(
+            '/api/v1/faculty/sessions/',
+            {
+                'batch_id': str(self.batch.id),
+                'subject_id': str(self.subject.id),
+                'chapter_covered': 'Chapter 1',
+                'status': 'completed',
+                'pyq_discussed': 'no',
+                'start_time': '11:00',
+                'end_time': '12:00',
+            },
+            format='json',
+        )
+        force_authenticate(req_no, user=self.faculty_user)
+        resp_no = SessionListCreateView.as_view()(req_no)
+        self.assertEqual(resp_no.status_code, 201)
+        self.assertIs(resp_no.data['data']['pyq_discussed'], False)
+        self.assertEqual(resp_no.data['data']['pyq_discussed_display'], 'No')
+        mock_notify.assert_called_once()
+        self.assertIn('PYQ discussed: No', mock_notify.call_args.kwargs['body'])
+
+    @patch('chat.notifications.send_system_notification')
+    def test_patch_to_completed_notifies_once_and_non_status_edits_do_not_renotify(self, mock_notify):
+        sr = SessionReport.objects.create(
+            faculty=self.faculty,
+            branch=self.branch,
+            batch=self.batch,
+            subject=self.subject,
+            session_date=timezone.localdate(),
+            chapter_covered='Chapter 1',
+            status='in_progress',
+            start_time=time(9, 0),
+            end_time=time(10, 0),
+        )
+
+        # Transition to completed with pyq_discussed=True -> notifies super admin
+        patch_req = self.factory.patch(
+            f'/api/v1/faculty/sessions/{sr.id}/',
+            {'status': 'completed', 'pyq_discussed': True},
+            format='json',
+        )
+        force_authenticate(patch_req, user=self.faculty_user)
+        patch_resp = SessionDetailView.as_view()(patch_req, session_id=sr.id)
+        self.assertEqual(patch_resp.status_code, 200)
+        self.assertIs(patch_resp.data['data']['pyq_discussed'], True)
+        mock_notify.assert_called_once()
+        self.assertIn('PYQ discussed: Yes', mock_notify.call_args.kwargs['body'])
+
+        # Editing notes only on an already completed report should NOT re-notify
+        mock_notify.reset_mock()
+        patch_notes_req = self.factory.patch(
+            f'/api/v1/faculty/sessions/{sr.id}/',
+            {'notes': 'Updated notes only'},
+            format='json',
+        )
+        force_authenticate(patch_notes_req, user=self.faculty_user)
+        patch_notes_resp = SessionDetailView.as_view()(patch_notes_req, session_id=sr.id)
+        self.assertEqual(patch_notes_resp.status_code, 200)
+        mock_notify.assert_not_called()
+
+    def test_super_admin_allowlist_permits_session_report_completed(self):
+        from chat.notifications import is_notification_allowed_for_super_admin
+
+        self.assertTrue(
+            is_notification_allowed_for_super_admin(
+                'system',
+                {'type': 'session_report_completed', 'session_report_id': 'sr-1', 'pyq_discussed': True},
+            )
+        )

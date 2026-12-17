@@ -1344,6 +1344,7 @@ class RecheckRequestActionView(APIView):
                     record_id=rr.id,
                     is_final=True,
                     exclude_user=req_uid,
+                    action_status='approved',
                 )
             except Exception as notif_e:
                 logger.error(f"[Recheck Approve] mark_approval_notification_as_read error: {notif_e}")
@@ -1389,6 +1390,7 @@ class RecheckRequestActionView(APIView):
                     record_id=rr.id,
                     is_final=True,
                     exclude_user=req_uid,
+                    action_status='rejected',
                 )
             except Exception as notif_e:
                 logger.error(f"[Recheck Reject] mark_approval_notification_as_read error: {notif_e}")

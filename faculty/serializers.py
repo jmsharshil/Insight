@@ -559,6 +559,7 @@ class SessionReportSerializer(serializers.ModelSerializer):
     batch_name = serializers.SerializerMethodField()
     subject_name = serializers.SerializerMethodField()
     status_display = serializers.CharField(source='get_status_display', read_only=True)
+    pyq_discussed_display = serializers.SerializerMethodField()
     duration_hours = serializers.SerializerMethodField()
     chapter_ids = serializers.SerializerMethodField()
     chapter_planned_duration_hours = serializers.SerializerMethodField()
@@ -573,7 +574,9 @@ class SessionReportSerializer(serializers.ModelSerializer):
             'id', 'faculty', 'faculty_name', 'batch', 'batch_name',
             'subject', 'subject_name', 'session_date',
             'chapter_covered', 'chapter_ids',
-            'status', 'status_display', 'start_time', 'end_time',
+            'status', 'status_display',
+            'pyq_discussed', 'pyq_discussed_display',
+            'start_time', 'end_time',
             'duration_minutes', 'duration_hours',
             'chapter_planned_duration_hours',
             'chapter_completion_duration_hours',
@@ -583,6 +586,13 @@ class SessionReportSerializer(serializers.ModelSerializer):
             'notes',
             'created_at', 'updated_at',
         ]
+
+    def get_pyq_discussed_display(self, obj):
+        if obj.pyq_discussed is True:
+            return 'Yes'
+        if obj.pyq_discussed is False:
+            return 'No'
+        return None
 
     def _get_chapter_metrics(self, obj):
         from .utils import get_session_report_chapter_metrics
@@ -630,11 +640,13 @@ class SessionReportCreateSerializer(serializers.Serializer):
     )
     chapter_covered = serializers.JSONField(required=False, allow_null=True)
     status = serializers.ChoiceField(choices=['in_progress', 'completed'], default='completed', required=False)
+    pyq_discussed = serializers.BooleanField(required=False, allow_null=True, default=None)
     start_time = serializers.TimeField(input_formats=['iso-8601', '%H:%M:%S', '%H:%M'], required=False, allow_null=True)
     end_time = serializers.TimeField(input_formats=['iso-8601', '%H:%M:%S', '%H:%M'], required=False, allow_null=True)
     notes = serializers.CharField(required=False, default='', allow_blank=True)
 
     def to_internal_value(self, data):
+        from .utils import parse_nullable_bool
         data = data.copy() if hasattr(data, 'copy') else dict(data)
         
         # Ensure chapter_covered is string
@@ -643,6 +655,12 @@ class SessionReportCreateSerializer(serializers.Serializer):
             data['chapter_covered'] = ", ".join(str(x) for x in cc)
         elif isinstance(cc, dict):
             data['chapter_covered'] = str(cc.get('id', cc.get('name', '')))
+
+        if 'pyq_discussed' in data:
+            try:
+                data['pyq_discussed'] = parse_nullable_bool(data.get('pyq_discussed'))
+            except ValueError:
+                raise serializers.ValidationError({'pyq_discussed': ['Must be yes/no or true/false.']})
 
         return super().to_internal_value(data)
 
@@ -701,6 +719,8 @@ class SessionReportCreateSerializer(serializers.Serializer):
 
 class SessionReportUpdateSerializer(serializers.ModelSerializer):
     status_display = serializers.CharField(source='get_status_display', read_only=True)
+    pyq_discussed = serializers.BooleanField(required=False, allow_null=True)
+    pyq_discussed_display = serializers.SerializerMethodField()
     chapter_ids = serializers.ListField(
         child=serializers.UUIDField(), required=False, write_only=True
     )
@@ -709,8 +729,27 @@ class SessionReportUpdateSerializer(serializers.ModelSerializer):
         model = SessionReport
         fields = [
             'chapter_covered', 'chapter_ids',
-            'status', 'status_display', 'start_time', 'end_time', 'notes',
+            'status', 'status_display',
+            'pyq_discussed', 'pyq_discussed_display',
+            'start_time', 'end_time', 'notes',
         ]
+
+    def get_pyq_discussed_display(self, obj):
+        if obj.pyq_discussed is True:
+            return 'Yes'
+        if obj.pyq_discussed is False:
+            return 'No'
+        return None
+
+    def to_internal_value(self, data):
+        from .utils import parse_nullable_bool
+        data = data.copy() if hasattr(data, 'copy') else dict(data)
+        if 'pyq_discussed' in data:
+            try:
+                data['pyq_discussed'] = parse_nullable_bool(data.get('pyq_discussed'))
+            except ValueError:
+                raise serializers.ValidationError({'pyq_discussed': ['Must be yes/no or true/false.']})
+        return super().to_internal_value(data)
 
     def update(self, instance, validated_data):
         from .utils import resolve_chapters_for_subject

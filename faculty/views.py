@@ -19,7 +19,12 @@ from .serializers import (
     SessionReportSerializer, SessionReportCreateSerializer, SessionReportUpdateSerializer,
     SubjectHourlyRateSerializer, SubjectHourlyRateCreateSerializer,
 )
-from .utils import generate_employee_id, generate_faculty_qr_code
+from .utils import (
+    generate_employee_id,
+    generate_faculty_qr_code,
+    notify_super_admin_chapter_completed,
+    parse_nullable_bool,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -558,6 +563,7 @@ def build_faculty_checkout_autofill_data(fp, request=None):
                 'id': str(matched_sr.id),
                 'chapter_covered': matched_sr.chapter_covered,
                 'status': matched_sr.status,
+                'pyq_discussed': matched_sr.pyq_discussed,
                 'start_time': matched_sr.start_time.strftime('%H:%M') if matched_sr.start_time else '',
                 'end_time': matched_sr.end_time.strftime('%H:%M') if matched_sr.end_time else '',
                 'duration_minutes': matched_sr.duration_minutes,
@@ -664,6 +670,7 @@ def build_faculty_checkout_autofill_data(fp, request=None):
             'chapter_names': ch_names,
             'chapter_covered': ch_str,
             'status': 'completed',
+            'pyq_discussed': None,
             'notes': '',
             'already_submitted': False,
             'is_current': is_cur,
@@ -701,6 +708,7 @@ def build_faculty_checkout_autofill_data(fp, request=None):
                 'chapter_names': ch_names,
                 'chapter_covered': ch_str,
                 'status': 'completed',
+                'pyq_discussed': None,
                 'notes': '',
                 'already_submitted': current_slot_item['already_submitted'] if current_slot_item else False,
                 'is_current': True,
@@ -738,6 +746,7 @@ def build_faculty_checkout_autofill_data(fp, request=None):
             'chapter_names': ch_names,
             'chapter_covered': ch_str,
             'status': 'completed',
+            'pyq_discussed': None,
             'notes': '',
             'already_submitted': False,
             'is_current': True,
@@ -817,6 +826,7 @@ def build_faculty_checkout_autofill_data(fp, request=None):
         'chapter_names': current_session['chapter_names'] if current_session else [],
         'chapter_covered': current_session['chapter_covered'] if current_session else '',
         'status': current_session['status'] if current_session else 'completed',
+        'pyq_discussed': current_session['pyq_discussed'] if current_session else None,
         'available_chapters': current_session['available_chapters'] if current_session else [],
 
         # Attendance details
@@ -1157,12 +1167,17 @@ class FacultyQRCheckinView(APIView):
                                 end_time = now.time()
                             
                         if batch and subject:
+                            try:
+                                pyq_discussed_val = parse_nullable_bool(rdata.get('pyq_discussed'))
+                            except ValueError:
+                                pyq_discussed_val = None
                             sr = SessionReport.objects.create(
                                 faculty=fp, branch=fp.branch,
                                 batch=batch, subject=subject,
                                 session_date=now.date(),
                                 chapter_covered=chapter_covered_val,
                                 status=status_val,
+                                pyq_discussed=pyq_discussed_val,
                                 start_time=start_time,
                                 end_time=end_time,
                                 notes=rdata.get('notes', ''),
@@ -1177,6 +1192,8 @@ class FacultyQRCheckinView(APIView):
                                 )
                                 if fallback_chapters:
                                     sr.chapters.set(fallback_chapters)
+                            if sr.status == 'completed':
+                                notify_super_admin_chapter_completed(sr)
 
         if scan_type == 'check_in':
             EmployeeAttendanceRecord.objects.filter(
@@ -1249,7 +1266,7 @@ class FacultyQRCheckinView(APIView):
 class SessionListCreateView(APIView):
     # permission_classes = [IsAuthenticated]
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
-    filterset_fields = ['batch_id', 'subject_id', 'status']
+    filterset_fields = ['batch_id', 'subject_id', 'status', 'pyq_discussed']
     search_fields = ['chapter_covered', 'notes']
     ordering_fields = '__all__'
 
@@ -1282,6 +1299,15 @@ class SessionListCreateView(APIView):
             val = request.GET.get(param)
             if val:
                 qs = qs.filter(**{field: val})
+
+        pyq_param = request.GET.get('pyq_discussed')
+        if pyq_param is not None:
+            try:
+                parsed_pyq = parse_nullable_bool(pyq_param)
+                if parsed_pyq is not None:
+                    qs = qs.filter(pyq_discussed=parsed_pyq)
+            except ValueError:
+                pass
 
         month = request.GET.get('month')
         if month:
@@ -1327,11 +1353,15 @@ class SessionListCreateView(APIView):
             batch_id=d['batch_id'], subject_id=d['subject_id'],
             session_date=d['session_date'], chapter_covered=d['chapter_covered'],
             status=d['status'],
+            pyq_discussed=d.get('pyq_discussed'),
             start_time=d['start_time'], end_time=d['end_time'], notes=d.get('notes', ''),
         )
         resolved_chapters = d.get('_resolved_chapters') or []
         if resolved_chapters:
             sr.chapters.set(resolved_chapters)
+
+        if sr.status == 'completed':
+            notify_super_admin_chapter_completed(sr)
 
         return Response({
             'success': True, 'message': 'Session report created.',
@@ -1374,10 +1404,20 @@ class SessionDetailView(APIView):
         if (timezone.now().date() - sr.session_date).days > 7:
             return Response({'success': False, 'message': 'Cannot edit sessions older than 7 days.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        prev_status = sr.status
+        prev_pyq = sr.pyq_discussed
+
         s = SessionReportUpdateSerializer(sr, data=request.data, partial=True)
         if not s.is_valid():
             return Response({'success': False, 'message': 'Validation failed.', 'errors': s.errors}, status=status.HTTP_400_BAD_REQUEST)
         s.save()
+
+        if sr.status == 'completed' and (
+            prev_status != 'completed'
+            or (sr.pyq_discussed is not None and sr.pyq_discussed != prev_pyq)
+        ):
+            notify_super_admin_chapter_completed(sr)
+
         return Response({'success': True, 'message': 'Session updated.', 'data': SessionReportSerializer(sr).data})
 
     def delete(self, request, session_id):
@@ -1469,7 +1509,7 @@ class SessionSummaryView(APIView):
 class FacultySessionsView(APIView):
     # permission_classes = [IsAuthenticated]
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
-    filterset_fields = ['batch_id', 'subject_id', 'status']
+    filterset_fields = ['batch_id', 'subject_id', 'status', 'pyq_discussed']
     search_fields = ['chapter_covered']
     ordering_fields = '__all__'
 
@@ -1494,6 +1534,15 @@ class FacultySessionsView(APIView):
             val = request.GET.get(param)
             if val:
                 qs = qs.filter(**{field: val})
+
+        pyq_param = request.GET.get('pyq_discussed')
+        if pyq_param is not None:
+            try:
+                parsed_pyq = parse_nullable_bool(pyq_param)
+                if parsed_pyq is not None:
+                    qs = qs.filter(pyq_discussed=parsed_pyq)
+            except ValueError:
+                pass
 
         month = request.GET.get('month')
         if month:

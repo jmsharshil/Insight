@@ -504,6 +504,161 @@ def get_public_holiday_dates_for_month(user, month, year, branch=None):
         return set()
 
 
+def compute_monthly_leave_summary(user, month, year, branch=None, public_holiday_dates=None):
+    """
+    Compute monthly approved-leave metrics for `user` in `(year, month)`,
+    applying the Sandwich Leave policy (always enabled by default):
+    - Works for both single spanning leaves (e.g. Sat–Mon) and separate leaves
+      of the SAME leave_type bracketing one or more Sundays / weekly offs / PublicHolidays.
+      Mixed leave types (e.g. Paid + Casual) are NOT treated as sandwich leave.
+    - Paid Leave ('paid') & Sick Leave ('sick'): NO salary deduction (even when
+      sandwiched — those extra days are deducted from LeaveBalance instead).
+    - Unpaid / Casual / Sandwich Leave ('casual', 'unpaid', 'sandwich'):
+      Salary IS deducted for working leave days AND any intervening sandwiched
+      off days falling inside this calendar month.
+    - Looks across a ±15-day window around the month so cross-month sandwiches
+      (e.g. Jan 31 + Feb 1 Sun + Feb 2) are detected without double-counting.
+    """
+    from leave.models import LeaveApplication
+    from leave.utils import (
+        evaluate_sandwich_for_leaves,
+        get_public_holiday_dates_in_range,
+        is_sandwich_off_day,
+    )
+
+    month_start = date(year, month, 1)
+    last_day_of_month = calendar.monthrange(year, month)[1]
+    month_end = date(year, month, last_day_of_month)
+
+    window_start = month_start - timedelta(days=15)
+    window_end = month_end + timedelta(days=15)
+
+    window_approved_leaves = list(
+        LeaveApplication.objects.filter(
+            applied_by=user,
+            status='approved',
+            from_date__lte=window_end,
+            to_date__gte=window_start,
+        ).order_by('from_date', 'created_at')
+    )
+    month_approved_leaves = [
+        l for l in window_approved_leaves
+        if l.from_date <= month_end and l.to_date >= month_start
+    ]
+
+    window_holiday_dates = get_public_holiday_dates_in_range(
+        window_start, window_end, user=user, branch=branch
+    )
+    if public_holiday_dates:
+        window_holiday_dates |= set(public_holiday_dates)
+
+    def _is_off(target_dt):
+        return is_sandwich_off_day(target_dt, window_holiday_dates, user=user)
+
+    sandwich_eval = evaluate_sandwich_for_leaves(
+        window_approved_leaves,
+        user=user,
+        branch=branch,
+        public_holiday_dates=window_holiday_dates,
+    )
+    sandwich_leave_ids = sandwich_eval['sandwich_leave_ids']
+    all_sandwiched_off_dates_in_month = sorted(
+        d for d in sandwich_eval['sandwiched_off_dates']
+        if month_start <= d <= month_end
+    )
+    unpaid_sandwiched_off_dates_in_month = sorted(
+        d for d in sandwich_eval.get('unpaid_sandwiched_off_dates', set())
+        if month_start <= d <= month_end
+    )
+
+    UNPAID_TYPES = ('unpaid', 'casual', 'sandwich')
+
+    leave_dates_in_month = set()
+    half_day_leave_dates = set()
+    unpaid_sandwich_working_weights = {}
+    regular_unpaid_weights = {}
+    auto_unpaid_days = Decimal(0)
+    leave_dates = []
+    total_half_days = 0
+
+    for l in month_approved_leaves:
+        overlap_start = max(l.from_date, month_start)
+        overlap_end = min(l.to_date, month_end)
+        is_auto = bool(getattr(l, 'is_auto_generated', False))
+        is_sw = (not is_auto) and ((l.id in sandwich_leave_ids) or (l.leave_type == 'sandwich'))
+        is_unpaid_type = l.leave_type in UNPAID_TYPES
+
+        if l.is_half_day:
+            total_half_days += 1
+
+        curr = overlap_start
+        while curr <= overlap_end:
+            is_off_day = _is_off(curr)
+            if is_auto:
+                if l.is_half_day:
+                    half_day_leave_dates.add(curr)
+                    auto_unpaid_days += Decimal('0.5')
+                else:
+                    leave_dates_in_month.add(curr)
+                    auto_unpaid_days += Decimal(1)
+            elif not is_off_day:
+                weight = Decimal('0.5') if l.is_half_day else Decimal(1)
+                if l.is_half_day:
+                    half_day_leave_dates.add(curr)
+                else:
+                    leave_dates_in_month.add(curr)
+
+                # Only unpaid / casual / sandwich leave types incur salary deduction
+                if is_unpaid_type:
+                    if is_sw:
+                        unpaid_sandwich_working_weights[curr] = max(
+                            unpaid_sandwich_working_weights.get(curr, Decimal(0)), weight
+                        )
+                    else:
+                        regular_unpaid_weights[curr] = max(
+                            regular_unpaid_weights.get(curr, Decimal(0)), weight
+                        )
+            curr += timedelta(days=1)
+
+        leave_dates.append(f"{overlap_start.strftime('%Y-%m-%d')} to {overlap_end.strftime('%Y-%m-%d')}")
+
+    sandwich_working_days = sum(unpaid_sandwich_working_weights.values(), Decimal(0))
+    unpaid_sandwich_off_days = Decimal(len(unpaid_sandwiched_off_dates_in_month))
+    sandwich_leave_days = sandwich_working_days + unpaid_sandwich_off_days
+
+    regular_unpaid_days = auto_unpaid_days + sum(
+        w for dt, w in regular_unpaid_weights.items()
+        if dt not in unpaid_sandwich_working_weights
+    )
+    unpaid_leave_days = sandwich_leave_days + regular_unpaid_days
+
+    # leaves_taken includes working leave days + all sandwiched off-days (paid, sick, or unpaid)
+    leave_days = (
+        Decimal(len(leave_dates_in_month))
+        + (Decimal(total_half_days) * Decimal('0.5'))
+        + Decimal(len(all_sandwiched_off_dates_in_month))
+    )
+
+    sandwich_deducted_dates = sorted(
+        d.strftime('%Y-%m-%d')
+        for d in (set(unpaid_sandwich_working_weights.keys()) | set(unpaid_sandwiched_off_dates_in_month))
+    )
+
+    return {
+        'approved_leaves': month_approved_leaves,
+        'leave_dates_in_month': leave_dates_in_month,
+        'half_day_leave_dates': half_day_leave_dates,
+        'unpaid_leave_days': unpaid_leave_days,
+        'sandwich_leave_days': sandwich_leave_days,
+        'sandwich_deducted_dates': sandwich_deducted_dates,
+        'sandwiched_off_dates': all_sandwiched_off_dates_in_month,
+        'unpaid_sandwiched_off_dates': unpaid_sandwiched_off_dates_in_month,
+        'sandwich_leave_ids': sandwich_leave_ids,
+        'leave_days': leave_days,
+        'leave_dates': leave_dates,
+    }
+
+
 def _get_reimbursements_for_user(user, payroll_run):
     """
     Look up approved reimbursements for a user to be credited in this payroll run:
@@ -582,6 +737,9 @@ def build_deduction_note(
     absent_dates=None,
     applied_leave_deductions=Decimal('0'),
     leave_dates=None,
+    sandwich_deductions=Decimal('0'),
+    sandwich_days=Decimal('0'),
+    sandwich_dates=None,
     retention_deduction=Decimal('0'),
     retention_percentage=Decimal('0'),
     sunday_deduction=Decimal('0'),
@@ -593,6 +751,7 @@ def build_deduction_note(
     late_dates = late_dates or []
     absent_dates = absent_dates or []
     leave_dates = leave_dates or []
+    sandwich_dates = sandwich_dates or []
 
     if attendance_bonus > 0:
         lbl = attendance_bonus_label or "Extra Shift Allowance"
@@ -612,11 +771,22 @@ def build_deduction_note(
             notes.append(f"Absent: -{_fmt_currency(absence_deductions)}")
 
     if applied_leave_deductions > 0:
-        leave_count = len(leave_dates)
-        if leave_count > 0:
-            notes.append(f"Unpaid leave ({leave_count} day{'s' if leave_count != 1 else ''}): -{_fmt_currency(applied_leave_deductions)}")
+        if sandwich_deductions > 0:
+            sw_days_dec = Decimal(str(sandwich_days or 0))
+            sw_days_label = str(int(sw_days_dec)) if sw_days_dec == int(sw_days_dec) else str(sw_days_dec)
+            sw_date_suffix = f" on {', '.join(sandwich_dates)}" if sandwich_dates else ""
+            notes.append(
+                f"Sandwich leave ({sw_days_label} day{'s' if sw_days_dec != 1 else ''}{sw_date_suffix}): -{_fmt_currency(sandwich_deductions)}"
+            )
+            regular_leave_ded = max(Decimal('0'), applied_leave_deductions - sandwich_deductions)
+            if regular_leave_ded > 0:
+                notes.append(f"Unpaid leave: -{_fmt_currency(regular_leave_ded)}")
         else:
-            notes.append(f"Unpaid leave: -{_fmt_currency(applied_leave_deductions)}")
+            leave_count = len(leave_dates)
+            if leave_count > 0:
+                notes.append(f"Unpaid leave ({leave_count} day{'s' if leave_count != 1 else ''}): -{_fmt_currency(applied_leave_deductions)}")
+            else:
+                notes.append(f"Unpaid leave: -{_fmt_currency(applied_leave_deductions)}")
 
     if retention_deduction > 0:
         notes.append(f"Retention ({retention_percentage}%): -{_fmt_currency(retention_deduction)}")
@@ -1377,25 +1547,14 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
     except Exception as e:
         logger.error(f"Error checking late entry threshold for faculty {getattr(faculty_profile, 'id', None)}: {e}")
 
-    approved_leaves = LeaveApplication.objects.filter(
-        applied_by=faculty_profile.user,
-        status='approved',
-        from_date__lte=month_end,
-        to_date__gte=month_start,
-    )
-    
-    leave_dates_in_month = set()
-    half_day_leave_dates = set()
-    unpaid_leave_days = Decimal(0)
-    leave_dates = []
-    
     fac_user = faculty_profile.user
     has_custom_sched = bool(getattr(fac_user, 'weekly_schedule', None))
+    resolved_fac_branch = getattr(payroll_run, 'branch', None) or getattr(faculty_profile, 'branch', None)
     public_holiday_dates = get_public_holiday_dates_for_month(
         fac_user,
         month,
         year,
-        branch=getattr(payroll_run, 'branch', None) or getattr(faculty_profile, 'branch', None),
+        branch=resolved_fac_branch,
     )
 
     def _is_non_working_day(target_dt):
@@ -1405,29 +1564,25 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
             return fac_user.is_day_off(target_dt)
         return target_dt.weekday() == 6
 
-    for l in approved_leaves:
-        overlap_start = max(l.from_date, month_start)
-        overlap_end = min(l.to_date, month_end)
-        curr = overlap_start
-        while curr <= overlap_end:
-            is_off_day = _is_non_working_day(curr)
-            if not is_off_day or getattr(l, 'is_auto_generated', False):  # Scheduled working days + auto-generated penalty
-                if l.is_half_day:
-                    half_day_leave_dates.add(curr)
-                    if l.leave_type in ['unpaid', 'casual'] or getattr(l, 'is_auto_generated', False):
-                        unpaid_leave_days += Decimal('0.5')
-                else:
-                    leave_dates_in_month.add(curr)
-                    if l.leave_type in ['unpaid', 'casual']:
-                        unpaid_leave_days += Decimal(1)
-            curr += timedelta(days=1)
-        leave_dates.append(f"{overlap_start.strftime('%Y-%m-%d')} to {overlap_end.strftime('%Y-%m-%d')}")
-        
-    total_half_days = sum(1 for l in approved_leaves if l.is_half_day)
-    leave_days = len(leave_dates_in_month) + (Decimal(total_half_days) * Decimal('0.5'))
+    leave_summary = compute_monthly_leave_summary(
+        fac_user,
+        month,
+        year,
+        branch=resolved_fac_branch,
+        public_holiday_dates=public_holiday_dates,
+    )
+    approved_leaves = leave_summary['approved_leaves']
+    leave_dates_in_month = leave_summary['leave_dates_in_month']
+    half_day_leave_dates = leave_summary['half_day_leave_dates']
+    unpaid_leave_days = leave_summary['unpaid_leave_days']
+    sandwich_leave_days = leave_summary['sandwich_leave_days']
+    sandwich_deducted_dates = leave_summary['sandwich_deducted_dates']
+    leave_dates = leave_summary['leave_dates']
+    leave_days = leave_summary['leave_days']
     # Daily rate should be derived from monthly salary regardless of hourly rate
     daily_rate = fac_salary / Decimal(30) if fac_salary else Decimal(0)
     leave_deductions = unpaid_leave_days * daily_rate
+    sandwich_deductions = sandwich_leave_days * daily_rate
 
     # 7. Working days (excluding scheduled off days and public holidays)
     working_days = sum(
@@ -1608,6 +1763,9 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
         absent_dates=absent_dates,
         applied_leave_deductions=applied_leave_deductions,
         leave_dates=leave_dates,
+        sandwich_deductions=sandwich_deductions if faculty_profile.employment_type == 'full_time' else Decimal('0'),
+        sandwich_days=sandwich_leave_days if faculty_profile.employment_type == 'full_time' else Decimal('0'),
+        sandwich_dates=sandwich_deducted_dates if faculty_profile.employment_type == 'full_time' else [],
         retention_deduction=retention_deduction,
         retention_percentage=faculty_profile.salary_retention_percentage,
         sunday_deduction=Decimal('0'),
@@ -2081,25 +2239,14 @@ def preview_payslip_for_faculty(faculty_profile, month, year):
     except Exception as e:
         logger.error(f"Error checking late entry threshold in preview for faculty {getattr(faculty_profile, 'id', None)}: {e}")
 
-    approved_leaves = LeaveApplication.objects.filter(
-        applied_by=faculty_profile.user,
-        status='approved',
-        from_date__lte=month_end,
-        to_date__gte=month_start,
-    )
-    
-    leave_dates_in_month = set()
-    half_day_leave_dates = set()
-    unpaid_leave_days = Decimal(0)
-    leave_dates = []
-    
     fac_user = faculty_profile.user
     has_custom_sched = bool(getattr(fac_user, 'weekly_schedule', None))
+    resolved_fac_branch = getattr(faculty_profile, 'branch', None)
     public_holiday_dates = get_public_holiday_dates_for_month(
         fac_user,
         month,
         year,
-        branch=getattr(faculty_profile, 'branch', None),
+        branch=resolved_fac_branch,
     )
 
     def _is_non_working_day(target_dt):
@@ -2109,29 +2256,25 @@ def preview_payslip_for_faculty(faculty_profile, month, year):
             return fac_user.is_day_off(target_dt)
         return target_dt.weekday() == 6
 
-    for l in approved_leaves:
-        overlap_start = max(l.from_date, month_start)
-        overlap_end = min(l.to_date, month_end)
-        curr = overlap_start
-        while curr <= overlap_end:
-            is_off_day = _is_non_working_day(curr)
-            if not is_off_day or getattr(l, 'is_auto_generated', False):  # Scheduled working days + auto-generated penalty
-                if l.is_half_day:
-                    half_day_leave_dates.add(curr)
-                    if l.leave_type in ['unpaid', 'casual'] or getattr(l, 'is_auto_generated', False):
-                        unpaid_leave_days += Decimal('0.5')
-                else:
-                    leave_dates_in_month.add(curr)
-                    if l.leave_type in ['unpaid', 'casual']:
-                        unpaid_leave_days += Decimal(1)
-            curr += timedelta(days=1)
-        leave_dates.append(f"{overlap_start.strftime('%Y-%m-%d')} to {overlap_end.strftime('%Y-%m-%d')}")
-        
-    total_half_days = sum(1 for l in approved_leaves if l.is_half_day)
-    leave_days = len(leave_dates_in_month) + (Decimal(total_half_days) * Decimal('0.5'))
+    leave_summary = compute_monthly_leave_summary(
+        fac_user,
+        month,
+        year,
+        branch=resolved_fac_branch,
+        public_holiday_dates=public_holiday_dates,
+    )
+    approved_leaves = leave_summary['approved_leaves']
+    leave_dates_in_month = leave_summary['leave_dates_in_month']
+    half_day_leave_dates = leave_summary['half_day_leave_dates']
+    unpaid_leave_days = leave_summary['unpaid_leave_days']
+    sandwich_leave_days = leave_summary['sandwich_leave_days']
+    sandwich_deducted_dates = leave_summary['sandwich_deducted_dates']
+    leave_dates = leave_summary['leave_dates']
+    leave_days = leave_summary['leave_days']
     # Daily rate should be derived from monthly salary regardless of hourly rate
     daily_rate = fac_salary / Decimal(30) if fac_salary else Decimal(0)
     leave_deductions = unpaid_leave_days * daily_rate
+    sandwich_deductions = sandwich_leave_days * daily_rate
 
     working_days = sum(
         1 for d in range(1, last_day_of_month + 1)
@@ -2951,39 +3094,23 @@ def compute_payslip_for_user(user, month, year, payroll_run):
     except Exception as e:
         logger.error(f"Error checking late entry threshold for user {getattr(user, 'id', None)}: {e}")
 
-    approved_leaves = LeaveApplication.objects.filter(
-        applied_by=user,
-        status='approved',
-        from_date__lte=month_end,
-        to_date__gte=month_start,
+    leave_summary = compute_monthly_leave_summary(
+        user,
+        month,
+        year,
+        branch=getattr(payroll_run, 'branch', None) or getattr(user, 'branch', None),
+        public_holiday_dates=public_holiday_dates,
     )
-    
-    leave_dates_in_month = set()
-    half_day_leave_dates = set()
-    unpaid_leave_days = Decimal(0)
-    leave_dates = []
-    
-    for l in approved_leaves:
-        overlap_start = max(l.from_date, month_start)
-        overlap_end = min(l.to_date, month_end)
-        curr = overlap_start
-        while curr <= overlap_end:
-            is_off_day = _is_non_working_day(curr)
-            if not is_off_day or getattr(l, 'is_auto_generated', False):  # Scheduled working days + auto-generated penalty
-                if l.is_half_day:
-                    half_day_leave_dates.add(curr)
-                    if l.leave_type in ['unpaid', 'casual'] or getattr(l, 'is_auto_generated', False):
-                        unpaid_leave_days += Decimal('0.5')
-                else:
-                    leave_dates_in_month.add(curr)
-                    if l.leave_type in ['unpaid', 'casual']:
-                        unpaid_leave_days += Decimal(1)
-            curr += timedelta(days=1)
-        leave_dates.append(f"{overlap_start.strftime('%Y-%m-%d')} to {overlap_end.strftime('%Y-%m-%d')}")
-        
-    total_half_days = sum(1 for l in approved_leaves if l.is_half_day)
-    leave_days = len(leave_dates_in_month) + (Decimal(total_half_days) * Decimal('0.5'))
+    approved_leaves = leave_summary['approved_leaves']
+    leave_dates_in_month = leave_summary['leave_dates_in_month']
+    half_day_leave_dates = leave_summary['half_day_leave_dates']
+    unpaid_leave_days = leave_summary['unpaid_leave_days']
+    sandwich_leave_days = leave_summary['sandwich_leave_days']
+    sandwich_deducted_dates = leave_summary['sandwich_deducted_dates']
+    leave_dates = leave_summary['leave_dates']
+    leave_days = leave_summary['leave_days']
     leave_deductions = unpaid_leave_days * daily_rate if user.employment_type == 'full_time' else Decimal(0)
+    sandwich_deductions = sandwich_leave_days * daily_rate if user.employment_type == 'full_time' else Decimal(0)
 
     # Supervisor duty integration (pay + late penalties) for users with exam_supervisor role
     # (primary or via additional_roles). Uses RoleChecker.all_roles. Filters on
@@ -3210,6 +3337,9 @@ def compute_payslip_for_user(user, month, year, payroll_run):
         absent_dates=absent_dates,
         applied_leave_deductions=leave_deductions,
         leave_dates=leave_dates,
+        sandwich_deductions=sandwich_deductions,
+        sandwich_days=sandwich_leave_days if user.employment_type == 'full_time' else Decimal('0'),
+        sandwich_dates=sandwich_deducted_dates if user.employment_type == 'full_time' else [],
         retention_deduction=retention_deduction,
         retention_percentage=user.salary_retention_percentage,
         sunday_deduction=sunday_deduction,

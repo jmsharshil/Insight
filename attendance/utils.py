@@ -933,8 +933,8 @@ def apply_half_day_rule(record, user, checkout_time=None):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 LEAVE_STATUS_CHOICES = [
-    'on_leave', 'paid_leave', 'sick_leave', 'casual_leave',
-    'paid', 'sick', 'casual'
+    'on_leave', 'paid_leave', 'sick_leave', 'casual_leave', 'sandwich_leave',
+    'paid', 'sick', 'casual', 'sandwich'
 ]
 OFF_DAY_STATUS_CHOICES = [
     'holiday', 'public_holiday', 'week_off', 'week_of'
@@ -945,7 +945,8 @@ NON_WORKING_STATUS_CHOICES = LEAVE_STATUS_CHOICES + OFF_DAY_STATUS_CHOICES
 def get_leave_type_status(leave_type):
     """
     Normalizes a leave type string into an EmployeeAttendanceRecord status string.
-    e.g. 'sick' -> 'sick_leave', 'paid' -> 'paid_leave', 'casual' -> 'casual_leave'
+    e.g. 'sick' -> 'sick_leave', 'paid' -> 'paid_leave', 'casual' -> 'casual_leave',
+    'sandwich' -> 'sandwich_leave'
     """
     if not leave_type:
         return 'on_leave'
@@ -954,9 +955,11 @@ def get_leave_type_status(leave_type):
         'sick': 'sick_leave',
         'paid': 'paid_leave',
         'casual': 'casual_leave',
+        'sandwich': 'sandwich_leave',
         'sick_leave': 'sick_leave',
         'paid_leave': 'paid_leave',
         'casual_leave': 'casual_leave',
+        'sandwich_leave': 'sandwich_leave',
     }
     return mapping.get(lt, f"{lt}_leave" if not lt.endswith('_leave') else lt)
 

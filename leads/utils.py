@@ -7,6 +7,9 @@ from .models import Lead, LeadStage, LeadAssignmentLog, STAGE_NEW
 
 logger = logging.getLogger(__name__)
 
+# Azure Blob URL of the brochure PDF sent with the `contact_form_brochure_` WhatsApp template
+CONTACT_FORM_BROCHURE_URL = ""
+
 
 class LeadService:
 
@@ -99,6 +102,14 @@ class LeadService:
                         f"auto_create_admission_for_lead failed for lead {lead.id}: {_exc}"
                     )
                     # Non-fatal — the lead was created successfully.
+            elif form_type == 'contact':
+                try:
+                    LeadService.send_contact_form_brochure_whatsapp(lead)
+                except Exception as _exc:
+                    logger.error(
+                        f"send_contact_form_brochure_whatsapp failed for lead {lead.id}: {_exc}"
+                    )
+                    # Non-fatal — the lead was created successfully.
 
             logger.info(f"Lead created successfully — ID: {lead.id} | Form: {lead.form_type}")
 
@@ -108,6 +119,69 @@ class LeadService:
             # transaction.atomic rolls back everything above automatically
             logger.error(f"Lead creation failed — {str(e)} | Data: {validated_data}")
             raise
+
+    # ─────────────────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def send_contact_form_brochure_whatsapp(lead):
+        """
+        Send the Meta WhatsApp brochure template (`contact_form_brochure_`)
+        to the person who submitted a contact form, attaching the PDF brochure
+        configured in `CONTACT_FORM_BROCHURE_URL`.
+        """
+        phone = (getattr(lead, 'phone_student', None) or '').strip()
+        if not phone:
+            logger.info(f"Lead {lead.id} has no phone_student; skipping contact brochure WhatsApp.")
+            return None
+
+        from core.sender import WhatsAppSender
+        from chat.notifications import send_whatsapp_with_fallback
+
+        brochure_url = (CONTACT_FORM_BROCHURE_URL or '').strip()
+        if not brochure_url:
+            logger.warning(
+                f"CONTACT_FORM_BROCHURE_URL is not set; "
+                f"skipping 'contact_form_brochure_' WhatsApp for contact lead {lead.id}."
+            )
+            return None
+
+        components = WhatsAppSender.build_template_components(
+            header_media={
+                "type": "document",
+                "link": brochure_url,
+                "filename": "IIPS_Brochure.pdf",
+            }
+        )
+
+        fallback_body = (
+            "Thank you for contacting Insight Institute of Professional Studies (IIPS) – "
+            "Ahmedabad’s Exclusive Institute for Company Secretary (CS) Education, "
+            "proudly serving students since 2012.\n\n"
+            "We are delighted to connect with you and look forward to guiding you towards "
+            "a successful Company Secretary career!\n\n"
+            f"Brochure: {brochure_url}\n"
+            "Contact Us: 8487996373\n"
+            "Visit Us: https://www.insightinstitute.co"
+        )
+
+        task_id = send_whatsapp_with_fallback(
+            to=phone,
+            template_name="contact_form_brochure_",
+            language_code="en_US",
+            components=components,
+            fallback_body=fallback_body,
+            notification_type='leads',
+            metadata={
+                'type': 'contact_form_brochure',
+                'lead_id': str(lead.id),
+                'form_type': lead.form_type,
+            },
+        )
+        logger.info(
+            f"Queued contact brochure WhatsApp template 'contact_form_brochure_' "
+            f"for lead {lead.id} ({phone}), task={task_id}"
+        )
+        return task_id
 
     # ─────────────────────────────────────────────────────────────────────────
 
@@ -745,6 +819,7 @@ def send_sales_attendance_approval_requests(approval):
                     "skip_whatsapp": True,
                 },
                 notification_type="sales",
+                action_required=True,
             )
         except Exception as e:
             logger.error("[SALES ATT] In-app notification to %s failed: %s", approver.id, e)
@@ -795,6 +870,7 @@ def send_sales_attendance_cmo_approved_to_super_admins(approval):
                 body=f"CMO {cmo_name} approved the {approval_type_display.lower()} request for {applicant_name} ({approval.date}). Your final approval is pending.",
                 metadata={**step2_meta, "skip_whatsapp": True},
                 notification_type="sales",
+                action_required=True,
             )
         except Exception as e:
             logger.error("[SALES ATT] In-app Step 2 notification to Super Admin %s failed: %s", sa.id, e)
@@ -1213,6 +1289,7 @@ def handle_sales_attendance_whatsapp_approval(sender_wa_id, payload_str, text_st
                     step=1 if not is_final else None,
                     is_final=is_final,
                     exclude_user=approval.user,
+                    action_status='approved',
                 )
             except Exception as notif_e:
                 logger.error("[WA SALES ATT] Failed to mark notification as read: %s", notif_e)
@@ -1241,6 +1318,7 @@ def handle_sales_attendance_whatsapp_approval(sender_wa_id, payload_str, text_st
                     record_id=approval.id,
                     is_final=True,
                     exclude_user=approval.user,
+                    action_status='rejected',
                 )
             except Exception as notif_e:
                 logger.error("[WA SALES ATT] Failed to mark notification as read: %s", notif_e)

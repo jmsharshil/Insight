@@ -8,6 +8,7 @@ from core.pagination import paginate_queryset
 from django.db.models import Q
 from django.db import transaction
 from rest_framework import status
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.filters import SearchFilter, OrderingFilter
@@ -33,12 +34,13 @@ logger = logging.getLogger(__name__)
 def _get_student(request, student_id):
     try:
         queryset = Student.objects.select_related(
-            'branch', 'assigned_counsellor', 'user', 'admission',
+            'branch', 'batch', 'batch__course', 'assigned_counsellor', 'user', 'admission',
             'admission__branch', 'admission__assigned_counsellor',
             'admission__fee_structure', 'admission__bank_account', 'id_card',
         ).prefetch_related(
             'parent_links__parent',
             'batch_history',
+            'batch_enrollments__batch__course',
             'inventory_issues',
             'status_history',
             'student_fees__fee_structure',
@@ -83,7 +85,9 @@ class StudentListView(APIView):
     ordering_fields = '__all__'
 
     def get(self, request):
-        qs = Student.objects.select_related('branch').all()
+        qs = Student.objects.select_related('branch', 'batch', 'batch__course').prefetch_related(
+            'batch_enrollments__batch__course'
+        ).all()
         if getattr(request.user, 'organization', None):
             qs = qs.filter(branch__organization=request.user.organization)
 
@@ -472,11 +476,14 @@ PAYMENT_VERIFY_ROLES = ('super_admin', 'accountant')
 class CourseUpgradeInitiateView(APIView):
     """
     POST /api/v1/students/<student_id>/upgrade-course/
-    Allows the student or their linked parent to initiate a CSEET → CS Executive upgrade:
-      - Creates StudentFee + InstallmentPlan for CS Executive
+    Allows the student or their linked parent to initiate a course upgrade
+    (CSEET → CS Executive or CS Executive → CS Professional):
+      - Accepts application/json or multipart/form-data (for optional result_document upload)
+      - Creates StudentFee + InstallmentPlan for the target course
       - Creates CourseUpgrade (status='payment_pending')
       - Student is NOT transferred until payment is confirmed/verified.
     """
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
 
     def post(self, request, student_id):
         role = getattr(request.user, 'role', None)
@@ -506,6 +513,9 @@ class CourseUpgradeInitiateView(APIView):
                 fee_structure_id=serializer.validated_data.get('fee_structure_id'),
                 batch_id=serializer.validated_data.get('batch_id'),
                 notes=serializer.validated_data.get('notes', ''),
+                to_course=serializer.validated_data.get('to_course'),
+                result_document=serializer.validated_data.get('result_document'),
+                attempt_year=serializer.validated_data.get('attempt_year'),
             )
         except ValueError as exc:
             return Response(
@@ -513,14 +523,15 @@ class CourseUpgradeInitiateView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        target_label = StudentService.COURSE_DISPLAY_NAMES.get(upgrade.to_course, upgrade.to_course)
         return Response(
             {
                 'success': True,
                 'message': (
                     'Course upgrade initiated. Please confirm/verify the upgrade fee payment '
-                    'to complete the transfer to CS Executive.'
+                    f'to complete the transfer to {target_label}.'
                 ),
-                'data': CourseUpgradeReadSerializer(upgrade).data,
+                'data': CourseUpgradeReadSerializer(upgrade, context={'request': request}).data,
             },
             status=status.HTTP_201_CREATED,
         )
@@ -528,10 +539,12 @@ class CourseUpgradeInitiateView(APIView):
 
 class CourseUpgradeCompleteView(APIView):
     """
-    POST /api/students/<student_id>/upgrade-course/<upgrade_id>/complete/
+    POST /api/v1/students/<student_id>/upgrade-course/<upgrade_id>/complete/
     Confirms payment (if inline payment_mode provided, records & verifies it first)
-    and completes the transfer to CS Executive, auto-creating a batch if needed.
+    and completes the transfer to the target course (CS Executive or CS Professional),
+    auto-creating a batch if needed.
     """
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
 
     def post(self, request, student_id, upgrade_id):
         role = getattr(request.user, 'role', None)
@@ -560,7 +573,7 @@ class CourseUpgradeCompleteView(APIView):
                 {
                     'success': True,
                     'message': 'Course upgrade is already completed.',
-                    'data': CourseUpgradeReadSerializer(upgrade).data,
+                    'data': CourseUpgradeReadSerializer(upgrade, context={'request': request}).data,
                 },
                 status=status.HTTP_200_OK,
             )
@@ -579,6 +592,11 @@ class CourseUpgradeCompleteView(APIView):
             )
 
         data = serializer.validated_data
+        target_label = StudentService.COURSE_DISPLAY_NAMES.get(upgrade.to_course, upgrade.to_course)
+
+        if data.get('result_document'):
+            upgrade.result_document = data['result_document']
+            upgrade.save(update_fields=['result_document'])
 
         # If inline payment confirmation details are provided, verify permission & record+verify Payment
         if data.get('payment_mode'):
@@ -622,19 +640,25 @@ class CourseUpgradeCompleteView(APIView):
                 payment_mode=data['payment_mode'],
                 transaction_ref=data.get('transaction_ref', ''),
                 payment_date=data.get('payment_date') or timezone.now().date(),
-                note=data.get('note', '') or f'Confirmed during CS Executive upgrade ({upgrade.id})',
+                note=data.get('note', '') or f'Confirmed during {target_label} upgrade ({upgrade.id})',
                 status='verified',
                 recorded_by=request.user if request.user.is_authenticated else None,
                 verified_by=request.user if request.user.is_authenticated else None,
                 verified_at=timezone.now(),
             )
             upgrade.refresh_from_db()
+            student.refresh_from_db()
             if upgrade.status == 'completed':
+                dual_msg = (
+                    f'Payment confirmed. New {target_label} batch assigned while your current batch remains active.'
+                    if student.course != upgrade.to_course
+                    else f'Payment confirmed and student upgraded to {target_label}.'
+                )
                 return Response(
                     {
                         'success': True,
-                        'message': 'Payment confirmed and student upgraded to CS Executive.',
-                        'data': CourseUpgradeReadSerializer(upgrade).data,
+                        'message': dual_msg,
+                        'data': CourseUpgradeReadSerializer(upgrade, context={'request': request}).data,
                     },
                     status=status.HTTP_200_OK,
                 )
@@ -651,11 +675,17 @@ class CourseUpgradeCompleteView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        student.refresh_from_db()
+        done_msg = (
+            f'New {target_label} batch assigned while current batch remains active.'
+            if student.course != upgrade.to_course
+            else f'Student upgraded to {target_label} successfully.'
+        )
         return Response(
             {
                 'success': True,
-                'message': 'Student upgraded to CS Executive successfully.',
-                'data': CourseUpgradeReadSerializer(upgrade).data,
+                'message': done_msg,
+                'data': CourseUpgradeReadSerializer(upgrade, context={'request': request}).data,
             },
             status=status.HTTP_200_OK,
         )
@@ -710,7 +740,7 @@ class CourseUpgradeCancelView(APIView):
             {
                 'success': True,
                 'message': 'Course upgrade cancelled.',
-                'data': CourseUpgradeReadSerializer(upgrade).data,
+                'data': CourseUpgradeReadSerializer(upgrade, context={'request': request}).data,
             },
             status=status.HTTP_200_OK,
         )
@@ -732,7 +762,7 @@ class CourseUpgradeHistoryView(APIView):
             .filter(student=student)
             .select_related('student', 'new_batch', 'student_fee', 'initiated_by', 'completed_by')
         )
-        serializer = CourseUpgradeReadSerializer(upgrades, many=True)
+        serializer = CourseUpgradeReadSerializer(upgrades, many=True, context={'request': request})
         return Response(
             {'success': True, 'count': upgrades.count(), 'data': serializer.data},
             status=status.HTTP_200_OK,

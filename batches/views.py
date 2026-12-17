@@ -685,11 +685,18 @@ class BatchDetailView(APIView):
         batch = self._get_batch(pk)
         if batch is None:
             return Response({'success': False, 'message': 'Batch not found.'}, status=status.HTTP_404_NOT_FOUND)
+        was_active = batch.is_active
         serializer = BatchCreateUpdateSerializer(batch, data=request.data, partial=True, context={'request': request})
         if not serializer.is_valid():
             return Response({'success': False, 'errors': serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
         serializer.save()
         batch.refresh_from_db()
+        if was_active and not batch.is_active:
+            try:
+                from students.utils import StudentService
+                StudentService.sync_completed_upgrade_promotions()
+            except Exception as exc:
+                logger.warning(f"Failed syncing upgrade promotions on batch deactivation {batch.id}: {exc}")
         return Response({'success': True, 'message': 'Batch updated.', 'data': BatchDetailSerializer(batch).data})
 
     def delete(self, request, pk):
