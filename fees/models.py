@@ -36,6 +36,18 @@ FEE_STATUS_CHOICES = [
     ('overdue', 'Overdue'),
 ]
 
+ICSI_FEE_STATUS_CHOICES = [
+    ('not_applicable', 'Not Applicable'),
+    ('pending', 'Pending'),
+    ('partial', 'Partial'),
+    ('paid', 'Paid'),
+]
+
+PAYMENT_FEE_TYPE_CHOICES = [
+    ('institute', 'Institute Fee'),
+    ('icsi', 'ICSI Fee'),
+]
+
 INSTALLMENT_PLAN_STATUS_CHOICES = [
     ('pending_approval', 'Pending Approval'),
     ('approved',        'Approved'),
@@ -314,6 +326,17 @@ class StudentFee(models.Model):
     discount_reason = models.CharField(max_length=255, blank=True)
     amount_paid    = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     status         = models.CharField(max_length=20, choices=FEE_STATUS_CHOICES, default='approval_pending')
+    icsi_total_amount = models.DecimalField(
+        max_digits=10, decimal_places=2, default=0,
+        help_text='Total ICSI fees payable through institute (registration + exam fees). Kept separate from institute fees.',
+    )
+    icsi_amount_paid = models.DecimalField(
+        max_digits=10, decimal_places=2, default=0,
+        help_text='Approved/verified ICSI fees paid in cash.',
+    )
+    icsi_status = models.CharField(
+        max_length=20, choices=ICSI_FEE_STATUS_CHOICES, default='not_applicable',
+    )
     due_date       = models.DateField(null=True, blank=True)
     created_at     = models.DateTimeField(auto_now_add=True)
     updated_at     = models.DateTimeField(auto_now=True)
@@ -333,6 +356,10 @@ class StudentFee(models.Model):
     @property
     def amount_due(self):
         return self.total_amount - self.discount - self.amount_paid
+
+    @property
+    def icsi_amount_due(self):
+        return max(Decimal('0'), Decimal(str(self.icsi_total_amount or 0)) - Decimal(str(self.icsi_amount_paid or 0)))
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -439,6 +466,11 @@ class Payment(models.Model):
         null=True, blank=True, related_name='payments',
     )
     amount            = models.DecimalField(max_digits=10, decimal_places=2)
+    fee_type          = models.CharField(
+        max_length=20, choices=PAYMENT_FEE_TYPE_CHOICES, default='institute',
+        db_index=True,
+        help_text="Distinguishes regular institute fee payments from separate ICSI fee payments.",
+    )
     payment_mode      = models.CharField(max_length=20, choices=PAYMENT_MODE_CHOICES)
     transaction_ref   = models.CharField(max_length=100, blank=True)
     payment_proof     = models.FileField(
@@ -497,6 +529,7 @@ class Payment(models.Model):
             models.Index(fields=['receipt_number']),
             models.Index(fields=['status', 'payment_date']),
             models.Index(fields=['student_fee', 'status']),
+            models.Index(fields=['student_fee', 'fee_type', 'status']),
         ]
 
     def __str__(self):

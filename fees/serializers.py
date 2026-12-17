@@ -8,7 +8,7 @@ from .models import (
     FEE_STATUS_CHOICES, INSTALLMENT_PLAN_STATUS_CHOICES,
     REFUND_STATUS_CHOICES,
 )
-from .utils import get_installment_plan_status, get_refund_policy
+from .utils import get_installment_plan_status, get_refund_policy, get_applicable_icsi_fee
 from decimal import Decimal
 
 
@@ -211,6 +211,8 @@ class FeeStructureCreateUpdateSerializer(serializers.ModelSerializer):
         for student in students_to_assign:
             if student.id in existing_student_ids:
                 continue
+            adm = getattr(student, 'admission', None)
+            icsi_total = get_applicable_icsi_fee(fee_structure, admission=adm)
             student_fees_to_create.append(
                 StudentFee(
                     student=student,
@@ -218,7 +220,10 @@ class FeeStructureCreateUpdateSerializer(serializers.ModelSerializer):
                     total_amount=fee_structure.total_amount,
                     discount=Decimal('0'),
                     amount_paid=Decimal('0'),
-                    status='approval_pending'
+                    status='approval_pending',
+                    icsi_total_amount=icsi_total,
+                    icsi_amount_paid=Decimal('0'),
+                    icsi_status='pending' if icsi_total > Decimal('0') else 'not_applicable',
                 )
             )
 
@@ -263,14 +268,21 @@ class FeeStructureCreateUpdateSerializer(serializers.ModelSerializer):
 
 class StudentFeeListSerializer(serializers.ModelSerializer):
     status_display = serializers.CharField(source='get_status_display', read_only=True)
+    icsi_status_display = serializers.CharField(source='get_icsi_status_display', read_only=True)
     student_name = serializers.SerializerMethodField()
     fee_name = serializers.CharField(source='fee_structure.name', read_only=True)
     amount_due = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    icsi_amount_due = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    icsi_fees_payment = serializers.SerializerMethodField()
     course_name = serializers.SerializerMethodField()
     batch_name = serializers.SerializerMethodField()
 
     def get_student_name(self, obj):
         return obj.student.full_name if obj.student else ''
+
+    def get_icsi_fees_payment(self, obj):
+        adm = getattr(getattr(obj, 'student', None), 'admission', None)
+        return getattr(adm, 'icsi_fees_payment', None) if adm else None
 
     def get_course_name(self, obj):
         fs_course = obj.fee_structure.course if getattr(obj, 'fee_structure', None) else None
@@ -286,7 +298,10 @@ class StudentFeeListSerializer(serializers.ModelSerializer):
         model = StudentFee
         fields = ['id', 'student', 'student_name', 'fee_structure', 'fee_name',
                   'total_amount', 'discount', 'amount_paid', 'amount_due',
-                  'status', 'status_display', 'due_date', 'created_at',
+                  'status', 'status_display',
+                  'icsi_fees_payment', 'icsi_total_amount', 'icsi_amount_paid', 'icsi_amount_due',
+                  'icsi_status', 'icsi_status_display',
+                  'due_date', 'created_at',
                   'course_name', 'batch_name']
 
 
@@ -295,12 +310,19 @@ class StudentFeeDetailSerializer(serializers.ModelSerializer):
     student_email = serializers.CharField(source='student.email', read_only=True)
     fee_name = serializers.CharField(source='fee_structure.name', read_only=True)
     amount_due = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    icsi_amount_due = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    icsi_fees_payment = serializers.SerializerMethodField()
     status_display = serializers.CharField(source='get_status_display', read_only=True)
+    icsi_status_display = serializers.CharField(source='get_icsi_status_display', read_only=True)
     payments = serializers.SerializerMethodField()
     installment_plans = serializers.SerializerMethodField()
 
     def get_student_name(self, obj):
         return obj.student.full_name if obj.student else ''
+
+    def get_icsi_fees_payment(self, obj):
+        adm = getattr(getattr(obj, 'student', None), 'admission', None)
+        return getattr(adm, 'icsi_fees_payment', None) if adm else None
 
     class Meta:
         model = StudentFee
@@ -409,6 +431,7 @@ class InstallmentPlanApproveSerializer(serializers.Serializer):
 
 class PaymentListSerializer(serializers.ModelSerializer):
     status_display = serializers.CharField(source='get_status_display', read_only=True)
+    fee_type_display = serializers.CharField(source='get_fee_type_display', read_only=True)
     student_name = serializers.SerializerMethodField()
     student_email = serializers.SerializerMethodField()
     student_phone = serializers.SerializerMethodField()
@@ -444,7 +467,7 @@ class PaymentListSerializer(serializers.ModelSerializer):
     def get_payment_proof_url(self, obj):
         request = self.context.get('request') if hasattr(self, 'context') else None
         proof = obj.payment_proof or obj.payment_document
-        if not proof and obj.admission and obj.admission.payment_screenshot:
+        if not proof and getattr(obj, 'fee_type', 'institute') != 'icsi' and obj.admission and obj.admission.payment_screenshot:
             proof = obj.admission.payment_screenshot
         if proof:
             try:
@@ -457,6 +480,8 @@ class PaymentListSerializer(serializers.ModelSerializer):
         return None
 
     def get_payment_type(self, obj):
+        if getattr(obj, 'fee_type', 'institute') == 'icsi':
+            return 'icsi_fees'
         note = (obj.note or '').lower()
         if 'token' in note:
             return 'token'
@@ -478,6 +503,7 @@ class PaymentListSerializer(serializers.ModelSerializer):
             'token': 'Token Payment',
             'full_payment': 'Full Payment',
             'finance': 'Finance',
+            'icsi_fees': 'ICSI Fees',
         }
         return mapping.get(pt, 'Fee Payment')
 
@@ -544,7 +570,7 @@ class PaymentListSerializer(serializers.ModelSerializer):
         model = Payment
         fields = ['id', 'student', 'student_name', 'student_email', 'student_phone',
                   'admission', 'admission_id', 'student_fee',
-                  'installment_item', 'amount', 'payment_mode',
+                  'installment_item', 'amount', 'fee_type', 'fee_type_display', 'payment_mode',
                   'transaction_ref', 'payment_proof', 'payment_proof_url', 'payment_document',
                   'payment_type', 'payment_type_display', 'payment_label',
                   'status', 'status_display', 'receipt_number',
@@ -571,6 +597,11 @@ class GroupedStudentPaymentSummarySerializer(serializers.Serializer):
     total_fees = serializers.DecimalField(max_digits=12, decimal_places=2)
     total_paid = serializers.DecimalField(max_digits=12, decimal_places=2)
     remaining_fees = serializers.DecimalField(max_digits=12, decimal_places=2)
+    icsi_fees_payment = serializers.CharField(allow_null=True, required=False)
+    icsi_fees_total = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
+    icsi_fees_paid = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
+    icsi_fees_remaining = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
+    icsi_fees_status = serializers.CharField(required=False)
     payment_count = serializers.IntegerField()
     latest_payment_date = serializers.DateField(allow_null=True)
 
@@ -589,9 +620,50 @@ class PaymentDetailSerializer(serializers.ModelSerializer):
     fee_structure_name = serializers.SerializerMethodField()
     refunds = serializers.SerializerMethodField()
     payment_mode_display = serializers.CharField(source="get_payment_mode_display", read_only=True)
+    fee_type_display = serializers.CharField(source='get_fee_type_display', read_only=True)
     status_display = serializers.CharField(source='get_status_display', read_only=True)
+    payment_type = serializers.SerializerMethodField()
+    payment_type_display = serializers.SerializerMethodField()
+    payment_proof_url = serializers.SerializerMethodField()
     deposit_bank_account_name = serializers.SerializerMethodField()
     deposit_slip_url = serializers.SerializerMethodField()
+
+    def get_payment_type(self, obj):
+        if getattr(obj, 'fee_type', 'institute') == 'icsi':
+            return 'icsi_fees'
+        note = (obj.note or '').lower()
+        if 'token' in note:
+            return 'token'
+        if 'finance' in note:
+            return 'finance'
+        if 'remaining' in note:
+            return 'full_payment'
+        if obj.admission and getattr(obj.admission, 'payment_type', None):
+            return obj.admission.payment_type
+        return 'full_payment'
+
+    def get_payment_type_display(self, obj):
+        pt = self.get_payment_type(obj)
+        mapping = {
+            'token': 'Token Payment',
+            'full_payment': 'Full Payment',
+            'finance': 'Finance',
+            'icsi_fees': 'ICSI Fees',
+        }
+        return mapping.get(pt, 'Fee Payment')
+
+    def get_payment_proof_url(self, obj):
+        request = self.context.get('request') if hasattr(self, 'context') else None
+        proof = obj.payment_proof or obj.payment_document
+        if not proof and getattr(obj, 'fee_type', 'institute') != 'icsi' and obj.admission and obj.admission.payment_screenshot:
+            proof = obj.admission.payment_screenshot
+        if proof:
+            try:
+                url = proof.url
+                return request.build_absolute_uri(url) if request else url
+            except Exception:
+                return str(proof)
+        return None
 
     def get_deposit_bank_account_name(self, obj):
         bank = getattr(obj, 'deposit_bank_account', None)
@@ -685,7 +757,7 @@ class PaymentCreateSerializer(serializers.ModelSerializer):
     class Meta:
         model = Payment
         fields = ['student', 'admission', 'student_fee', 'installment_item',
-                  'amount', 'payment_mode', 'transaction_ref',
+                  'amount', 'fee_type', 'payment_mode', 'transaction_ref',
                   'payment_proof', 'payment_document', 'payment_date', 'note']
 
     def validate_payment_proof(self, value):
@@ -710,6 +782,45 @@ class PaymentCreateSerializer(serializers.ModelSerializer):
         student_fee = data.get('student_fee')
         amount = data.get('amount')
         installment_item = data.get('installment_item')
+        fee_type = data.get('fee_type') or 'institute'
+        payment_mode = (data.get('payment_mode') or '').strip().lower()
+
+        if fee_type == 'icsi':
+            if payment_mode != 'cash':
+                raise serializers.ValidationError({
+                    "payment_mode": "ICSI fees can only be paid via cash."
+                })
+            if installment_item is not None:
+                raise serializers.ValidationError({
+                    "installment_item": "ICSI fees cannot be linked to an installment item."
+                })
+            if student_fee and amount:
+                from django.db.models import Sum
+                from decimal import Decimal
+                from .models import Payment, PENDING_PAYMENT_STATUSES
+
+                adm = getattr(getattr(student_fee, 'student', None), 'admission', None)
+                icsi_total = Decimal(str(student_fee.icsi_total_amount or 0))
+                if icsi_total <= Decimal('0') and adm is not None:
+                    icsi_total = get_applicable_icsi_fee(student_fee.fee_structure, admission=adm)
+                if icsi_total <= Decimal('0'):
+                    raise serializers.ValidationError({
+                        "fee_type": "No ICSI fees are payable through the institute for this student."
+                    })
+
+                pending_icsi = Payment.objects.filter(
+                    student_fee=student_fee,
+                    fee_type='icsi',
+                    status__in=PENDING_PAYMENT_STATUSES,
+                ).aggregate(total=Sum('amount'))['total'] or Decimal('0')
+
+                icsi_due = icsi_total - Decimal(str(student_fee.icsi_amount_paid or 0))
+                remaining_icsi = max(Decimal('0'), icsi_due - Decimal(str(pending_icsi)))
+                if Decimal(str(amount)) > remaining_icsi:
+                    raise serializers.ValidationError({
+                        "amount": f"ICSI payment amount (₹{amount}) exceeds the remaining ICSI fee due (₹{remaining_icsi})."
+                    })
+            return data
 
         if student_fee and amount:
             from django.db.models import Sum
@@ -725,10 +836,12 @@ class PaymentCreateSerializer(serializers.ModelSerializer):
                     })
                 item_paid = Payment.objects.filter(
                     installment_item=installment_item,
+                    fee_type='institute',
                     status__in=FINAL_APPROVED_PAYMENT_STATUSES,
                 ).aggregate(total=Sum('amount'))['total'] or Decimal('0')
                 item_pending = Payment.objects.filter(
                     installment_item=installment_item,
+                    fee_type='institute',
                     status__in=PENDING_PAYMENT_STATUSES,
                 ).aggregate(total=Sum('amount'))['total'] or Decimal('0')
                 item_remaining = Decimal(str(installment_item.amount)) - Decimal(str(item_paid)) - Decimal(str(item_pending))
@@ -738,9 +851,10 @@ class PaymentCreateSerializer(serializers.ModelSerializer):
                     })
                 return data
 
-            # Calculate the sum of pending payments
+            # Calculate the sum of pending institute payments
             pending_payments = Payment.objects.filter(
                 student_fee=student_fee,
+                fee_type='institute',
                 status__in=PENDING_PAYMENT_STATUSES,
             ).aggregate(total=Sum('amount'))['total'] or 0
 

@@ -1,6 +1,9 @@
 from django.db import transaction
 from django.db.models import Q, Sum
-from .models import StudentFee, Payment, InstallmentItem, Refund, InstallmentPlan, BankAccount, FINAL_APPROVED_PAYMENT_STATUSES
+from .models import (
+    StudentFee, Payment, InstallmentItem, Refund, InstallmentPlan, BankAccount,
+    FINAL_APPROVED_PAYMENT_STATUSES, PENDING_PAYMENT_STATUSES,
+)
 from decimal import Decimal
 import logging
 import random
@@ -151,28 +154,108 @@ def select_bank_accounts_for_payment(amount, limit=None, require_razorpay_linked
     return eligible_accounts
 
 
+def get_icsi_fee_components(fee_structure, admission=None):
+    """
+    Returns a dict of applicable ICSI fee components for a fee_structure + optional admission.
+    When `admission` is provided and `admission.icsi_fees_payment` is NOT pay-through-institute,
+    all amounts are Decimal('0').
+    """
+    zero = Decimal('0')
+    empty = {
+        'icsi_registration_fees': zero,
+        'icsi_exam_fees': zero,
+        'total': zero,
+    }
+    if not fee_structure:
+        return empty
+
+    if admission is not None:
+        from onboarding.utils import is_icsi_pay_through_institute
+        if not is_icsi_pay_through_institute(getattr(admission, 'icsi_fees_payment', None)):
+            return empty
+
+    reg = Decimal(str(getattr(fee_structure, 'icsi_registration_fees', 0) or 0))
+    exam = Decimal(str(getattr(fee_structure, 'icsi_exam_fees', 0) or 0))
+    via_cseet = Decimal(str(getattr(fee_structure, 'icsi_registration_fees_via_cseet', 0) or 0))
+    direct = Decimal(str(getattr(fee_structure, 'icsi_registration_fees_direct', 0) or 0))
+
+    if via_cseet > zero and direct > zero and admission is not None:
+        qual = str(getattr(admission, 'qualification', '') or '').strip().lower()
+        if getattr(admission, 'cseet_percentage', None) is not None or 'cseet' in qual:
+            extra_reg = via_cseet
+        elif 'grad' in qual or getattr(admission, 'grad_university', ''):
+            extra_reg = direct
+        else:
+            extra_reg = via_cseet
+    else:
+        extra_reg = via_cseet + direct
+
+    total_reg = reg + extra_reg
+    total = total_reg + exam
+    return {
+        'icsi_registration_fees': total_reg,
+        'icsi_exam_fees': exam,
+        'total': total,
+    }
+
+
+def get_applicable_icsi_fee(fee_structure, admission=None):
+    """Returns total applicable ICSI fee (Decimal) when payable through institute, else Decimal('0')."""
+    return get_icsi_fee_components(fee_structure, admission=admission)['total']
+
+
+def compute_icsi_fee_status(total_amount, paid_amount, pending_statuses=None):
+    """
+    Compute display status for ICSI fees:
+      - 'not_applicable' if total_amount <= 0
+      - 'paid' if paid_amount >= total_amount
+      - 'received' / 'approval_pending' if an active cash payment is in progress (when pending_statuses passed)
+      - 'partial' if 0 < paid_amount < total_amount
+      - 'pending' otherwise
+    """
+    total = Decimal(str(total_amount or 0))
+    paid = Decimal(str(paid_amount or 0))
+    if total <= Decimal('0'):
+        return 'not_applicable'
+    if paid >= total:
+        return 'paid'
+    if pending_statuses:
+        if 'received' in pending_statuses:
+            return 'received'
+        if any(s in pending_statuses for s in ('approval_pending', 'level_1_approved')):
+            return 'approval_pending'
+    if paid > Decimal('0'):
+        return 'partial'
+    return 'pending'
+
+
 def update_student_fee_status(student_fee_id):
     """
-    Recalculates amount_paid and status for a StudentFee
-    based on all verified payments and completed refunds.
+    Recalculates amount_paid/status (institute fees) and icsi_amount_paid/icsi_status (ICSI fees)
+    for a StudentFee based on all verified/approved payments and completed refunds.
+    Institute and ICSI fees are tracked completely separately.
     """
     if not student_fee_id:
         return None
     try:
-        student_fee = StudentFee.objects.select_related('fee_structure').get(id=student_fee_id)
+        student_fee = StudentFee.objects.select_related(
+            'fee_structure', 'student', 'student__admission'
+        ).get(id=student_fee_id)
     except StudentFee.DoesNotExist:
         logger.warning(f"StudentFee {student_fee_id} not found during status update.")
         return None
 
-    # Sum of verified/approved payments (only final-approved payments count toward paid)
+    # ── 1. Institute Fees (exclude ICSI payments) ─────────────────────────
     paid_sum = Payment.objects.filter(
         student_fee=student_fee,
+        fee_type='institute',
         status__in=FINAL_APPROVED_PAYMENT_STATUSES,
     ).aggregate(total=Sum('amount'))['total'] or Decimal('0')
 
-    # Subtract completed refunds
+    # Subtract completed refunds on institute payments
     refund_sum = Refund.objects.filter(
         payment__student_fee=student_fee,
+        payment__fee_type='institute',
         status='completed',
     ).aggregate(total=Sum('amount'))['total'] or Decimal('0')
 
@@ -180,14 +263,12 @@ def update_student_fee_status(student_fee_id):
     student_fee.amount_paid = net_paid
 
     # Sync every installment item (per-item payment sums drive is_paid flags).
-    # This replaces the previous remaining_payment sequential logic (which had
-    # bugs with multiple plans and didn't respect payment.installment_item FK).
     for item in InstallmentItem.objects.filter(
         plan__student_fee=student_fee
     ).select_related('plan').order_by('due_date', 'id'):
         mark_installment_paid(item.id)
 
-    # Determine StudentFee status (matches summary: paid/partial/overdue/approval_pending)
+    # Determine StudentFee institute status (matches summary: paid/partial/overdue/approval_pending)
     amount_due = student_fee.total_amount - student_fee.discount - net_paid
     if amount_due <= 0:
         student_fee.status = 'paid'
@@ -199,10 +280,48 @@ def update_student_fee_status(student_fee_id):
         else:
             student_fee.status = 'approval_pending'
 
-    student_fee.save(update_fields=['amount_paid', 'status', 'updated_at'])
+    # ── 2. ICSI Fees (separate from institute fees) ───────────────────────
+    admission = getattr(getattr(student_fee, 'student', None), 'admission', None)
+    icsi_total = Decimal(str(student_fee.icsi_total_amount or 0))
+    if icsi_total <= Decimal('0') and admission is not None:
+        inferred_icsi = get_applicable_icsi_fee(student_fee.fee_structure, admission=admission)
+        if inferred_icsi > Decimal('0'):
+            student_fee.icsi_total_amount = inferred_icsi
+            icsi_total = inferred_icsi
+
+    icsi_paid_sum = Payment.objects.filter(
+        student_fee=student_fee,
+        fee_type='icsi',
+        status__in=FINAL_APPROVED_PAYMENT_STATUSES,
+    ).aggregate(total=Sum('amount'))['total'] or Decimal('0')
+
+    icsi_refund_sum = Refund.objects.filter(
+        payment__student_fee=student_fee,
+        payment__fee_type='icsi',
+        status='completed',
+    ).aggregate(total=Sum('amount'))['total'] or Decimal('0')
+
+    icsi_net_paid = max(Decimal('0'), Decimal(str(icsi_paid_sum)) - Decimal(str(icsi_refund_sum)))
+    student_fee.icsi_amount_paid = icsi_net_paid
+
+    if icsi_total <= Decimal('0'):
+        student_fee.icsi_status = 'not_applicable'
+    elif icsi_net_paid >= icsi_total:
+        student_fee.icsi_status = 'paid'
+    elif icsi_net_paid > Decimal('0'):
+        student_fee.icsi_status = 'partial'
+    else:
+        student_fee.icsi_status = 'pending'
+
+    student_fee.save(update_fields=[
+        'amount_paid', 'status',
+        'icsi_total_amount', 'icsi_amount_paid', 'icsi_status',
+        'updated_at',
+    ])
     logger.info(
         f"Updated StudentFee {student_fee.id} (status={student_fee.status}, "
-        f"paid={net_paid}, due={amount_due})"
+        f"paid={net_paid}, due={amount_due}, icsi_status={student_fee.icsi_status}, "
+        f"icsi_paid={icsi_net_paid}/{icsi_total})"
     )
     return student_fee
 
@@ -217,6 +336,7 @@ def mark_installment_paid(installment_item_id):
     item = InstallmentItem.objects.select_related('plan').get(id=installment_item_id)
     paid_sum = Payment.objects.filter(
         installment_item=item,
+        fee_type='institute',
         status__in=FINAL_APPROVED_PAYMENT_STATUSES,
     ).aggregate(total=Sum('amount'))['total'] or Decimal('0')
 
