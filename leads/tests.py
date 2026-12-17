@@ -167,3 +167,71 @@ class SalesDailyPlanConflictTests(TestCase):
             'description': 'Updated agenda',
         })
         self.assertEqual(update_resp.status_code, 200)
+
+
+class ContactFormBrochureWhatsAppTests(TestCase):
+    def test_contact_form_queues_brochure_whatsapp_template_with_blob_document(self):
+        from unittest.mock import patch
+
+        brochure_url = "https://insightsinstitutes.blob.core.windows.net/media/IIPS_Brochure.pdf"
+        with patch('leads.utils.CONTACT_FORM_BROCHURE_URL', brochure_url), \
+             patch('chat.notifications.send_whatsapp_with_fallback', return_value='task-123') as mock_wa, \
+             patch('core.utils.notify_users_by_role'):
+            request = APIRequestFactory().post(
+                '/api/v1/leads/',
+                {
+                    'form_type': 'contact',
+                    'first_name': 'Rahul',
+                    'phone_student': '9876543210',
+                    'course': 'cseet',
+                    'consent': True,
+                },
+                format='json',
+            )
+            response = LeadListView.as_view()(request)
+
+        self.assertEqual(response.status_code, 201, response.data)
+        mock_wa.assert_called_once()
+        kwargs = mock_wa.call_args.kwargs
+        self.assertEqual(kwargs['to'], '9876543210')
+        self.assertEqual(kwargs['template_name'], 'contact_form_brochure_')
+        self.assertEqual(kwargs['language_code'], 'en_US')
+        self.assertEqual(
+            kwargs['components'],
+            [
+                {
+                    'type': 'header',
+                    'parameters': [
+                        {
+                            'type': 'document',
+                            'document': {
+                                'link': brochure_url,
+                                'filename': 'IIPS_Brochure.pdf',
+                            },
+                        }
+                    ],
+                }
+            ],
+        )
+
+    def test_contact_form_skips_brochure_whatsapp_when_url_not_configured(self):
+        from unittest.mock import patch
+
+        with patch('leads.utils.CONTACT_FORM_BROCHURE_URL', ''), \
+             patch('chat.notifications.send_whatsapp_with_fallback') as mock_wa, \
+             patch('core.utils.notify_users_by_role'):
+            request = APIRequestFactory().post(
+                '/api/v1/leads/',
+                {
+                    'form_type': 'contact',
+                    'first_name': 'Priya',
+                    'phone_student': '9876543219',
+                    'course': 'cs_executive',
+                    'consent': True,
+                },
+                format='json',
+            )
+            response = LeadListView.as_view()(request)
+
+        self.assertEqual(response.status_code, 201, response.data)
+        mock_wa.assert_not_called()

@@ -136,6 +136,12 @@ class SessionReport(models.Model):
     chapter_covered = models.CharField(max_length=300)
     chapters = models.ManyToManyField('batches.Chapter', blank=True, related_name='session_reports')
     status = models.CharField(max_length=20, choices=SESSION_STATUS_CHOICES, default='completed')
+    pyq_discussed = models.BooleanField(
+        null=True,
+        blank=True,
+        default=None,
+        help_text="Whether PYQ (Previous Year Questions) was discussed when chapter is completed",
+    )
     start_time = models.TimeField()
     end_time = models.TimeField()
     duration_minutes = models.IntegerField(default=0)

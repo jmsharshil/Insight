@@ -107,6 +107,8 @@ class SchedulerConfig(AppConfig):
         TaskScheduler.register("send_sales_plan_reminders", send_sales_plan_reminders)
         TaskScheduler.register("send_custom_sales_plan_reminders", send_custom_sales_plan_reminders)
         TaskScheduler.register("auto_start_sales_activities", auto_start_sales_activities)
+        from batches.tasks import auto_activate_scheduled_batches
+        TaskScheduler.register("auto_activate_scheduled_batches", auto_activate_scheduled_batches)
         print("[SCHEDULER APP] All task types registered.")
 
     @staticmethod
@@ -254,6 +256,12 @@ class SchedulerConfig(AppConfig):
                 "task_type": "auto_start_sales_activities",
                 "interval_seconds": 60,          # every 1 minute
                 "delay_seconds": 60,             # 1 min after startup
+                "max_retries": 3,
+            },
+            {
+                "task_type": "auto_activate_scheduled_batches",
+                "interval_seconds": 3600,        # hourly (activates batches on start_date & promotes completed upgrades)
+                "delay_seconds": 90,             # 90s after startup
                 "max_retries": 3,
             },
         ]

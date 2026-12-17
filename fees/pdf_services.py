@@ -358,6 +358,92 @@ def resolve_receipt_payment_type_and_installment(payment, admission=None):
     }
 
 
+def resolve_payment_type_display(
+    payment=None,
+    admission=None,
+    *,
+    is_partial: bool = False,
+    is_admission_payment: bool = None,
+) -> str:
+    """
+    Resolve a human-readable payment type label for receipts & WhatsApp messages
+    (e.g. 'Full Payment', 'Token Payment', 'Installment/Finance',
+    'Remaining Fee', '2nd Installment (2 of 4)').
+    """
+    resolved_admission = admission
+    if resolved_admission is None and payment is not None:
+        resolved_admission = getattr(payment, 'admission', None)
+    if resolved_admission is None and payment is not None and getattr(payment, 'student', None):
+        try:
+            resolved_admission = getattr(payment.student, 'admission', None)
+        except Exception:
+            resolved_admission = None
+
+    raw_adm_pt = getattr(resolved_admission, 'payment_type', None) if resolved_admission is not None else None
+    adm_pt = raw_adm_pt.strip().lower() if isinstance(raw_adm_pt, str) else ''
+
+    note_raw = getattr(payment, 'note', '') if payment is not None else ''
+    note_lower = note_raw.lower() if isinstance(note_raw, str) else ''
+    if 'remaining' in note_lower:
+        return 'Remaining Fee'
+
+    if payment is not None:
+        pt_code, inst_info = resolve_receipt_payment_type_and_installment(payment, admission=resolved_admission)
+        if pt_code == 'installment' and inst_info.get('installment_label'):
+            return inst_info['installment_label']
+
+        if is_admission_payment is False:
+            if pt_code == 'full':
+                return 'Full Payment'
+            student_fee = getattr(payment, 'student_fee', None)
+            if student_fee is not None:
+                try:
+                    if payment.amount < student_fee.total_amount:
+                        if adm_pt == 'token':
+                            return 'Remaining Fee'
+                        if adm_pt == 'finance':
+                            return 'Installment/Finance'
+                        return 'Installment'
+                except TypeError:
+                    pass
+            if pt_code == 'token':
+                return 'Token Payment'
+            if adm_pt == 'finance':
+                return 'Installment/Finance'
+            return 'Installment'
+
+        if adm_pt == 'finance':
+            return 'Installment/Finance'
+        if adm_pt in ('full', 'full_payment'):
+            return 'Full Payment'
+        if adm_pt == 'token':
+            if pt_code == 'full':
+                return 'Full Payment'
+            return 'Token Payment'
+        if pt_code == 'full':
+            return 'Full Payment'
+        if pt_code == 'token':
+            return 'Token Payment'
+        return 'Installment'
+
+    if adm_pt in ('full', 'full_payment'):
+        return 'Full Payment'
+    if adm_pt == 'token':
+        return 'Token Payment'
+    if adm_pt == 'finance':
+        return 'Installment/Finance'
+    if adm_pt == 'installment':
+        return 'Installment'
+    if resolved_admission is not None and hasattr(resolved_admission, 'get_payment_type_display'):
+        try:
+            disp = resolved_admission.get_payment_type_display()
+            if isinstance(disp, str) and disp.strip():
+                return disp.strip()
+        except Exception:
+            pass
+    return 'Token Payment' if is_partial else 'Full Payment'
+
+
 def _reportlab_receipt_pdf(context):
     """
     Generate a receipt PDF using reportlab (pure Python, no system libs needed).

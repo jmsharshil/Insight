@@ -47,7 +47,7 @@ def payment_status_changed(sender, instance, created, **kwargs):
                 f"updated StudentFee {updated_fee.id} to status '{updated_fee.status}'"
             )
 
-            # Complete any pending CSEET → CS Executive CourseUpgrade linked to this fee
+            # Complete any pending CourseUpgrade (CSEET → CS Executive / CS Executive → CS Professional) linked to this fee
             from students.models import CourseUpgrade
             from students.utils import StudentService
 

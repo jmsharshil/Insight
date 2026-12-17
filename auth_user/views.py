@@ -1027,10 +1027,11 @@ class NotificationHistoryAPIView(APIView):
 
         # ── Fetch the remaining valid history ──
         from chat.notifications import filter_notifications_for_user
-        qs = filter_notifications_for_user(
+        base_qs = filter_notifications_for_user(
             NotificationHistory.objects.filter(user=request.user),
             request.user,
         )
+        qs = base_qs
         notification_type = request.query_params.get('type') or request.query_params.get('notification_type')
         if notification_type in ('reimbursement', 'reimbursements'):
             qs = qs.filter(
@@ -1050,7 +1051,30 @@ class NotificationHistoryAPIView(APIView):
             )
         elif notification_type:
             qs = qs.filter(notification_type=notification_type)
-        return paginate_queryset(qs, request, NotificationHistorySerializer)
+
+        action_required_param = request.query_params.get('action_required')
+        if action_required_param is not None and str(action_required_param).strip() != '':
+            val = str(action_required_param).strip().lower()
+            if val in ('true', '1', 'yes'):
+                qs = qs.filter(action_required=True)
+            elif val in ('false', '0', 'no'):
+                qs = qs.filter(action_required=False)
+
+        action_status_param = request.query_params.get('action_status')
+        if action_status_param:
+            qs = qs.filter(action_status=str(action_status_param).strip().lower())
+
+        is_read_param = request.query_params.get('is_read')
+        if is_read_param is not None and str(is_read_param).strip() != '':
+            val = str(is_read_param).strip().lower()
+            if val in ('true', '1', 'yes'):
+                qs = qs.filter(is_read=True)
+            elif val in ('false', '0', 'no'):
+                qs = qs.filter(is_read=False)
+
+        response = paginate_queryset(qs, request, NotificationHistorySerializer)
+        response.data['action_required_count'] = base_qs.filter(action_required=True).count()
+        return response
 
     def patch(self, request):
         """
@@ -1093,11 +1117,21 @@ class PopupNotificationAPIView(APIView):
         # limit = max(1, min(limit, 50))  # sane bounds
 
         from chat.notifications import filter_notifications_for_user
-        unread_qs = filter_notifications_for_user(
-            NotificationHistory.objects.filter(user=request.user, is_read=False),
+        base_user_qs = filter_notifications_for_user(
+            NotificationHistory.objects.filter(user=request.user),
             request.user,
         )
+        unread_qs = base_user_qs.filter(is_read=False)
+        action_required_param = request.query_params.get('action_required')
+        if action_required_param is not None and str(action_required_param).strip() != '':
+            val = str(action_required_param).strip().lower()
+            if val in ('true', '1', 'yes'):
+                unread_qs = unread_qs.filter(action_required=True)
+            elif val in ('false', '0', 'no'):
+                unread_qs = unread_qs.filter(action_required=False)
+
         total_unread = unread_qs.count()
+        action_required_count = base_user_qs.filter(action_required=True).count()
         # notifications = list(unread_qs.order_by('-created_at')[:limit])
         notifications = list(unread_qs.order_by('-created_at'))
 
@@ -1105,6 +1139,7 @@ class PopupNotificationAPIView(APIView):
         return Response({
             "success": True,
             "total_unread": total_unread,
+            "action_required_count": action_required_count,
             "data": serializer.data,
         }, status=status.HTTP_200_OK)
 

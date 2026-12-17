@@ -494,6 +494,7 @@ def handle_reimbursement_whatsapp_approval(sender_wa_id, payload_str, text_str="
                 record_id=reimb.id,
                 is_final=True,
                 exclude_user=reimb.user,
+                action_status='rejected',
             )
         except Exception as notif_e:
             logger.error("[WA REIMB] Failed to mark notification as read: %s", notif_e)
@@ -561,6 +562,7 @@ def handle_reimbursement_whatsapp_approval(sender_wa_id, payload_str, text_str="
                     record_id=reimb.id,
                     is_final=True,
                     exclude_user=reimb.user,
+                    action_status='approved',
                 )
             except Exception as notif_e:
                 logger.error("[WA REIMB] Failed to mark notification as read: %s", notif_e)
@@ -628,6 +630,7 @@ def handle_reimbursement_whatsapp_approval(sender_wa_id, payload_str, text_str="
                     user=approver,
                     step=1,
                     exclude_user=reimb.user,
+                    action_status='approved',
                 )
             except Exception as notif_e:
                 logger.error("[WA REIMB] Failed to mark notification as read: %s", notif_e)
@@ -673,6 +676,7 @@ def handle_reimbursement_whatsapp_approval(sender_wa_id, payload_str, text_str="
                             'skip_whatsapp': True,
                         },
                         notification_type='payroll',
+                        action_required=True,
                     )
                     try:
                         send_reimbursement_whatsapp_notification(

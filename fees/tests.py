@@ -3356,6 +3356,534 @@ class FeeStructureInstallmentLinkTest(TestCase):
         self.assertNotIn('<div class="watermark">PAID</div>', html)
 
 
+class MyFeesInstallmentPortalTest(TestCase):
+    """Test student portal GET/POST /api/v1/fees/my-fees/ for Admin/Accountant-created installment plans."""
+
+    def setUp(self):
+        from rest_framework_simplejwt.tokens import AccessToken
+        from batches.models import CourseLevel
+        from students.models import Student
+
+        self.super_admin = User.objects.create_user(
+            '_myfees_sa', '_myfees_sa@test.com', 'pass1234', role='super_admin', is_active=True
+        )
+        self.accountant = User.objects.create_user(
+            '_myfees_acc', '_myfees_acc@test.com', 'pass1234', role='accountant', is_active=True
+        )
+        self.student_user = User.objects.create_user(
+            username='_myfees_stu',
+            email='_myfees_stu@test.com',
+            password='pass1234',
+            role='student',
+            phone='9876501234',
+            is_active=True,
+        )
+
+        self.sa_client = Client(
+            HTTP_AUTHORIZATION=f'Bearer {str(AccessToken.for_user(self.super_admin))}'
+        )
+        self.acc_client = Client(
+            HTTP_AUTHORIZATION=f'Bearer {str(AccessToken.for_user(self.accountant))}'
+        )
+        self.stu_client = Client(
+            HTTP_AUTHORIZATION=f'Bearer {str(AccessToken.for_user(self.student_user))}'
+        )
+
+        self.course = Course.objects.create(name='CS Executive Portal', code='CSEXEC_PORTAL')
+        self.level = CourseLevel.objects.create(
+            course=self.course,
+            name='CS Executive',
+            course_type='cs_executive',
+            order=2,
+            duration_months=9,
+            fee_amount=Decimal('30000'),
+        )
+        self.fee_structure = FeeStructure.objects.create(
+            name='Exec Portal Installments',
+            course=self.course,
+            level=self.level,
+            total_amount=Decimal('30000.00'),
+            token_amount=Decimal('5000.00'),
+            installment_1_amount=Decimal('10000.00'),
+            installment_2_amount=Decimal('10000.00'),
+            installment_3_amount=Decimal('10000.00'),
+        )
+        self.admission = Admission.objects.create(
+            first_name='Portal',
+            surname='Student',
+            father_name='Father',
+            mother_name='Mother',
+            dob=date(2002, 4, 12),
+            category='GENERAL',
+            email='_myfees_stu@test.com',
+            email_parent='_myfees_parent@test.com',
+            phone_student='9876501234',
+            phone_father='9876501235',
+            street='123 Main St',
+            city='Ahmedabad',
+            state='Gujarat',
+            pincode='380001',
+            country='India',
+            course='cs_executive',
+            group_module='all',
+            batch_attempt='june',
+            attempt_year=2027,
+            location='Ahmedabad',
+            qualification='12TH',
+            reference='self',
+            consent=True,
+            tenth_medium='CBSE',
+            tenth_school='School',
+            tenth_percentage=Decimal('85.00'),
+            tenth_percentile=Decimal('90.00'),
+            twelfth_medium='CBSE',
+            twelfth_school='School',
+            twelfth_percentage=Decimal('84.00'),
+            twelfth_percentile=Decimal('88.00'),
+            status='enrolled',
+            payment_type='token',
+            fee_structure=self.fee_structure,
+        )
+        self.student = Student.objects.create(
+            admission=self.admission,
+            user=self.student_user,
+            first_name='Portal',
+            surname='Student',
+            father_name='Father',
+            mother_name='Mother',
+            dob=date(2002, 4, 12),
+            email='_myfees_stu@test.com',
+            phone_student='9876501234',
+            phone_father='9876501235',
+            street='123 Main St',
+            city='Ahmedabad',
+            state='Gujarat',
+            pincode='380001',
+            course='cs_executive',
+            group_module='all',
+            batch_attempt='june',
+            qualification='12th',
+            location='Ahmedabad',
+        )
+        self.student_fee = StudentFee.objects.create(
+            student=self.student,
+            fee_structure=self.fee_structure,
+            total_amount=Decimal('30000.00'),
+        )
+        # Simulate default enrollment single-item lumpsum placeholder plan
+        lumpsum_plan = InstallmentPlan.objects.create(
+            student_fee=self.student_fee,
+            status='approved',
+        )
+        InstallmentItem.objects.create(
+            plan=lumpsum_plan,
+            amount=Decimal('30000.00'),
+            due_date=date(2027, 1, 15),
+        )
+
+    def test_student_cannot_create_installment_plan_but_accountant_can(self):
+        stu_res = self.stu_client.post(
+            '/api/v1/installments/create/',
+            data=json.dumps({'student_fee_id': str(self.student_fee.id)}),
+            content_type='application/json',
+        )
+        self.assertEqual(stu_res.status_code, 403)
+
+        acc_res = self.acc_client.post(
+            '/api/v1/installments/create/',
+            data=json.dumps({
+                'student_fee_id': str(self.student_fee.id),
+                'start_date': '2026-12-16',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(acc_res.status_code, 201, acc_res.json())
+        self.assertEqual(len(acc_res.json()['data']['items']), 3)
+
+    def test_my_fees_hides_default_lumpsum_and_shows_accountant_installment_plan(self):
+        # Before accountant creates an installment plan: default lumpsum placeholder must stay hidden
+        before_res = self.stu_client.get('/api/v1/fees/my-fees/')
+        self.assertEqual(before_res.status_code, 200)
+        before_data = before_res.json()['data']
+        self.assertFalse(before_data['installments_enabled'])
+        self.assertEqual(before_data['installments'], [])
+        self.assertIsNone(before_data['installment_payment_options'])
+
+        # Accountant creates installment plan from FeeStructure amounts
+        create_res = self.acc_client.post(
+            '/api/v1/installments/create/',
+            data=json.dumps({
+                'student_fee_id': str(self.student_fee.id),
+                'start_date': '2026-12-16',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(create_res.status_code, 201)
+
+        # Student fetches my-fees -> sees the 3-item installment plan and payment options
+        after_res = self.stu_client.get('/api/v1/fees/my-fees/')
+        self.assertEqual(after_res.status_code, 200)
+        after_data = after_res.json()['data']
+        self.assertTrue(after_data['installments_enabled'])
+        self.assertEqual(len(after_data['installments']), 1)
+
+        plan_payload = after_data['installments'][0]
+        self.assertEqual(plan_payload['status'], 'approved')
+        self.assertEqual(plan_payload['total_installments_count'], 3)
+        self.assertEqual(plan_payload['paid_installments_count'], 0)
+        self.assertEqual(plan_payload['items'][0]['label'], '1st Installment')
+        self.assertEqual(plan_payload['items'][0]['amount'], 10000.0)
+        self.assertTrue(plan_payload['items'][0]['can_pay'])
+        self.assertEqual(plan_payload['items'][0]['payment_choices'], ['online', 'cash', 'cheque'])
+        self.assertIsNotNone(after_data['installment_payment_options'])
+        self.assertEqual(
+            after_data['installment_payment_options']['next_installment']['id'],
+            plan_payload['items'][0]['id'],
+        )
+
+    def test_my_fees_post_installment_cash_and_cheque_and_verification(self):
+        create_res = self.acc_client.post(
+            '/api/v1/installments/create/',
+            data=json.dumps({
+                'student_fee_id': str(self.student_fee.id),
+                'start_date': '2026-12-16',
+            }),
+            content_type='application/json',
+        )
+        items = create_res.json()['data']['items']
+        item1_id = items[0]['id']
+        item2_id = items[1]['id']
+
+        # 1. Student submits CASH payment for 1st installment
+        cash_res = self.stu_client.post(
+            '/api/v1/fees/my-fees/',
+            data=json.dumps({
+                'payment_type': 'installment',
+                'installment_item_id': item1_id,
+                'payment_choice': 'cash',
+                'payment_note': 'Paid at front desk',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(cash_res.status_code, 201, cash_res.json())
+        cash_data = cash_res.json()['data']
+        self.assertEqual(cash_data['installment_item_id'], item1_id)
+        self.assertEqual(cash_data['installment_label'], '1st Installment')
+        self.assertEqual(cash_data['amount'], 10000.0)
+        self.assertEqual(cash_data['payment_mode'], 'cash')
+        self.assertEqual(cash_data['status'], 'approval_pending')
+
+        payment1 = Payment.objects.get(id=cash_data['payment_id'])
+        self.assertEqual(str(payment1.installment_item_id), item1_id)
+
+        # Duplicate submission for the same installment while pending is blocked (409)
+        dup_res = self.stu_client.post(
+            '/api/v1/fees/my-fees/',
+            data=json.dumps({
+                'payment_type': 'installment',
+                'installment_item_id': item1_id,
+                'payment_choice': 'cash',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(dup_res.status_code, 409)
+
+        # GET my-fees reflects approval_pending on 1st installment and can_pay=False
+        mid_res = self.stu_client.get('/api/v1/fees/my-fees/')
+        mid_item1 = mid_res.json()['data']['installments'][0]['items'][0]
+        self.assertEqual(mid_item1['payment_status'], 'approval_pending')
+        self.assertFalse(mid_item1['can_pay'])
+        self.assertEqual(mid_item1['pending_payment_amount'], 10000.0)
+
+        # Super admin approves cash payment (received -> approved) -> marks 1st installment paid
+        rec_res = self.acc_client.post(
+            f'/api/v1/payments/{payment1.id}/verify/',
+            data=json.dumps({'status': 'received'}),
+            content_type='application/json',
+        )
+        self.assertEqual(rec_res.status_code, 200, rec_res.json())
+        app_res = self.sa_client.post(
+            f'/api/v1/payments/{payment1.id}/verify/',
+            data=json.dumps({'status': 'approved'}),
+            content_type='application/json',
+        )
+        self.assertEqual(app_res.status_code, 200, app_res.json())
+
+        item1_obj = InstallmentItem.objects.get(id=item1_id)
+        self.assertTrue(item1_obj.is_paid)
+
+        # 2. Student submits CHEQUE payment for 2nd installment (without ref/proof -> 400; with ref -> 201)
+        bad_chq = self.stu_client.post(
+            '/api/v1/fees/my-fees/',
+            data=json.dumps({
+                'payment_type': 'installment',
+                'installment_item_id': item2_id,
+                'payment_choice': 'cheque',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(bad_chq.status_code, 400)
+
+        chq_res = self.stu_client.post(
+            '/api/v1/fees/my-fees/',
+            data=json.dumps({
+                'payment_type': 'installment',
+                'installment_item_id': item2_id,
+                'payment_choice': 'cheque',
+                'transaction_ref': 'CHQ-112233',
+                'payer_bank_name': 'HDFC Bank',
+                'name_on_cheque': 'Portal Parent',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(chq_res.status_code, 201, chq_res.json())
+        chq_payment = Payment.objects.get(id=chq_res.json()['data']['payment_id'])
+        self.assertEqual(str(chq_payment.installment_item_id), item2_id)
+        self.assertEqual(chq_payment.cheque_number, 'CHQ-112233')
+        self.assertEqual(chq_payment.payer_bank_name, 'HDFC Bank')
+
+    @patch('fees.razorpay_service.cancel_payment_link')
+    @patch('fees.razorpay_service.fetch_payment_link')
+    @patch('fees.razorpay_service.create_payment_link')
+    def test_my_fees_post_installment_online_razorpay_link(
+        self, mock_create_link, mock_fetch_link, mock_cancel_link
+    ):
+        mock_create_link.return_value = {
+            'success': True,
+            'data': {
+                'id': 'plink_inst_001',
+                'short_url': 'https://rzp.io/i/inst001',
+                'status': 'created',
+            },
+        }
+        mock_fetch_link.return_value = {
+            'success': True,
+            'data': {'id': 'plink_inst_001', 'status': 'created'},
+        }
+        mock_cancel_link.return_value = {'success': True}
+
+        create_res = self.acc_client.post(
+            '/api/v1/installments/create/',
+            data=json.dumps({
+                'student_fee_id': str(self.student_fee.id),
+                'start_date': '2026-12-16',
+            }),
+            content_type='application/json',
+        )
+        items = create_res.json()['data']['items']
+        item1_id = items[0]['id']
+
+        online_res = self.stu_client.post(
+            '/api/v1/fees/my-fees/',
+            data=json.dumps({
+                'payment_type': 'installment',
+                'installment_item_id': item1_id,
+                'payment_choice': 'online',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(online_res.status_code, 200, online_res.json())
+        body = online_res.json()
+        self.assertEqual(body['payment_type'], 'installment')
+        self.assertEqual(body['data']['amount'], 10000.0)
+        self.assertEqual(body['data']['installment_item_id'], item1_id)
+        self.assertEqual(body['data']['payment_link_url'], 'https://rzp.io/i/inst001')
+
+        # Verify Razorpay link was created for the installment amount (10000) with installment_item_id in notes
+        mock_create_link.assert_called_once()
+        call_kwargs = mock_create_link.call_args.kwargs
+        self.assertEqual(call_kwargs['amount'], 10000.0)
+        self.assertEqual(call_kwargs['notes']['installment_item_id'], item1_id)
+        self.assertEqual(call_kwargs['notes']['payment_type'], 'installment')
+
+        # Re-requesting link for the same installment while active returns 409
+        dup_link_res = self.stu_client.post(
+            '/api/v1/fees/my-fees/',
+            data=json.dumps({
+                'payment_type': 'installment',
+                'installment_item_id': item1_id,
+                'payment_choice': 'online',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(dup_link_res.status_code, 409)
+
+
+class AdmissionReceiptWhatsAppPaymentTypeTests(TestCase):
+    """Verify Payment Type is included in admission fee receipt WhatsApp messages."""
+
+    def _make_admission(self, payment_type='token'):
+        return Admission.objects.create(
+            first_name='Tulsi',
+            surname='Kerai',
+            father_name='Father',
+            mother_name='Mother',
+            dob=date(2002, 5, 10),
+            email=f'tulsi_{payment_type}@example.com',
+            phone_student='9876543210',
+            phone_father='9876543211',
+            street='123 Main St',
+            city='Ahmedabad',
+            state='Gujarat',
+            pincode='380001',
+            country='India',
+            course='cs_executive',
+            group_module='all',
+            batch_attempt='june',
+            attempt_year=2027,
+            location='Ahmedabad',
+            qualification='12TH',
+            reference='self',
+            consent=True,
+            tenth_medium='CBSE',
+            tenth_school='School',
+            tenth_percentage=Decimal('85.00'),
+            tenth_percentile=Decimal('90.00'),
+            twelfth_medium='CBSE',
+            twelfth_school='School',
+            twelfth_percentage=Decimal('84.00'),
+            twelfth_percentile=Decimal('88.00'),
+            payment_type=payment_type,
+            payment_choice='online',
+            payment_amount=Decimal('10000.00') if payment_type == 'token' else Decimal('40000.00'),
+        )
+
+    def test_resolve_payment_type_display_variants(self):
+        from fees.pdf_services import resolve_payment_type_display
+
+        adm_token = self._make_admission('token')
+        adm_full = self._make_admission('full_payment')
+        adm_finance = self._make_admission('finance')
+
+        self.assertEqual(resolve_payment_type_display(admission=adm_token), 'Token Payment')
+        self.assertEqual(resolve_payment_type_display(admission=adm_full), 'Full Payment')
+        self.assertEqual(resolve_payment_type_display(admission=adm_finance), 'Installment/Finance')
+
+    def test_send_payment_receipt_includes_payment_type_for_admission_payment(self):
+        from io import BytesIO
+        from fees.services import send_payment_receipt
+
+        for raw_pt, expected_label in [
+            ('token', 'Token Payment'),
+            ('full_payment', 'Full Payment'),
+            ('finance', 'Installment/Finance'),
+        ]:
+            with self.subTest(payment_type=raw_pt):
+                adm = self._make_admission(raw_pt)
+                payment = Payment.objects.create(
+                    admission=adm,
+                    amount=Decimal('10000.00') if raw_pt == 'token' else Decimal('40000.00'),
+                    payment_mode='online',
+                    transaction_ref='pay_UAjSKyQNNuKG07',
+                    status='verified',
+                    payment_date=date(2026, 12, 17),
+                )
+                with patch('fees.pdf_services.generate_payment_receipt_pdf', return_value=(BytesIO(b'%PDF-1.4 test'), 'reportlab')), \
+                     patch('core.sender.send_email'), \
+                     patch('django.db.models.fields.files.FieldFile.save', lambda self_ff, name, content, save=True: setattr(self_ff, 'name', name)), \
+                     patch('django.db.models.fields.files.FieldFile.url', new_callable=lambda: property(lambda self_ff: f'https://example.com/{self_ff.name}')), \
+                     patch('chat.notifications.send_whatsapp_with_fallback') as mock_wa:
+                    send_payment_receipt(payment, force_regenerate=True, resend_notifications=True)
+
+                self.assertGreaterEqual(mock_wa.call_count, 1)
+                kwargs = mock_wa.call_args.kwargs
+                self.assertEqual(kwargs['template_name'], 'admission_payment_receipt')
+                body_comp = next(c for c in kwargs['components'] if c['type'] == 'body')
+                params = [p['text'] for p in body_comp['parameters']]
+                self.assertEqual(len(params), 7)
+                self.assertEqual(params[3], 'Online')
+                self.assertEqual(params[4], expected_label)
+                self.assertEqual(params[5], 'pay_UAjSKyQNNuKG07')
+                self.assertEqual(params[6], adm.admission_code or f'IIPS-{adm.id:06d}')
+                self.assertIn(f'Payment Mode: Online\nPayment Type: {expected_label}\n', kwargs['fallback_body'])
+
+    def test_send_payment_receipt_non_admission_includes_payment_type_and_mode(self):
+        from io import BytesIO
+        from fees.services import send_payment_receipt
+        from students.models import Student
+
+        adm = self._make_admission('token')
+        user = User.objects.create_user(
+            username='stu_wa_nonadm',
+            email='stu_wa_nonadm@example.com',
+            password='pass',
+            role='student',
+        )
+        student = Student.objects.create(
+            admission=adm,
+            user=user,
+            first_name='Regular',
+            surname='Student',
+            father_name='Father',
+            mother_name='Mother',
+            dob=date(2001, 5, 10),
+            email='stu_wa_nonadm@example.com',
+            phone_student='9876500001',
+            phone_father='9876500002',
+            street='123 Main St',
+            city='Ahmedabad',
+            state='Gujarat',
+            pincode='380001',
+            course='cs_executive',
+            group_module='all',
+            batch_attempt='june',
+            qualification='12th',
+            location='Ahmedabad',
+        )
+        payment = Payment.objects.create(
+            student=student,
+            amount=Decimal('30000.00'),
+            payment_mode='online',
+            transaction_ref='TXN-REG-01',
+            status='verified',
+            payment_date=date(2026, 12, 17),
+            note='Remaining fee payment after token',
+        )
+        with patch('fees.pdf_services.generate_payment_receipt_pdf', return_value=(BytesIO(b'%PDF-1.4 test'), 'reportlab')), \
+             patch('core.sender.send_email'), \
+             patch('django.db.models.fields.files.FieldFile.save', lambda self_ff, name, content, save=True: setattr(self_ff, 'name', name)), \
+             patch('django.db.models.fields.files.FieldFile.url', new_callable=lambda: property(lambda self_ff: f'https://example.com/{self_ff.name}')), \
+             patch('chat.notifications.send_whatsapp_with_fallback') as mock_wa:
+            send_payment_receipt(payment, force_regenerate=True, resend_notifications=True)
+
+        self.assertGreaterEqual(mock_wa.call_count, 1)
+        kwargs = mock_wa.call_args.kwargs
+        self.assertEqual(kwargs['template_name'], 'payment_reciept_')
+        body_comp = next(c for c in kwargs['components'] if c['type'] == 'body')
+        params = [p['text'] for p in body_comp['parameters']]
+        self.assertEqual(len(params), 6)
+        self.assertEqual(params[3], 'Online')
+        self.assertEqual(params[4], 'Remaining Fee')
+        self.assertEqual(params[5], 'TXN-REG-01')
+        self.assertIn('Payment Mode: Online\nPayment Type: Remaining Fee\nTransaction Ref: TXN-REG-01', kwargs['fallback_body'])
+
+    def test_razorpay_send_admission_payment_notification_includes_payment_type(self):
+        from io import BytesIO
+        from fees.razorpay_service import send_admission_payment_notification
+
+        adm = self._make_admission('token')
+        with patch('fees.pdf_services._reportlab_receipt_pdf', return_value=BytesIO(b'%PDF-1.4 test')), \
+             patch('core.sender.send_email'), \
+             patch('django.core.files.storage.default_storage.save', return_value='receipts/admissions/test.pdf'), \
+             patch('django.core.files.storage.default_storage.url', return_value='https://example.com/test.pdf'), \
+             patch('chat.notifications.send_whatsapp_with_fallback') as mock_wa:
+            send_admission_payment_notification(adm, 10000.0, 'pay_UAjSKyQNNuKG07', is_partial=True)
+
+        self.assertGreaterEqual(mock_wa.call_count, 1)
+        kwargs = mock_wa.call_args.kwargs
+        self.assertEqual(kwargs['template_name'], 'admission_payment_receipt')
+        body_comp = next(c for c in kwargs['components'] if c['type'] == 'body')
+        params = [p['text'] for p in body_comp['parameters']]
+        self.assertEqual(len(params), 7)
+        self.assertEqual(params[3], 'Razorpay (Online)')
+        self.assertEqual(params[4], 'Token Payment')
+        self.assertEqual(params[5], 'pay_UAjSKyQNNuKG07')
+        self.assertEqual(params[6], adm.admission_code or f'IIPS-{adm.id:06d}')
+        self.assertIn('Payment Mode  : Razorpay (Online)\nPayment Type  : Token Payment\n', kwargs['fallback_body'])
+
+
+
+
 
 
 

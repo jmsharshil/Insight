@@ -604,14 +604,6 @@ class ChequePaymentFlowTest(TestCase):
             payment_date=date(2026, 12, 1),
         )
 
-        # Front Desk is NOT allowed to handle cheque payments
-        res_fd = self.fd_client.post(
-            f'/api/v1/payments/{payment.id}/verify/',
-            data={'status': 'collected'},
-            content_type='application/json',
-        )
-        self.assertEqual(res_fd.status_code, 403)
-
         # Cannot jump directly from approval_pending to deposited
         res_skip = self.acc_client.post(
             f'/api/v1/payments/{payment.id}/verify/',
@@ -620,16 +612,33 @@ class ChequePaymentFlowTest(TestCase):
         )
         self.assertEqual(res_skip.status_code, 400)
 
-        # Step 1: Accountant marks cheque as collected
-        res_col = self.acc_client.post(
+        # Front Desk CANNOT deposit, credit, bounce, or reject a cheque
+        for blocked_status in ('deposited', 'credited', 'bounced', 'rejected'):
+            res_fd_blocked = self.fd_client.post(
+                f'/api/v1/payments/{payment.id}/verify/',
+                data={'status': blocked_status},
+                content_type='application/json',
+            )
+            self.assertEqual(res_fd_blocked.status_code, 403, f'Front Desk should be blocked on {blocked_status}')
+
+        # Step 1: Front Desk CAN mark cheque as collected
+        res_col = self.fd_client.post(
             f'/api/v1/payments/{payment.id}/verify/',
-            data={'status': 'collected', 'note': 'Physical cheque collected'},
+            data={'status': 'collected', 'note': 'Physical cheque collected at front desk'},
             content_type='application/json',
         )
         self.assertEqual(res_col.status_code, 200)
         payment.refresh_from_db()
         self.assertEqual(payment.status, 'collected')
         self.assertIsNotNone(payment.collected_at)
+
+        # Front Desk still CANNOT deposit after collecting
+        res_fd_dep = self.fd_client.post(
+            f'/api/v1/payments/{payment.id}/verify/',
+            data={'status': 'deposited'},
+            content_type='application/json',
+        )
+        self.assertEqual(res_fd_dep.status_code, 403)
 
         # Step 2: Depositing without required fields returns 400 with field errors
         res_dep_invalid = self.acc_client.post(

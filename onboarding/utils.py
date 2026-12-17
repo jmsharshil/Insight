@@ -381,6 +381,7 @@ class AdmissionService:
                 approval_type='admission',
                 record_id=admission.id,
                 is_final=True,
+                action_status='approved',
             )
         except Exception as notif_e:
             logger.error(f"Failed to mark level 2 notification as read: {notif_e}")
@@ -1004,6 +1005,7 @@ def sync_admission_payment(admission, request=None, force=False, new_payment=Fal
                 branch=admission.branch if getattr(admission, 'branch', None) else None,
                 metadata={'admission_id': str(admission.id), 'step': 'level_1_approval'},
                 notification_type='admission',
+                action_required=True,
             )
         except Exception as exc:
             logger.error(f"Failed to dispatch Level 1 system notification for admission {admission.id}: {exc}")

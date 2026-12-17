@@ -133,6 +133,20 @@ if not CONNECTION_STRING:
             'NAME': BASE_DIR / 'db.sqlite3',
         }
     }
+#     DATABASES = {
+#     "default": {
+#         "ENGINE": "django.db.backends.postgresql",
+#         "NAME": "insightsinstitute-database",
+#         "USER": "jkcknlzowa",
+#         "PASSWORD": "nP$yT8Lvwr5bmr1T",
+#         "HOST": "insightsinstitute-server.postgres.database.azure.com",
+#         "PORT": "5432",
+#         "OPTIONS": {
+#             "sslmode": "require",
+#         },
+#     }
+# }
+    
 else:
     conn_str_params = {pair.split('=')[0]: pair.split('=')[1] for pair in CONNECTION_STRING.split(' ')}
     DATABASES = {

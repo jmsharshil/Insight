@@ -247,7 +247,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    A["Student Uploads Cheque Proof<br/>status: approval_pending"] -->|"Accountant / Super Admin<br/>status: collected"| B["Cheque Collected<br/>status: collected"]
+    A["Student Uploads Cheque Proof<br/>status: approval_pending"] -->|"Front Desk / Accountant / Super Admin<br/>status: collected"| B["Cheque Collected<br/>status: collected"]
     B -->|"Accountant / Super Admin<br/>status: deposited + Deposit Details"| C["Cheque Deposited<br/>status: deposited"]
     C -->|"Accountant / Super Admin<br/>status: credited"| D["Cheque Credited<br/>status: credited<br/>(+BankAccount.credited_amount,<br/>-BankAccount.remaining_capacity,<br/>Enrolls Student, Sends Receipt)"]
     C -->|"Accountant / Super Admin<br/>status: bounced"| E["Cheque Bounced<br/>status: bounced<br/>(No Bank Update, No Enrollment,<br/>Sends Bounce Email)"]
@@ -259,7 +259,7 @@ flowchart LR
 
 | Role | `collected` | `deposited` | `credited` | `bounced` | `rejected` *(before deposit)* |
 |---|---|---|---|---|---|
-| `front_desk` | **No (`403`)** | **No (`403`)** | **No (`403`)** | **No (`403`)** | **No (`403`)** |
+| `front_desk` | **Yes** | **No (`403`)** | **No (`403`)** | **No (`403`)** | **No (`403`)** |
 | `accountant` | Yes | Yes | Yes | Yes | Yes |
 | `super_admin` | Yes | Yes | Yes | Yes | Yes |
 
@@ -464,7 +464,7 @@ Each `BankAccount` tracks three amount fields:
 | `cash` | `approval_pending` | **Received**, **Reject** | **Received**, **Reject** | **Approve**, **Received**, **Reject** |
 | `cash` | `received` | *(Waiting for Super Admin)* | *(Waiting for Super Admin)* | **Approve**, **Reject** |
 | `cash` | `approved` / `rejected` | *(Final — no actions)* | *(Final — no actions)* | *(Final — no actions)* |
-| `cheque` | `approval_pending` | *(None)* | **Collected**, **Reject** | **Collected**, **Reject** |
+| `cheque` | `approval_pending` | **Collected** | **Collected**, **Reject** | **Collected**, **Reject** |
 | `cheque` | `collected` | *(None)* | **Deposited** *(opens deposit form)*, **Reject** | **Deposited** *(opens deposit form)*, **Reject** |
 | `cheque` | `deposited` | *(None)* | **Credited**, **Bounced** | **Credited**, **Bounced** |
 | `cheque` | `credited` / `bounced` / `rejected` | *(Final — no actions)* | *(Final — no actions)* | *(Final — no actions)* |

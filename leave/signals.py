@@ -121,9 +121,15 @@ def sync_leave_balances_on_policy_save(sender, instance, created, **kwargs):
 def fix_attendance_on_holiday_save(sender, instance, created, **kwargs):
     """
     Fired after every PublicHoliday save (creation or update).
-    Corrects any existing attendance records on the holiday date that were
-    previously marked as 'absent' to 'public_holiday'.
+    Re-evaluates sandwich leaves around the holiday date and corrects any
+    existing attendance records on the holiday date that were previously
+    marked as 'absent' to 'public_holiday'.
     """
+    try:
+        from .utils import sync_sandwich_leaves_for_holiday
+        sync_sandwich_leaves_for_holiday(instance)
+    except Exception as sw_err:
+        logger.error(f"[LEAVE SIGNAL] Failed syncing sandwich leaves for holiday {instance.id}: {sw_err}")
     try:
         from attendance.utils import fix_attendance_for_holiday
         fix_attendance_for_holiday(instance)
@@ -134,7 +140,12 @@ def fix_attendance_on_holiday_save(sender, instance, created, **kwargs):
 
 @receiver(post_delete, sender='leave.PublicHoliday')
 def sync_payslips_on_holiday_delete(sender, instance, **kwargs):
-    """Update payslips when a public holiday is removed."""
+    """Re-evaluate sandwich leaves and update payslips when a public holiday is removed."""
+    try:
+        from .utils import sync_sandwich_leaves_for_holiday
+        sync_sandwich_leaves_for_holiday(instance)
+    except Exception as sw_err:
+        logger.error(f"[LEAVE SIGNAL] Error syncing sandwich leaves on holiday delete: {sw_err}")
     try:
         from payroll.utils import sync_payslips_for_attendance_change
         sync_payslips_for_attendance_change(
@@ -150,21 +161,32 @@ def sync_payslips_on_holiday_delete(sender, instance, **kwargs):
 @receiver(post_save, sender='leave.LeaveApplication')
 @receiver(post_delete, sender='leave.LeaveApplication')
 def sync_payslip_on_leave_application_change(sender, instance, **kwargs):
-    """Update payslips when employee leave application is approved, changed, or deleted."""
+    """Sync sandwich leave state, LeaveBalance, and payslips when employee leave application changes or is deleted."""
     try:
+        from datetime import date as dt_date
+        from .utils import sync_user_sandwich_leaves, _refund_leave_balance_for_app
         from payroll.utils import sync_payslips_for_attendance_change
         user = getattr(instance, 'applied_by', None)
+        branch = getattr(instance, 'branch', None) or getattr(user, 'branch', None)
+
+        # If an approved leave was deleted, refund its previously deducted balance first
+        if kwargs.get('signal') is post_delete and getattr(instance, 'balance_deducted_days', 0):
+            _refund_leave_balance_for_app(instance)
+
+        affected_months = set()
+        if user is not None and not getattr(instance, 'is_auto_generated', False):
+            affected_months = sync_user_sandwich_leaves(user, branch=branch)
+
         if instance.from_date:
+            affected_months.add((instance.from_date.year, instance.from_date.month))
+        if instance.to_date:
+            affected_months.add((instance.to_date.year, instance.to_date.month))
+
+        for y, m in sorted(affected_months):
             sync_payslips_for_attendance_change(
                 user=user,
-                target_date=instance.from_date,
-                branch=getattr(user, 'branch', None)
-            )
-        if instance.to_date and (instance.from_date is None or instance.to_date.month != instance.from_date.month or instance.to_date.year != instance.from_date.year):
-            sync_payslips_for_attendance_change(
-                user=user,
-                target_date=instance.to_date,
-                branch=getattr(user, 'branch', None)
+                target_date=dt_date(y, m, 1),
+                branch=branch,
             )
     except Exception as e:
         logger.error(f"[LEAVE SIGNAL] Error syncing payslip on leave application change: {e}")

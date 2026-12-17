@@ -8,7 +8,7 @@ logger = logging.getLogger(__name__)
 
 # ── Stub notification helper ──────────────────────────────────────────────────
 
-def notify(recipient_user_id, title, body, metadata=None, email_template=None, email_context=None, email_subject=None):
+def notify(recipient_user_id, title, body, metadata=None, email_template=None, email_context=None, email_subject=None, action_required=None):
     from chat.notifications import send_system_notification
     if recipient_user_id:
         meta = dict(metadata or {})
@@ -21,37 +21,553 @@ def notify(recipient_user_id, title, body, metadata=None, email_template=None, e
             email_template=email_template,
             email_context=email_context,
             email_subject=email_subject,
+            action_required=action_required,
         )
-def calculate_leave_days(from_date, to_date, is_half_day=False,
-                         sandwich_rule=False, branch=None, user_role=None):
+def get_public_holiday_dates_in_range(start_date, end_date, user=None, branch=None):
     """
-    FRD §4.9.3 — Sandwich Leave + role rules (Sunday=1.5 for select roles, regular=1.0).
+    Return the set of PublicHoliday dates in [start_date, end_date] applicable
+    to the given user / branch / organization.
+    Matches branch-specific holidays, org-wide holidays (branch is NULL),
+    and global holidays (branch is NULL and organization is NULL).
+    """
+    if not start_date or not end_date or start_date > end_date:
+        return set()
+    try:
+        from django.db.models import Q
+        from .models import PublicHoliday
+
+        resolved_branch = branch
+        if resolved_branch is None and user is not None:
+            resolved_branch = getattr(user, 'branch', None)
+            if resolved_branch is None:
+                fac_profile = getattr(user, 'faculty_profile', None)
+                if fac_profile is not None:
+                    resolved_branch = getattr(fac_profile, 'branch', None)
+
+        resolved_org = (
+            getattr(resolved_branch, 'organization', None)
+            or getattr(user, 'organization', None)
+        )
+
+        scope_q = Q(branch__isnull=True, organization__isnull=True)
+        if resolved_branch is not None:
+            scope_q |= Q(branch=resolved_branch)
+        if resolved_org is not None:
+            scope_q |= Q(branch__isnull=True, organization=resolved_org)
+
+        return set(
+            PublicHoliday.objects.filter(
+                date__gte=start_date,
+                date__lte=end_date,
+            )
+            .filter(scope_q)
+            .values_list('date', flat=True)
+        )
+    except Exception as e:
+        logger.error(f"Error fetching public holidays for {start_date}..{end_date}: {e}")
+        return set()
+
+
+def is_sandwich_off_day(target_date, public_holiday_dates=None, user=None):
+    """
+    Return True if `target_date` is a non-working off day for `user`:
+    - A declared PublicHoliday in `public_holiday_dates`, OR
+    - User's scheduled weekly off day via `user.is_day_off(target_date)` (defaults to Sunday).
+    """
+    if public_holiday_dates and target_date in public_holiday_dates:
+        return True
+    if user is not None and hasattr(user, 'is_day_off'):
+        try:
+            return bool(user.is_day_off(target_date))
+        except Exception:
+            pass
+    return target_date.weekday() == 6
+
+
+def evaluate_sandwich_for_leaves(leaves, user=None, branch=None, public_holiday_dates=None):
+    """
+    Evaluate sandwich leave across a set of employee LeaveApplications (both
+    single spanning leaves like Sat–Mon and separate leaves like Sat + Mon).
+
+    Rules:
+    - Ignores auto-generated leaves (e.g. late-entry penalty half-days).
+    - Same leave type ONLY: mixed leave types (e.g. Paid on Sat + Casual on Mon)
+      are NOT considered a sandwich leave.
+    - Whenever two working leave dates of the SAME leave_type have 1 or more
+      intervening calendar dates and ALL intervening dates are off days
+      (Sunday, user weekly off, or PublicHoliday):
+        * All intervening off days are counted as sandwiched off days for that leave_type.
+        * Every leave covering the working day before/after or spanning the off-day gap
+          is flagged `is_sandwich = True`.
+    - Returns a dict with:
+        * sandwich_leave_ids: set of leave IDs that are sandwich leaves
+        * sandwiched_off_dates: set of date objects (all intervening off days across all types)
+        * sandwiched_off_dates_by_type: dict {date: leave_type}
+        * unpaid_sandwiched_off_dates: set of date objects (only casual/unpaid/sandwich types -> salary cut)
+        * sandwich_working_dates: dict {date: Decimal(0.5 or 1)} for working days of sandwich leaves
+        * per_leave: dict {leave_id: {'is_sandwich': bool, 'sandwich_days': Decimal,
+                                      'sandwich_dates': [ISO str, ...], 'working_days': Decimal,
+                                      'effective_balance_days': Decimal}}
+        * public_holiday_dates: set of date objects used
+    """
+    candidate_leaves = [
+        l for l in (leaves or [])
+        if l is not None
+        and getattr(l, 'from_date', None) is not None
+        and getattr(l, 'to_date', None) is not None
+        and not getattr(l, 'is_auto_generated', False)
+    ]
+
+    if not candidate_leaves:
+        return {
+            'sandwich_leave_ids': set(),
+            'sandwiched_off_dates': set(),
+            'sandwiched_off_dates_by_type': {},
+            'unpaid_sandwiched_off_dates': set(),
+            'sandwich_working_dates': {},
+            'per_leave': {},
+            'public_holiday_dates': set(public_holiday_dates or ()),
+        }
+
+    min_date = min(l.from_date for l in candidate_leaves)
+    max_date = max(l.to_date for l in candidate_leaves)
+
+    if public_holiday_dates is None:
+        holiday_dates = get_public_holiday_dates_in_range(
+            min_date, max_date, user=user, branch=branch
+        )
+    else:
+        holiday_dates = set(public_holiday_dates)
+
+    # Sort deterministically by (from_date, to_date, id)
+    candidate_leaves.sort(key=lambda l: (l.from_date, l.to_date, str(getattr(l, 'id', ''))))
+
+    per_leave = {}
+    leave_working_dates = {}
+    leaves_by_type = {}
+
+    for l in candidate_leaves:
+        lid = getattr(l, 'id', id(l))
+        ltype = getattr(l, 'leave_type', None) or ''
+        leaves_by_type.setdefault(ltype, []).append(l)
+
+        per_leave[lid] = {
+            'is_sandwich': (ltype == 'sandwich'),
+            'sandwich_days': Decimal('0'),
+            'sandwich_dates': set(),
+            'working_days': Decimal('0'),
+            'effective_balance_days': Decimal('0'),
+        }
+        w_dates = []
+        curr = l.from_date
+        while curr <= l.to_date:
+            if not is_sandwich_off_day(curr, holiday_dates, user=user):
+                w_dates.append(curr)
+            curr += timedelta(days=1)
+        leave_working_dates[lid] = w_dates
+        if getattr(l, 'is_half_day', False):
+            per_leave[lid]['working_days'] = Decimal('0.5') if w_dates else Decimal('0')
+        else:
+            per_leave[lid]['working_days'] = Decimal(len(w_dates))
+
+    sandwiched_off_dates = set()
+    sandwiched_off_dates_by_type = {}
+    unpaid_sandwiched_off_dates = set()
+    UNPAID_LEAVE_TYPES = {'casual', 'unpaid', 'sandwich'}
+
+    # Evaluate bridges strictly within each leave_type group (mixed types are NOT sandwich)
+    for ltype, group_leaves in leaves_by_type.items():
+        working_date_to_leaves = {}
+        for l in group_leaves:
+            lid = getattr(l, 'id', id(l))
+            for w_dt in leave_working_dates[lid]:
+                working_date_to_leaves.setdefault(w_dt, []).append(l)
+
+        sorted_working_dates = sorted(working_date_to_leaves.keys())
+
+        for i in range(len(sorted_working_dates) - 1):
+            d_prev = sorted_working_dates[i]
+            d_next = sorted_working_dates[i + 1]
+            gap_len = (d_next - d_prev).days - 1
+            if gap_len <= 0:
+                continue
+
+            gap_dates = [d_prev + timedelta(days=k) for k in range(1, gap_len + 1)]
+            if all(is_sandwich_off_day(g, holiday_dates, user=user) for g in gap_dates):
+                sandwiched_off_dates.update(gap_dates)
+                for g in gap_dates:
+                    sandwiched_off_dates_by_type[g] = ltype
+                    if ltype in UNPAID_LEAVE_TYPES:
+                        unpaid_sandwiched_off_dates.add(g)
+
+                gap_start, gap_end = gap_dates[0], gap_dates[-1]
+                left_leaves = working_date_to_leaves[d_prev]
+                right_leaves = working_date_to_leaves[d_next]
+                spanning_leaves = [
+                    l for l in group_leaves
+                    if l.from_date <= gap_start and l.to_date >= gap_end
+                ]
+
+                participating = []
+                seen_ids = set()
+                for l in left_leaves + right_leaves + spanning_leaves:
+                    lid = getattr(l, 'id', id(l))
+                    if lid not in seen_ids:
+                        seen_ids.add(lid)
+                        participating.append(l)
+
+                for l in participating:
+                    lid = getattr(l, 'id', id(l))
+                    per_leave[lid]['is_sandwich'] = True
+                    per_leave[lid]['sandwich_dates'].update(gap_dates)
+
+                # Attribute bridge off-day count once (prefer spanning leave, else closing right-side leave)
+                owner = spanning_leaves[0] if spanning_leaves else right_leaves[0]
+                owner_id = getattr(owner, 'id', id(owner))
+                per_leave[owner_id]['sandwich_days'] += Decimal(gap_len)
+
+    # Also handle explicitly created leave_type == 'sandwich' leaves with internal off-days
+    for l in candidate_leaves:
+        if getattr(l, 'leave_type', None) == 'sandwich':
+            lid = getattr(l, 'id', id(l))
+            per_leave[lid]['is_sandwich'] = True
+            curr = l.from_date
+            extra_offs = []
+            while curr <= l.to_date:
+                if is_sandwich_off_day(curr, holiday_dates, user=user) and curr not in sandwiched_off_dates:
+                    sandwiched_off_dates.add(curr)
+                    sandwiched_off_dates_by_type[curr] = 'sandwich'
+                    unpaid_sandwiched_off_dates.add(curr)
+                    extra_offs.append(curr)
+                curr += timedelta(days=1)
+            if extra_offs:
+                per_leave[lid]['sandwich_dates'].update(extra_offs)
+                per_leave[lid]['sandwich_days'] += Decimal(len(extra_offs))
+
+    sandwich_leave_ids = {lid for lid, info in per_leave.items() if info['is_sandwich']}
+    sandwich_working_dates = {}
+    for l in candidate_leaves:
+        lid = getattr(l, 'id', id(l))
+        per_leave[lid]['effective_balance_days'] = (
+            per_leave[lid]['working_days'] + per_leave[lid]['sandwich_days']
+        )
+        if lid not in sandwich_leave_ids:
+            continue
+        weight = Decimal('0.5') if getattr(l, 'is_half_day', False) else Decimal('1')
+        for w_dt in leave_working_dates[lid]:
+            prev_w = sandwich_working_dates.get(w_dt, Decimal('0'))
+            sandwich_working_dates[w_dt] = max(prev_w, weight)
+
+    for lid, info in per_leave.items():
+        info['sandwich_dates'] = sorted(d.isoformat() for d in info['sandwich_dates'])
+
+    return {
+        'sandwich_leave_ids': sandwich_leave_ids,
+        'sandwiched_off_dates': sandwiched_off_dates,
+        'sandwiched_off_dates_by_type': sandwiched_off_dates_by_type,
+        'unpaid_sandwiched_off_dates': unpaid_sandwiched_off_dates,
+        'sandwich_working_dates': sandwich_working_dates,
+        'per_leave': per_leave,
+        'public_holiday_dates': holiday_dates,
+    }
+
+
+def _refund_leave_balance_for_app(app):
+    """Refund previously deducted LeaveBalance days for an application (e.g. on deletion)."""
+    deducted = getattr(app, 'balance_deducted_days', Decimal('0')) or Decimal('0')
+    if deducted <= 0:
+        return Decimal('0')
+    from .models import LeaveBalance
+    balance = LeaveBalance.objects.filter(
+        user=app.applied_by,
+        leave_type=app.leave_type,
+        year=app.from_date.year,
+    ).first()
+    if balance:
+        balance.used_days = max(Decimal('0'), balance.used_days - deducted)
+        balance.save(update_fields=['used_days'])
+    return Decimal('0')
+
+
+def _sync_leave_balance_for_app(app, target_days):
+    """
+    Synchronize LeaveBalance.used_days for an approved leave application so that
+    total deducted days equals `target_days` (working days + owned sandwich off-days).
+    Idempotent: applies only `delta = target_days - app.balance_deducted_days`.
+    Returns the new `balance_deducted_days` value.
+    """
+    target_days = Decimal(str(target_days or 0))
+    prev_deducted = Decimal(str(getattr(app, 'balance_deducted_days', 0) or 0))
+    if app.leave_type in ('unpaid',):
+        return Decimal('0')
+
+    from .models import LeaveBalance
+    balance = LeaveBalance.objects.filter(
+        user=app.applied_by,
+        leave_type=app.leave_type,
+        year=app.from_date.year,
+    ).first()
+    if not balance:
+        return Decimal('0')
+
+    delta = target_days - prev_deducted
+    if delta != Decimal('0'):
+        balance.used_days = max(Decimal('0'), balance.used_days + delta)
+        balance.save(update_fields=['used_days'])
+    return target_days
+
+
+def _deduct_leave_balance_for_app(app, days_to_deduct):
+    """Deduct LeaveBalance days for an approved leave and return actual days deducted."""
+    return _sync_leave_balance_for_app(app, days_to_deduct)
+
+
+def sync_user_sandwich_leaves(user, branch=None):
+    """
+    Re-evaluate and persist sandwich leave flags (`is_sandwich`, `sandwich_days`,
+    `sandwich_dates`, `total_days`, and `balance_deducted_days`) for all active leaves of `user`.
+
+    Rules:
+    - Same leave_type only (mixed leave types are not considered sandwich leave).
+    - Approved leaves are evaluated ONLY against other approved leaves of the same type.
+    - LeaveBalance is deducted for ALL leave types (paid, sick, casual) including
+      sandwiched off days (e.g. 3 days for Sat + Sun + Mon), idempotently via
+      `balance_deducted_days`.
+    - Pending leaves are evaluated against (approved + pending) leaves of the same type
+      so the applicant and approver immediately see sandwich status before approval.
+    - Rejected/cancelled leaves are reset to `is_sandwich=False`.
+
+    Uses QuerySet.update() to avoid triggering recursive post_save signals.
+    Returns a set of affected (year, month) tuples whose approved sandwich state changed.
+    """
+    if user is None:
+        return set()
+
+    from .models import LeaveApplication
+
+    resolved_branch = branch or getattr(user, 'branch', None)
+    if resolved_branch is None:
+        fac_profile = getattr(user, 'faculty_profile', None)
+        if fac_profile is not None:
+            resolved_branch = getattr(fac_profile, 'branch', None)
+
+    all_non_auto = list(
+        LeaveApplication.objects.filter(
+            applied_by=user,
+            is_auto_generated=False,
+        ).order_by('from_date', 'created_at')
+    )
+
+    approved_leaves = [l for l in all_non_auto if l.status == 'approved']
+    pending_leaves = [l for l in all_non_auto if l.status == 'approval_pending']
+    inactive_leaves = [l for l in all_non_auto if l.status in ('rejected', 'cancelled')]
+
+    approved_eval = evaluate_sandwich_for_leaves(
+        approved_leaves, user=user, branch=resolved_branch
+    )
+    active_eval = evaluate_sandwich_for_leaves(
+        approved_leaves + pending_leaves, user=user, branch=resolved_branch
+    )
+
+    affected_months = set()
+
+    # 1. Sync approved leaves against approved_eval (including exact balance sync)
+    for l in approved_leaves:
+        info = approved_eval['per_leave'].get(l.id, {
+            'is_sandwich': False,
+            'sandwich_days': Decimal('0'),
+            'sandwich_dates': [],
+            'working_days': l.total_days,
+            'effective_balance_days': l.total_days,
+        })
+        new_is_sw = bool(info['is_sandwich'])
+        new_sw_days = info['sandwich_days']
+        new_sw_dates = info['sandwich_dates']
+
+        # For a single spanning leave, total_days includes its internal sandwiched off-days
+        internal_sw_count = sum(
+            1 for iso_d in new_sw_dates
+            if l.from_date.isoformat() < iso_d < l.to_date.isoformat()
+        )
+        new_total_days = info['working_days'] + Decimal(internal_sw_count)
+        if l.is_half_day:
+            new_total_days = Decimal('0.5')
+        elif new_total_days <= 0:
+            new_total_days = l.total_days
+
+        # Target leave balance deduction = working days + owned sandwich off-days
+        target_bal_days = info.get('effective_balance_days', new_total_days)
+        if l.is_half_day and new_sw_days == Decimal('0'):
+            target_bal_days = Decimal('0.5')
+        elif target_bal_days <= 0:
+            target_bal_days = new_total_days
+
+        new_bal_deducted = _sync_leave_balance_for_app(l, target_bal_days)
+
+        changed = (
+            l.is_sandwich != new_is_sw
+            or l.sandwich_days != new_sw_days
+            or (l.sandwich_dates or []) != new_sw_dates
+            or l.total_days != new_total_days
+            or l.balance_deducted_days != new_bal_deducted
+        )
+        if changed:
+            LeaveApplication.objects.filter(id=l.id).update(
+                is_sandwich=new_is_sw,
+                sandwich_days=new_sw_days,
+                sandwich_dates=new_sw_dates,
+                total_days=new_total_days,
+                balance_deducted_days=new_bal_deducted,
+            )
+            affected_months.add((l.from_date.year, l.from_date.month))
+            affected_months.add((l.to_date.year, l.to_date.month))
+            for iso_d in set(new_sw_dates) | set(l.sandwich_dates or []):
+                try:
+                    parts = iso_d.split('-')
+                    affected_months.add((int(parts[0]), int(parts[1])))
+                except Exception:
+                    pass
+
+    # 2. Sync pending leaves against active_eval (approved + pending)
+    for l in pending_leaves:
+        info = active_eval['per_leave'].get(l.id, {
+            'is_sandwich': False,
+            'sandwich_days': Decimal('0'),
+            'sandwich_dates': [],
+            'working_days': l.total_days,
+        })
+        new_is_sw = bool(info['is_sandwich'])
+        new_sw_days = info['sandwich_days']
+        new_sw_dates = info['sandwich_dates']
+
+        internal_sw_count = sum(
+            1 for iso_d in new_sw_dates
+            if l.from_date.isoformat() < iso_d < l.to_date.isoformat()
+        )
+        new_total_days = info['working_days'] + Decimal(internal_sw_count)
+        if l.is_half_day:
+            new_total_days = Decimal('0.5')
+        elif new_total_days <= 0:
+            new_total_days = l.total_days
+
+        if (
+            l.is_sandwich != new_is_sw
+            or l.sandwich_days != new_sw_days
+            or (l.sandwich_dates or []) != new_sw_dates
+            or l.total_days != new_total_days
+        ):
+            LeaveApplication.objects.filter(id=l.id).update(
+                is_sandwich=new_is_sw,
+                sandwich_days=new_sw_days,
+                sandwich_dates=new_sw_dates,
+                total_days=new_total_days,
+            )
+
+    # 3. Reset any inactive leaves that still had sandwich flags set
+    stale_inactive_ids = [
+        l.id for l in inactive_leaves
+        if l.is_sandwich or l.sandwich_days != Decimal('0') or bool(l.sandwich_dates)
+    ]
+    if stale_inactive_ids:
+        LeaveApplication.objects.filter(id__in=stale_inactive_ids).update(
+            is_sandwich=False,
+            sandwich_days=Decimal('0'),
+            sandwich_dates=[],
+        )
+
+    return affected_months
+
+
+def sync_sandwich_leaves_for_holiday(holiday):
+    """
+    When a PublicHoliday is added, updated, or deleted, re-evaluate sandwich
+    leaves for any users who have active leaves near `holiday.date`.
+    """
+    if holiday is None or not getattr(holiday, 'date', None):
+        return
+    try:
+        from django.db.models import Q
+        from .models import LeaveApplication
+
+        window_start = holiday.date - timedelta(days=15)
+        window_end = holiday.date + timedelta(days=15)
+        qs = LeaveApplication.objects.filter(
+            status__in=['approved', 'approval_pending'],
+            is_auto_generated=False,
+            from_date__lte=window_end,
+            to_date__gte=window_start,
+        ).select_related('applied_by', 'branch')
+
+        h_branch = getattr(holiday, 'branch', None)
+        h_org = getattr(holiday, 'organization', None)
+        if h_branch is not None:
+            qs = qs.filter(Q(branch=h_branch) | Q(applied_by__branch=h_branch))
+        elif h_org is not None:
+            qs = qs.filter(Q(branch__organization=h_org) | Q(applied_by__organization=h_org))
+
+        seen_users = {}
+        for app in qs:
+            if app.applied_by_id and app.applied_by_id not in seen_users:
+                seen_users[app.applied_by_id] = (app.applied_by, app.branch)
+
+        for _, (u, b) in seen_users.items():
+            sync_user_sandwich_leaves(u, branch=b)
+    except Exception as e:
+        logger.error(f"Error syncing sandwich leaves for holiday {getattr(holiday, 'id', None)}: {e}")
+
+
+def calculate_leave_days(from_date, to_date, is_half_day=False,
+                         sandwich_rule=True, branch=None, user_role=None, user=None):
+    """
+    FRD §4.9.3 — Sandwich Leave + role rules.
     - is_half_day: always 0.5
-    - sandwich_rule=True: count *every* day (weekends + public holidays) as 1.0
+    - sandwich_rule=True (default — always enabled):
+      * Working days in [from_date, to_date] count as 1.0 (or 1.5 on Sunday for
+        SPECIAL_SUNDAY_ROLES when Sunday is a working day for them).
+      * Any Sunday / weekly off / PublicHoliday strictly BETWEEN the first and last
+        working leave date in [from_date, to_date] is sandwiched and counted as 1.0.
+      * Leading/trailing off days outside working dates are not counted in isolation.
     - sandwich_rule=False:
       * Public holidays: skipped
-      * Sunday (weekday=6): 1.5 for branch_manager/admin_senior_executive/
-        admin_executive/front_desk; 0 for others
+      * Sunday (weekday=6): 1.5 for SPECIAL_SUNDAY_ROLES; 0 for others
       * All other days: 1.0
-    - Uses timedelta for date iteration; returns Decimal.
+    - Returns Decimal.
     """
     if is_half_day:
         return Decimal('0.5')
 
-    # Get public holiday dates for this branch in the date range
-    public_holiday_dates = set()
-    if branch:
-        from .models import PublicHoliday
-        from django.db import models
-        holidays = PublicHoliday.objects.filter(
-            models.Q(branch=branch) | models.Q(branch__organization=branch.organization_id),
-            date__gte=from_date,
-            date__lte=to_date,
-        ).values_list('date', flat=True)
-        public_holiday_dates = set(holidays)
+    public_holiday_dates = get_public_holiday_dates_in_range(
+        from_date, to_date, user=user, branch=branch
+    )
 
     SPECIAL_SUNDAY_ROLES = {'branch_manager', 'admin_senior_executive',
                             'admin_executive', 'front_desk'}
+
+    if sandwich_rule:
+        working_dates = []
+        current = from_date
+        while current <= to_date:
+            if not is_sandwich_off_day(current, public_holiday_dates, user=user):
+                working_dates.append(current)
+            current += timedelta(days=1)
+
+        if not working_dates:
+            return Decimal('0')
+
+        first_w, last_w = working_dates[0], working_dates[-1]
+        days = Decimal('0')
+        current = first_w
+        while current <= last_w:
+            if not is_sandwich_off_day(current, public_holiday_dates, user=user):
+                if current.weekday() == 6 and user_role in SPECIAL_SUNDAY_ROLES:
+                    days += Decimal('1.5')
+                else:
+                    days += Decimal('1')
+            else:
+                # Off day (Sunday / weekly off / public holiday) strictly between working leave dates
+                days += Decimal('1')
+            current += timedelta(days=1)
+        return days
 
     days = Decimal(0)
     current = from_date
@@ -59,17 +575,13 @@ def calculate_leave_days(from_date, to_date, is_half_day=False,
         weekday = current.weekday()
         is_holiday = current in public_holiday_dates
 
-        if is_holiday and not sandwich_rule:
-            # Normal mode: skip public holidays
+        if is_holiday:
             pass
         elif weekday == 6 and user_role in SPECIAL_SUNDAY_ROLES:
-            # Sunday is 1.5 for these roles, always (unless it was a free holiday, handled above)
             days += Decimal('1.5')
-        elif weekday == 6 and not sandwich_rule:
-            # Sunday is free for regular roles in normal mode
+        elif weekday == 6:
             pass
         else:
-            # Regular working day, OR a holiday/weekend that is being sandwiched
             days += Decimal(1)
 
         current += timedelta(days=1)
@@ -500,6 +1012,7 @@ def handle_student_leave_whatsapp_approval(sender_wa_id, payload_str, text_str="
                 user=parent_user,
                 step='parent_approval',
                 exclude_user=getattr(app.student, 'user', None),
+                action_status='approved',
             )
         except Exception as notif_e:
             logger.error("[WA LEAVE APPROVAL] Failed to mark notification as read: %s", notif_e)
@@ -557,6 +1070,7 @@ def handle_student_leave_whatsapp_approval(sender_wa_id, payload_str, text_str="
                     title="Student Leave Ready for Admin Approval",
                     body=f"Parent approval completed via WhatsApp for {student_name}'s {app.leave_type} leave ({app.from_date} to {app.to_date}).",
                     metadata={"student_leave_id": str(app.id), "step": "admin_approval"},
+                    action_required=True,
                 )
         except Exception as admin_err:
             logger.error("[WA LEAVE APPROVAL] Failed notifying admins: %s", admin_err)
@@ -578,6 +1092,7 @@ def handle_student_leave_whatsapp_approval(sender_wa_id, payload_str, text_str="
                 step='parent_approval',
                 is_final=True,
                 exclude_user=getattr(app.student, 'user', None),
+                action_status='rejected',
             )
         except Exception as notif_e:
             logger.error("[WA LEAVE APPROVAL] Failed to mark notification as read: %s", notif_e)
@@ -816,31 +1331,36 @@ def get_approvers_for_step(app, step_role):
 
 def finalize_leave_approval(app, approver, now=None):
     """
-    Deducts leave balance and sends approval notifications (push + WhatsApp) to applicant.
+    Syncs sandwich leave status, deducts leave balance (only for non-sandwich leaves),
+    updates EmployeeAttendanceRecord, and sends approval notifications (push + WhatsApp) to applicant.
     """
-    from .models import LeaveBalance
+    from .models import LeaveApplication
     from chat.notifications import send_whatsapp_with_fallback
     now = now or timezone.now()
 
-    balance = LeaveBalance.objects.filter(
-        user=app.applied_by, leave_type=app.leave_type, year=app.from_date.year,
-    ).first()
-    if balance:
-        balance.used_days += app.total_days
-        balance.save(update_fields=['used_days'])
+    # Sync sandwich leaves & exact LeaveBalance deduction across all approved leaves
+    affected_months = sync_user_sandwich_leaves(app.applied_by, branch=app.branch)
+    app.refresh_from_db()
 
     # Update or create EmployeeAttendanceRecord with approved leave type (matches web API approval)
     try:
         from attendance.models import EmployeeAttendanceRecord
         from attendance.utils import get_leave_type_status
-        leave_status = get_leave_type_status(app.leave_type)
+        leave_status = 'sandwich_leave' if app.is_sandwich else get_leave_type_status(app.leave_type)
+        holiday_dates = get_public_holiday_dates_in_range(
+            app.from_date, app.to_date, user=app.applied_by, branch=app.branch
+        )
         curr_date = app.from_date
         while curr_date <= app.to_date:
+            # Preserve public_holiday / week_off records on intervening off days
+            if is_sandwich_off_day(curr_date, holiday_dates, user=app.applied_by):
+                curr_date += timedelta(days=1)
+                continue
             existing_rec = EmployeeAttendanceRecord.objects.filter(
                 user=app.applied_by, date=curr_date
             ).first()
             if existing_rec:
-                if existing_rec.status in ['absent', 'on_leave']:
+                if existing_rec.status in ['absent', 'on_leave', 'paid_leave', 'sick_leave', 'casual_leave']:
                     existing_rec.status = leave_status
                     existing_rec.save(update_fields=['status'])
             else:
@@ -854,15 +1374,37 @@ def finalize_leave_approval(app, approver, now=None):
     except Exception as att_err:
         logger.error("[WA EMP LEAVE] Failed to update EmployeeAttendanceRecord: %s", att_err)
 
+    # Sync payslips for any additional affected months (e.g. cross-month sandwich)
+    if affected_months:
+        try:
+            from datetime import date as dt_date
+            from payroll.utils import sync_payslips_for_attendance_change
+            for y, m in affected_months:
+                sync_payslips_for_attendance_change(
+                    user=app.applied_by,
+                    target_date=dt_date(y, m, 1),
+                    branch=app.branch or getattr(app.applied_by, 'branch', None),
+                )
+        except Exception as ps_err:
+            logger.error("[LEAVE APPROVE] Failed syncing affected sandwich payslip months: %s", ps_err)
+
+    if app.is_sandwich:
+        if app.leave_type in ('casual', 'unpaid', 'sandwich'):
+            sandwich_note = f" (Sandwich leave: {', '.join(app.sandwich_dates)} included — deducted from leave balance and salary)"
+        else:
+            sandwich_note = f" (Sandwich leave: {', '.join(app.sandwich_dates)} included — deducted from leave balance)"
+    else:
+        sandwich_note = ""
+
     notify(
         str(app.applied_by.id),
         title="Leave Approved",
-        body=f"Your {app.leave_type} leave from {app.from_date} to {app.to_date} has been approved.",
-        metadata={"leave_id": str(app.id), "status": "approved"},
+        body=f"Your {app.leave_type} leave from {app.from_date} to {app.to_date} has been approved.{sandwich_note}",
+        metadata={"leave_id": str(app.id), "status": "approved", "is_sandwich": app.is_sandwich},
         email_template='emails/leave_status_update.html',
         email_context={
             'applicant_name': app.applied_by.name,
-            'leave_type': app.leave_type,
+            'leave_type': 'Sandwich Leave' if app.is_sandwich else app.leave_type,
             'status': 'Approved',
             'reviewer_name': approver.name,
         },
@@ -1142,6 +1684,7 @@ def handle_employee_leave_whatsapp_approval(sender_wa_id, payload_str, text_str=
         app.reviewed_by = approver
         app.reviewed_at = now
         app.save(update_fields=['status', 'rejection_reason', 'reviewed_by', 'reviewed_at'])
+        sync_user_sandwich_leaves(app.applied_by, branch=app.branch)
 
         try:
             from chat.notifications import mark_approval_notification_as_read
@@ -1150,6 +1693,7 @@ def handle_employee_leave_whatsapp_approval(sender_wa_id, payload_str, text_str=
                 record_id=app.id,
                 is_final=True,
                 exclude_user=app.applied_by,
+                action_status='rejected',
             )
         except Exception as notif_e:
             logger.error("[WA EMP LEAVE] Failed to mark notification as read: %s", notif_e)
@@ -1209,6 +1753,7 @@ def handle_employee_leave_whatsapp_approval(sender_wa_id, payload_str, text_str=
                 record_id=app.id,
                 is_final=True,
                 exclude_user=app.applied_by,
+                action_status='approved',
             )
         except Exception as notif_e:
             logger.error("[WA EMP LEAVE] Failed to mark notification as read: %s", notif_e)
@@ -1243,6 +1788,7 @@ def handle_employee_leave_whatsapp_approval(sender_wa_id, payload_str, text_str=
                     user=approver,
                     step=1,
                     exclude_user=app.applied_by,
+                    action_status='approved',
                 )
             except Exception as notif_e:
                 logger.error("[WA EMP LEAVE] Failed to mark notification as read: %s", notif_e)
@@ -1289,6 +1835,7 @@ def handle_employee_leave_whatsapp_approval(sender_wa_id, payload_str, text_str=
                     user=approver,
                     step=1,
                     exclude_user=app.applied_by,
+                    action_status='approved',
                 )
             except Exception as notif_e:
                 logger.error("[WA EMP LEAVE] Failed to mark notification as read: %s", notif_e)
@@ -1323,6 +1870,7 @@ def handle_employee_leave_whatsapp_approval(sender_wa_id, payload_str, text_str=
                     record_id=app.id,
                     is_final=True,
                     exclude_user=app.applied_by,
+                    action_status='approved',
                 )
             except Exception as notif_e:
                 logger.error("[WA EMP LEAVE] Failed to mark notification as read: %s", notif_e)
@@ -1361,6 +1909,7 @@ def handle_employee_leave_whatsapp_approval(sender_wa_id, payload_str, text_str=
                 user=approver,
                 step=1,
                 exclude_user=app.applied_by,
+                action_status='approved',
             )
         except Exception as notif_e:
             logger.error("[WA EMP LEAVE] Failed to mark notification as read: %s", notif_e)
@@ -1383,6 +1932,7 @@ def handle_employee_leave_whatsapp_approval(sender_wa_id, payload_str, text_str=
                     record_id=app.id,
                     is_final=True,
                     exclude_user=app.applied_by,
+                    action_status='approved',
                 )
             except Exception as notif_e:
                 logger.error("[WA EMP LEAVE] Failed to mark notification as read on auto-finalise: %s", notif_e)
@@ -1402,7 +1952,8 @@ def handle_employee_leave_whatsapp_approval(sender_wa_id, payload_str, text_str=
                     'from_date': app.from_date,
                     'to_date': app.to_date,
                     'reason': app.reason,
-                }
+                },
+                action_required=True,
             )
             send_employee_leave_whatsapp_notification(app, bm, approval_step=2)
 

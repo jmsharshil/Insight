@@ -1121,7 +1121,11 @@ class NotificationHistorySerializer(serializers.ModelSerializer):
 
     class Meta:
         model = NotificationHistory
-        fields = ['id', 'title', 'body', 'data', 'notification_type', 'route', 'is_read', 'created_at']
+        fields = [
+            'id', 'title', 'body', 'data', 'notification_type', 'route',
+            'is_read', 'action_required', 'action_status', 'action_taken_at',
+            'created_at',
+        ]
 
     def get_route(self, obj):
         from chat.notifications import resolve_notification_route

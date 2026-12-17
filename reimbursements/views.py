@@ -173,6 +173,7 @@ class ReimbursementListCreateAPIView(APIView):
                     body=notif_body,
                     metadata=notif_meta,
                     notification_type='payroll',
+                    action_required=True,
                 )
                 # WhatsApp: reimbursement_claim_ template with [Approve] & [Reject] buttons
                 try:
@@ -295,6 +296,7 @@ class ReimbursementDetailAPIView(APIView):
                             body=notif_body,
                             metadata=notif_meta,
                             notification_type='payroll',
+                            action_required=True,
                         )
                     except Exception as notif_err:
                         logger.error("[Reimbursement] In-app notify to %s failed: %s", u.id, notif_err)
@@ -342,6 +344,7 @@ class ReimbursementDetailAPIView(APIView):
                 record_id=reimb_id,
                 is_final=True,
                 exclude_user=reimb_user,
+                action_status='cancelled',
             )
         except Exception as notif_e:
             logger.error(f"Failed to mark reimbursement deletion notification as read: {notif_e}")
@@ -397,6 +400,7 @@ class ReimbursementApproveAPIView(APIView):
                     record_id=reimb.id,
                     is_final=True,
                     exclude_user=reimb.user,
+                    action_status='approved',
                 )
             except Exception as notif_e:
                 logger.error(f"Failed to mark reimbursement notification as read: {notif_e}")
@@ -456,6 +460,7 @@ class ReimbursementApproveAPIView(APIView):
                     record_id=reimb.id,
                     step=1,
                     exclude_user=reimb.user,
+                    action_status='approved',
                 )
             except Exception as notif_e:
                 logger.error(f"Failed to mark accountant reimbursement notification as read: {notif_e}")
@@ -501,6 +506,7 @@ class ReimbursementApproveAPIView(APIView):
                             'skip_whatsapp': True,
                         },
                         notification_type='payroll',
+                        action_required=True,
                     )
                     try:
                         send_reimbursement_whatsapp_notification(
@@ -572,6 +578,7 @@ class ReimbursementRejectAPIView(APIView):
                 record_id=reimb.id,
                 is_final=True,
                 exclude_user=reimb.user,
+                action_status='rejected',
             )
         except Exception as notif_e:
             logger.error(f"Failed to mark reimbursement rejection notification as read: {notif_e}")

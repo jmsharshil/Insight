@@ -50,7 +50,8 @@ class SupportQueryViewSet(viewsets.ModelViewSet):
                         "type": "support_query_created",
                         "query_id": str(query.id)
                     },
-                    route="/queries"  # Example route, adjust if there's a specific frontend path
+                    route="/queries",  # Example route, adjust if there's a specific frontend path
+                    action_required=True,
                 )
         except Exception as e:
             logger.error(f"Error sending notifications for Support Query {query.id}: {e}")
@@ -87,6 +88,7 @@ class SupportQueryViewSet(viewsets.ModelViewSet):
                 record_id=query.id,
                 is_final=True,
                 exclude_user=query.user,
+                action_status='completed',
             )
         except Exception as notif_e:
             logger.error(f"Failed to mark support query notifications as read: {notif_e}")
@@ -188,7 +190,8 @@ class SupportQueryViewSet(viewsets.ModelViewSet):
                 title=f"Support Query Forwarded: {query.title}",
                 body=f"A query from {query.user.email} has been forwarded to you.",
                 metadata={"type": "support_query_forwarded", "query_id": str(query.id)},
-                route=f"/queries/{query.id}"
+                route=f"/queries/{query.id}",
+                action_required=True,
             )
         except Exception as e:
             logger.error(f"Error sending forward notification: {e}")

@@ -107,7 +107,7 @@ class ApprovalNotificationReadOnActionTests(TestCase):
             status="approval_pending",
         )
 
-    def _create_leave_notif(self, recipient, leave_app, step=1):
+    def _create_leave_notif(self, recipient, leave_app, step=1, action_required=True):
         return NotificationHistory.objects.create(
             user=recipient,
             title="Leave request pending approval",
@@ -115,6 +115,8 @@ class ApprovalNotificationReadOnActionTests(TestCase):
             data={"leave_id": str(leave_app.id), "approval_step": step, "skip_whatsapp": True},
             notification_type="leave",
             is_read=False,
+            action_required=action_required,
+            action_status="pending" if action_required else "none",
         )
 
     def test_postgresql_exclude_json_values_guards_missing_key(self):
@@ -393,3 +395,166 @@ class ApprovalNotificationReadOnActionTests(TestCase):
             notif.refresh_from_db()
             self.assertEqual(count, 1, f"Failed for {approval_type}")
             self.assertTrue(notif.is_read, f"Notification stayed unread for {approval_type}")
+
+    @patch("chat.notifications.send_system_notification")
+    @patch("chat.notifications.send_whatsapp_with_fallback")
+    def test_action_required_cmo_step1_vs_super_admin_direct_approve(self, _mock_wa, _mock_notif):
+        # 1. CMO approves Step 1 -> removed from CMO's action_required tab ONLY; stays in Super Admin's
+        app1 = self._create_leave(self.sales_user)
+        sa_notif1 = self._create_leave_notif(self.super_admin, app1, step=1, action_required=True)
+        cmo_notif1 = self._create_leave_notif(self.cmo, app1, step=1, action_required=True)
+
+        cmo_client = APIClient()
+        cmo_client.force_authenticate(user=self.cmo)
+        sa_client = APIClient()
+        sa_client.force_authenticate(user=self.super_admin)
+
+        # Before action: both see it in ?action_required=true
+        self.assertEqual(cmo_client.get("/api/auth/notifications/?action_required=true").data["count"], 1)
+        self.assertEqual(sa_client.get("/api/auth/notifications/?action_required=true").data["count"], 1)
+
+        # CMO approves Step 1
+        resp = cmo_client.post(f"/api/v1/leave/{app1.id}/approve/")
+        self.assertEqual(resp.status_code, 200)
+
+        cmo_notif1.refresh_from_db()
+        sa_notif1.refresh_from_db()
+        self.assertFalse(cmo_notif1.action_required)
+        self.assertEqual(cmo_notif1.action_status, "approved")
+        self.assertIsNotNone(cmo_notif1.action_taken_at)
+
+        self.assertTrue(sa_notif1.action_required)
+        self.assertEqual(sa_notif1.action_status, "pending")
+        self.assertIsNone(sa_notif1.action_taken_at)
+
+        # API check: CMO tab empty, Super Admin tab still has 1
+        self.assertEqual(cmo_client.get("/api/auth/notifications/?action_required=true").data["count"], 0)
+        self.assertEqual(sa_client.get("/api/auth/notifications/?action_required=true").data["count"], 1)
+
+        # Super Admin completes final approval -> cleared from Super Admin too
+        resp2 = sa_client.post(f"/api/v1/leave/{app1.id}/approve/")
+        self.assertEqual(resp2.status_code, 200)
+        sa_notif1.refresh_from_db()
+        self.assertFalse(sa_notif1.action_required)
+        self.assertEqual(sa_notif1.action_status, "approved")
+        self.assertEqual(sa_client.get("/api/auth/notifications/?action_required=true").data["count"], 0)
+
+        # 2. Super Admin directly approves (skipping CMO) -> removed from BOTH CMO and Super Admin
+        app2 = self._create_leave(self.sales_user)
+        sa_notif2 = self._create_leave_notif(self.super_admin, app2, step=1, action_required=True)
+        cmo_notif2 = self._create_leave_notif(self.cmo, app2, step=1, action_required=True)
+
+        resp3 = sa_client.post(f"/api/v1/leave/{app2.id}/approve/")
+        self.assertEqual(resp3.status_code, 200)
+
+        sa_notif2.refresh_from_db()
+        cmo_notif2.refresh_from_db()
+        self.assertFalse(sa_notif2.action_required)
+        self.assertEqual(sa_notif2.action_status, "approved")
+        self.assertFalse(cmo_notif2.action_required)
+        self.assertEqual(cmo_notif2.action_status, "approved")
+        self.assertEqual(cmo_client.get("/api/auth/notifications/?action_required=true").data["count"], 0)
+        self.assertEqual(sa_client.get("/api/auth/notifications/?action_required=true").data["count"], 0)
+
+    @patch("chat.notifications.send_system_notification")
+    @patch("chat.notifications.send_whatsapp_with_fallback")
+    def test_reading_notification_keeps_action_required_until_approved_or_rejected(self, _mock_wa, _mock_notif):
+        app = self._create_leave(self.sales_user)
+        sa_notif = self._create_leave_notif(self.super_admin, app, step=1, action_required=True)
+        info_notif = NotificationHistory.objects.create(
+            user=self.super_admin,
+            title="Employee Violation",
+            body="Late entry recorded",
+            data={"type": "employee_violation", "violation_type": "late_entry"},
+            notification_type="attendance",
+            is_read=False,
+            action_required=False,
+            action_status="none",
+        )
+
+        sa_client = APIClient()
+        sa_client.force_authenticate(user=self.super_admin)
+
+        # Marking all notifications as read must NOT clear action_required
+        patch_resp = sa_client.patch("/api/auth/notifications/")
+        self.assertEqual(patch_resp.status_code, 200)
+
+        sa_notif.refresh_from_db()
+        info_notif.refresh_from_db()
+        self.assertTrue(sa_notif.is_read)
+        self.assertTrue(sa_notif.action_required)
+        self.assertEqual(sa_notif.action_status, "pending")
+        self.assertFalse(info_notif.action_required)
+
+        # Action-required tab STILL contains sa_notif and NOT info_notif
+        ar_resp = sa_client.get("/api/auth/notifications/?action_required=true")
+        self.assertEqual(ar_resp.status_code, 200)
+        self.assertEqual(ar_resp.data["count"], 1)
+        self.assertEqual(ar_resp.data["action_required_count"], 1)
+        self.assertEqual(ar_resp.data["data"][0]["id"], str(sa_notif.id))
+
+        # Non-action-required tab contains info_notif
+        non_ar_resp = sa_client.get("/api/auth/notifications/?action_required=false")
+        self.assertEqual(non_ar_resp.status_code, 200)
+        self.assertEqual(non_ar_resp.data["count"], 1)
+        self.assertEqual(non_ar_resp.data["data"][0]["id"], str(info_notif.id))
+
+        # Now Super Admin rejects the leave -> even though sa_notif was already is_read=True,
+        # action_required MUST become False and action_status='rejected'
+        rej_resp = sa_client.post(f"/api/v1/leave/{app.id}/reject/", {"reason": "Busy schedule"})
+        self.assertEqual(rej_resp.status_code, 200)
+
+        sa_notif.refresh_from_db()
+        self.assertFalse(sa_notif.action_required)
+        self.assertEqual(sa_notif.action_status, "rejected")
+        self.assertIsNotNone(sa_notif.action_taken_at)
+
+        # Action-required tab is now empty and action_status=rejected returns it
+        ar_after = sa_client.get("/api/auth/notifications/?action_required=true")
+        self.assertEqual(ar_after.data["count"], 0)
+        self.assertEqual(ar_after.data["action_required_count"], 0)
+
+        rej_filter = sa_client.get("/api/auth/notifications/?action_status=rejected")
+        self.assertEqual(rej_filter.data["count"], 1)
+        self.assertEqual(rej_filter.data["data"][0]["id"], str(sa_notif.id))
+
+    def test_send_fcm_notification_sets_action_required_and_status(self):
+        from chat.notifications import send_fcm_notification
+
+        send_fcm_notification(
+            token="",
+            title="New Reimbursement Claim",
+            body="Claim submitted",
+            data={"reimbursement_id": "123", "type": "reimbursement_claim"},
+            user_id=str(self.super_admin.id),
+            notification_type="payroll",
+            action_required=True,
+        )
+        send_fcm_notification(
+            token="",
+            title="Sales Event Updated",
+            body="Event updated",
+            data={"type": "sales_event_updated"},
+            user_id=str(self.super_admin.id),
+            notification_type="sales",
+        )
+
+        reimb_n = NotificationHistory.objects.get(user=self.super_admin, title="New Reimbursement Claim")
+        event_n = NotificationHistory.objects.get(user=self.super_admin, title="Sales Event Updated")
+
+        self.assertTrue(reimb_n.action_required)
+        self.assertEqual(reimb_n.action_status, "pending")
+        self.assertFalse(event_n.action_required)
+        self.assertEqual(event_n.action_status, "none")
+
+        # Mark reimbursement rejected -> clears action_required and sets action_status='rejected'
+        mark_approval_notification_as_read(
+            approval_type="reimbursement",
+            record_id="123",
+            is_final=True,
+            action_status="rejected",
+        )
+        reimb_n.refresh_from_db()
+        self.assertFalse(reimb_n.action_required)
+        self.assertEqual(reimb_n.action_status, "rejected")
+        self.assertTrue(reimb_n.is_read)

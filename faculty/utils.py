@@ -190,3 +190,138 @@ def get_session_report_chapter_metrics(session_report):
     }
     session_report._cached_chapter_metrics = result
     return result
+
+
+def parse_nullable_bool(value):
+    """
+    Parse boolean-like input into True, False, or None.
+    Accepts bool, 1/0, yes/no, true/false, and blank/null strings.
+    Raises ValueError for unrecognized values.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+        raise ValueError(f"Invalid boolean value: {value}")
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {'', 'null', 'none', 'undefined'}:
+            return None
+        if normalized in {'true', 'yes', 'y', '1'}:
+            return True
+        if normalized in {'false', 'no', 'n', '0'}:
+            return False
+    raise ValueError(f"Invalid boolean value: {value}")
+
+
+def _get_super_admin_recipients(organization=None, exclude_user_id=None):
+    """Resolve active super_admin recipients scoped by organization."""
+    from django.contrib.auth import get_user_model
+    from django.db.models import Q
+    from core.utils import get_role_filter_q
+
+    User = get_user_model()
+    qs = User.objects.filter(get_role_filter_q(['super_admin']), is_active=True)
+    if organization is not None:
+        qs = qs.filter(Q(organization=organization) | Q(organization__isnull=True))
+    if exclude_user_id is not None:
+        qs = qs.exclude(id=exclude_user_id)
+    return list(qs.distinct())
+
+
+def notify_super_admin_chapter_completed(session_report) -> int:
+    """
+    Notify active super_admin user(s) when a faculty marks a session/chapter
+    report as completed, including whether PYQ was discussed (Yes/No).
+    Returns the number of super_admin recipients notified.
+    """
+    if not session_report or session_report.status != 'completed':
+        return 0
+
+    try:
+        from chat.notifications import send_system_notification
+
+        faculty = getattr(session_report, 'faculty', None)
+        faculty_user = getattr(faculty, 'user', None)
+        faculty_name = (
+            getattr(faculty_user, 'name', None)
+            or getattr(faculty_user, 'username', None)
+            or getattr(faculty_user, 'email', None)
+            or getattr(faculty, 'employee_id', None)
+            or 'Faculty'
+        )
+
+        chapter_names = [ch.name for ch in session_report.chapters.all() if getattr(ch, 'name', None)]
+        chapter_name = session_report.chapter_covered or ", ".join(chapter_names) or "General"
+        subject_name = session_report.subject.name if getattr(session_report, 'subject', None) else ''
+        batch_name = session_report.batch.name if getattr(session_report, 'batch', None) else ''
+
+        if session_report.pyq_discussed is True:
+            pyq_label = 'Yes'
+        elif session_report.pyq_discussed is False:
+            pyq_label = 'No'
+        else:
+            pyq_label = 'Not specified'
+
+        context_parts = [p for p in [subject_name, batch_name] if p]
+        context_suffix = f" ({' - '.join(context_parts)})" if context_parts else ""
+
+        title = f"Chapter Completed: {chapter_name}"
+        body = (
+            f"{faculty_name} completed chapter '{chapter_name}'{context_suffix}. "
+            f"PYQ discussed: {pyq_label}."
+        )
+
+        branch = getattr(session_report, 'branch', None)
+        org = (
+            getattr(branch, 'organization', None)
+            or getattr(faculty_user, 'organization', None)
+        )
+        recipients = _get_super_admin_recipients(
+            organization=org,
+            exclude_user_id=getattr(faculty_user, 'id', None),
+        )
+        if not recipients:
+            return 0
+
+        metadata = {
+            'module': 'faculty',
+            'type': 'session_report_completed',
+            'session_report_id': str(session_report.id),
+            'faculty_id': str(session_report.faculty_id) if session_report.faculty_id else None,
+            'faculty_name': faculty_name,
+            'batch_id': str(session_report.batch_id) if session_report.batch_id else None,
+            'batch_name': batch_name,
+            'subject_id': str(session_report.subject_id) if session_report.subject_id else None,
+            'subject_name': subject_name,
+            'chapter_covered': chapter_name,
+            'status': session_report.status,
+            'pyq_discussed': session_report.pyq_discussed,
+            'pyq_discussed_display': pyq_label,
+            'session_date': str(session_report.session_date),
+            'route': '/faculty/sessions',
+        }
+
+        for sa in recipients:
+            send_system_notification(
+                user_id=str(sa.id),
+                title=title,
+                body=body,
+                metadata=metadata,
+                route='/faculty/sessions',
+                notification_type='system',
+            )
+        return len(recipients)
+    except Exception as exc:
+        logger.error(
+            "Failed to notify super_admin for completed session report %s: %s",
+            getattr(session_report, 'id', None),
+            exc,
+            exc_info=True,
+        )
+        return 0
