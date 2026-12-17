@@ -7,7 +7,7 @@ from .models import Lead, LeadStage, LeadAssignmentLog, STAGE_NEW
 
 logger = logging.getLogger(__name__)
 
-# Azure Blob URL of the brochure PDF sent with the `contact_form_brochure_` WhatsApp template
+# Azure Blob URL of the brochure PDF sent with the `contact_form_brochure__` WhatsApp template
 CONTACT_FORM_BROCHURE_URL = "https://insightsinstitutes.blob.core.windows.net/media/Receipt_RCT-202612-0010.pdf"
 
 
@@ -125,7 +125,7 @@ class LeadService:
     @staticmethod
     def send_contact_form_brochure_whatsapp(lead):
         """
-        Send the Meta WhatsApp brochure template (`contact_form_brochure_`)
+        Send the Meta WhatsApp brochure template (`contact_form_brochure__`)
         to the person who submitted a contact form, attaching the PDF brochure
         configured in `CONTACT_FORM_BROCHURE_URL`.
         """
@@ -141,7 +141,7 @@ class LeadService:
         if not brochure_url:
             logger.warning(
                 f"CONTACT_FORM_BROCHURE_URL is not set; "
-                f"skipping 'contact_form_brochure_' WhatsApp for contact lead {lead.id}."
+                f"skipping 'contact_form_brochure__' WhatsApp for contact lead {lead.id}."
             )
             return None
 
@@ -166,7 +166,7 @@ class LeadService:
 
         task_id = send_whatsapp_with_fallback(
             to=phone,
-            template_name="contact_form_brochure_",
+            template_name="contact_form_brochure__",
             language_code="en_US",
             components=components,
             fallback_body=fallback_body,
@@ -178,7 +178,7 @@ class LeadService:
             },
         )
         logger.info(
-            f"Queued contact brochure WhatsApp template 'contact_form_brochure_' "
+            f"Queued contact brochure WhatsApp template 'contact_form_brochure__' "
             f"for lead {lead.id} ({phone}), task={task_id}"
         )
         return task_id

@@ -194,7 +194,7 @@ class ContactFormBrochureWhatsAppTests(TestCase):
         mock_wa.assert_called_once()
         kwargs = mock_wa.call_args.kwargs
         self.assertEqual(kwargs['to'], '9876543210')
-        self.assertEqual(kwargs['template_name'], 'contact_form_brochure_')
+        self.assertEqual(kwargs['template_name'], 'contact_form_brochure__')
         self.assertEqual(kwargs['language_code'], 'en_US')
         self.assertEqual(
             kwargs['components'],
