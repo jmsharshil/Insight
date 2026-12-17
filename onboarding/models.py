@@ -312,12 +312,12 @@ class Admission(models.Model):
 
     @property
     def is_paid(self):
-        """Returns True if user has paid fee (via Razorpay or verified payment in Student Fees)."""
+        """Returns True if user has paid institute fee (via Razorpay or verified payment in Student Fees)."""
         try:
             from fees.models import Payment, FINAL_APPROVED_PAYMENT_STATUSES
-            if Payment.objects.filter(admission=self, status__in=FINAL_APPROVED_PAYMENT_STATUSES).exists():
+            if Payment.objects.filter(admission=self, fee_type='institute', status__in=FINAL_APPROVED_PAYMENT_STATUSES).exists():
                 return True
-            if Payment.objects.filter(admission=self).exists():
+            if Payment.objects.filter(admission=self, fee_type='institute').exists():
                 return False
         except Exception as e:
             # print("PAID_AMOUNT EXC:", type(e), e)
@@ -327,17 +327,21 @@ class Admission(models.Model):
         if hasattr(self, 'student_profile') and self.student_profile:
             try:
                 from fees.models import Payment, FINAL_APPROVED_PAYMENT_STATUSES
-                if Payment.objects.filter(admission=self, status__in=FINAL_APPROVED_PAYMENT_STATUSES).exists():
+                if Payment.objects.filter(admission=self, fee_type='institute', status__in=FINAL_APPROVED_PAYMENT_STATUSES).exists():
                     return True
-                if Payment.objects.filter(student=self.student_profile, status__in=FINAL_APPROVED_PAYMENT_STATUSES).exists():
+                if Payment.objects.filter(student=self.student_profile, fee_type='institute', status__in=FINAL_APPROVED_PAYMENT_STATUSES).exists():
                     return True
-                if Payment.objects.filter(student=self.student_profile).exists():
+                if Payment.objects.filter(student=self.student_profile, fee_type='institute').exists():
                     return False
             except Exception:
                 pass
         if self.payment_choice in ('cash', 'cheque', 'check'):
             history = self.payment_history or []
-            return any(entry.get('event') in ('payment_approved', 'payment_verified') for entry in history)
+            return any(
+                entry.get('event') in ('payment_approved', 'payment_verified')
+                and entry.get('fee_type', 'institute') != 'icsi'
+                for entry in history
+            )
         if self.status in ('enrolled', 'approved') and (self.payment_amount or self.payment_submitted_at or self.transaction_id):
             return True
         return False
@@ -358,15 +362,15 @@ class Admission(models.Model):
 
     @property
     def paid_amount(self):
-        """Calculates total verified paid amount for this admission."""
+        """Calculates total verified institute fee paid amount for this admission (excludes ICSI fees)."""
         try:
             from fees.models import Payment, FINAL_APPROVED_PAYMENT_STATUSES
             from django.db.models import Sum, Q
-            q_filter = Q(admission=self, status__in=FINAL_APPROVED_PAYMENT_STATUSES)
+            q_filter = Q(admission=self, fee_type='institute', status__in=FINAL_APPROVED_PAYMENT_STATUSES)
             try:
                 sp = getattr(self, 'student_profile', None)
                 if sp:
-                    q_filter |= Q(student=sp, status__in=FINAL_APPROVED_PAYMENT_STATUSES)
+                    q_filter |= Q(student=sp, fee_type='institute', status__in=FINAL_APPROVED_PAYMENT_STATUSES)
             except Exception:
                 pass
             total_verified = Payment.objects.filter(q_filter).aggregate(total=Sum('amount'))['total']
@@ -383,6 +387,69 @@ class Admission(models.Model):
             return Decimal(str(self.payment_amount or self.total_fees or 0))
 
         return Decimal('0')
+
+    @property
+    def icsi_fees_total(self):
+        """Total ICSI fees payable through institute (registration + exam). 0 if pay_yourself."""
+        try:
+            if hasattr(self, 'student_profile') and self.student_profile:
+                sf = self.student_profile.student_fees.first()
+                if sf and Decimal(str(sf.icsi_total_amount or 0)) > Decimal('0'):
+                    return Decimal(str(sf.icsi_total_amount))
+        except Exception:
+            pass
+        try:
+            from fees.utils import get_applicable_icsi_fee
+            return get_applicable_icsi_fee(self.fee_structure, admission=self)
+        except Exception:
+            return Decimal('0')
+
+    @property
+    def icsi_fees_paid(self):
+        """Total approved/verified ICSI fee cash payments for this admission."""
+        try:
+            from fees.models import Payment, FINAL_APPROVED_PAYMENT_STATUSES
+            from django.db.models import Sum, Q
+            q_filter = Q(admission=self, fee_type='icsi', status__in=FINAL_APPROVED_PAYMENT_STATUSES)
+            try:
+                sp = getattr(self, 'student_profile', None)
+                if sp:
+                    q_filter |= Q(student=sp, fee_type='icsi', status__in=FINAL_APPROVED_PAYMENT_STATUSES)
+            except Exception:
+                pass
+            total_paid = Payment.objects.filter(q_filter).aggregate(total=Sum('amount'))['total']
+            return Decimal(str(total_paid or 0))
+        except Exception:
+            return Decimal('0')
+
+    @property
+    def icsi_fees_remaining(self):
+        """Remaining ICSI fees payable in cash through institute."""
+        return max(Decimal('0'), self.icsi_fees_total - self.icsi_fees_paid)
+
+    @property
+    def icsi_fees_status(self):
+        """Current ICSI fee status: not_applicable, pending, approval_pending, received, partial, or paid."""
+        total = self.icsi_fees_total
+        if total <= Decimal('0'):
+            return 'not_applicable'
+        paid = self.icsi_fees_paid
+        pending_statuses = set()
+        try:
+            from fees.models import Payment, PENDING_PAYMENT_STATUSES
+            from django.db.models import Q
+            q_filter = Q(admission=self, fee_type='icsi', status__in=PENDING_PAYMENT_STATUSES)
+            try:
+                sp = getattr(self, 'student_profile', None)
+                if sp:
+                    q_filter |= Q(student=sp, fee_type='icsi', status__in=PENDING_PAYMENT_STATUSES)
+            except Exception:
+                pass
+            pending_statuses = set(Payment.objects.filter(q_filter).values_list('status', flat=True))
+        except Exception:
+            pass
+        from fees.utils import compute_icsi_fee_status
+        return compute_icsi_fee_status(total, paid, pending_statuses=pending_statuses)
 
     @property
     def total_fees(self):
@@ -503,14 +570,34 @@ class Admission(models.Model):
         }
         history = list(self.payment_history or [])
         match_idx = None
-        for index in range(len(history) - 1, -1, -1):
-            ev = history[index].get('event')
-            st = history[index].get('status')
-            if ev in terminal_failed_events or st in ('bounced', 'rejected'):
-                break
-            if ev in active_payment_events:
-                match_idx = index
-                break
+        target_receipt = data.get('receipt_number')
+        target_fee_type = data.get('fee_type') or ('icsi' if data.get('payment_type') == 'icsi_fees' else 'institute')
+
+        # 1) Exact match by receipt_number when available (prevents overwriting a different payment's history entry)
+        if target_receipt:
+            for index in range(len(history) - 1, -1, -1):
+                if history[index].get('receipt_number') == target_receipt:
+                    match_idx = index
+                    break
+
+        # 2) Fallback: match latest active cycle entry of the same fee_type
+        if match_idx is None:
+            for index in range(len(history) - 1, -1, -1):
+                ev = history[index].get('event')
+                st = history[index].get('status')
+                item_fee_type = history[index].get('fee_type') or (
+                    'icsi' if history[index].get('payment_type') == 'icsi_fees' else 'institute'
+                )
+                if item_fee_type != target_fee_type:
+                    continue
+                if ev in terminal_failed_events or st in ('bounced', 'rejected'):
+                    break
+                if ev in active_payment_events:
+                    # Don't overwrite a different already-settled receipt when creating a brand-new payment entry
+                    if target_receipt and history[index].get('receipt_number') and history[index].get('receipt_number') != target_receipt:
+                        break
+                    match_idx = index
+                    break
 
         entry = {
             'event': event,
@@ -658,10 +745,12 @@ class Admission(models.Model):
                         linked_payments.append(p)
 
             for p in linked_payments:
+                p_fee_type = getattr(p, 'fee_type', 'institute') or 'institute'
                 has_entry = any(
                     (p.receipt_number and item.get('receipt_number') == p.receipt_number)
                     or (
                         p.transaction_ref
+                        and (item.get('fee_type') or ('icsi' if item.get('payment_type') == 'icsi_fees' else 'institute')) == p_fee_type
                         and (
                             item.get('transaction_id') == p.transaction_ref
                             or item.get('razorpay_payment_id') == p.transaction_ref
@@ -676,6 +765,7 @@ class Admission(models.Model):
                     or (
                         p.status not in ('bounced', 'rejected')
                         and not item.get('receipt_number')
+                        and (item.get('fee_type') or ('icsi' if item.get('payment_type') == 'icsi_fees' else 'institute')) == p_fee_type
                         and (item.get('payment_choice') or '').lower() == (p.payment_mode or '').lower()
                         and item.get('status') not in ('bounced', 'rejected')
                     )
@@ -691,6 +781,8 @@ class Admission(models.Model):
                             p_proof = str(p.payment_proof)
                     synthesized = {
                         'event': 'payment_approved' if p.status in ('verified', 'approved', 'credited') else ('payment_bounced' if p.status == 'bounced' else ('payment_rejected' if p.status == 'rejected' else ('payment_deposited' if p.status == 'deposited' else ('payment_collected' if p.status == 'collected' else ('payment_received' if p.status == 'received' else 'payment_approval_pending'))))),
+                        'fee_type': p_fee_type,
+                        'fee_type_display': 'ICSI Fee' if p_fee_type == 'icsi' else 'Institute Fee',
                         'payment_choice': p.payment_mode,
                         'amount': float(p.amount),
                         'transaction_id': p.cheque_number or p.transaction_ref,
@@ -702,6 +794,10 @@ class Admission(models.Model):
                         'payment_proof': p_proof,
                         'note': p.note or None,
                     }
+                    if p_fee_type == 'icsi':
+                        synthesized['payment_type'] = 'icsi_fees'
+                        synthesized['payment_type_display'] = 'ICSI Fees'
+                        synthesized['amount_to_pay'] = float(p.amount)
                     if p.status == 'bounced':
                         synthesized['cheque_number'] = p.cheque_number or ''
                         synthesized['payer_bank_name'] = p.payer_bank_name or ''
@@ -745,34 +841,57 @@ class Admission(models.Model):
         total_fee = float(self.total_fees or 0)
         paid_amt = float(self.paid_amount or 0)
         rem_fee = float(self.remaining_fees or 0)
+        icsi_total = float(self.icsi_fees_total or 0)
+        icsi_paid = float(self.icsi_fees_paid or 0)
+        icsi_rem = float(self.icsi_fees_remaining or 0)
         p_type = self.payment_type or 'full_payment'
         p_type_display = self.get_payment_type_display() if hasattr(self, 'get_payment_type_display') else p_type.replace('_', ' ').title()
 
         # Enrich every history object with complete fee details, proof, and dates
         for item in history:
-            item.setdefault('payment_type', p_type)
-            item.setdefault('payment_type_display', p_type_display)
-            item['total_fees'] = total_fee
-            item['token_amount'] = token_amt
-            item['paid_amount'] = paid_amt
-            item['remaining_fees'] = rem_fee
-            item['terms_note'] = self.token_payment_terms_note
-            item['fee_terms_note'] = self.token_payment_terms_note
+            is_icsi_item = (
+                item.get('fee_type') == 'icsi'
+                or item.get('payment_type') in ('icsi', 'icsi_fee', 'icsi_fees')
+            )
+            if is_icsi_item:
+                item['fee_type'] = 'icsi'
+                item['fee_type_display'] = 'ICSI Fee'
+                item['payment_type'] = 'icsi_fees'
+                item['payment_type_display'] = 'ICSI Fees'
+                item['icsi_fees_total'] = icsi_total
+                item['icsi_fees_paid'] = icsi_paid
+                item['icsi_fees_remaining'] = icsi_rem
+                # Sync amount / amount_to_pay from whichever is set, never overwrite with institute token amount
+                icsi_amt = item.get('amount') or item.get('amount_to_pay') or icsi_total
+                if icsi_amt:
+                    item['amount'] = float(icsi_amt)
+                    item['amount_to_pay'] = float(icsi_amt)
+            else:
+                item.setdefault('fee_type', 'institute')
+                item.setdefault('fee_type_display', 'Institute Fee')
+                item.setdefault('payment_type', p_type)
+                item.setdefault('payment_type_display', p_type_display)
+                item['total_fees'] = total_fee
+                item['token_amount'] = token_amt
+                item['paid_amount'] = paid_amt
+                item['remaining_fees'] = rem_fee
+                item['terms_note'] = self.token_payment_terms_note
+                item['fee_terms_note'] = self.token_payment_terms_note
 
-            expected_amount = Decimal(str(self.payment_amount or 0))
-            if expected_amount <= 0 or (p_type == 'token' and total_fee > 0 and expected_amount >= Decimal(str(total_fee)) and token_amt > 0):
-                if p_type == 'token' and token_amt > 0:
-                    expected_amount = Decimal(str(token_amt))
-                else:
-                    expected_amount = Decimal(str(total_fee))
-            if expected_amount > 0:
-                for amount_key in ('amount', 'amount_to_pay'):
-                    try:
-                        curr_val = Decimal(str(item.get(amount_key) or 0))
-                        if curr_val <= 0 or (p_type == 'token' and total_fee > 0 and curr_val >= Decimal(str(total_fee)) and token_amt > 0):
+                expected_amount = Decimal(str(self.payment_amount or 0))
+                if expected_amount <= 0 or (p_type == 'token' and total_fee > 0 and expected_amount >= Decimal(str(total_fee)) and token_amt > 0):
+                    if p_type == 'token' and token_amt > 0:
+                        expected_amount = Decimal(str(token_amt))
+                    else:
+                        expected_amount = Decimal(str(total_fee))
+                if expected_amount > 0:
+                    for amount_key in ('amount', 'amount_to_pay'):
+                        try:
+                            curr_val = Decimal(str(item.get(amount_key) or 0))
+                            if curr_val <= 0 or (p_type == 'token' and total_fee > 0 and curr_val >= Decimal(str(total_fee)) and token_amt > 0):
+                                item[amount_key] = float(expected_amount)
+                        except (TypeError, ValueError):
                             item[amount_key] = float(expected_amount)
-                    except (TypeError, ValueError):
-                        item[amount_key] = float(expected_amount)
 
             # Dates
             item_date = item.get('date') or (item.get('timestamp')[:10] if item.get('timestamp') else None) or (item.get('created_at')[:10] if item.get('created_at') else None) or (item.get('paid_at')[:10] if item.get('paid_at') else None)
@@ -785,11 +904,11 @@ class Admission(models.Model):
                 item['created_at'] = self.submitted_at.isoformat()
 
             # Proof / screenshots for offline or submitted payments
-            choice = item.get('payment_choice') or self.payment_choice
+            choice = item.get('payment_choice') or ('cash' if is_icsi_item else self.payment_choice)
             item['payment_choice'] = choice
             item['payment_choice_display'] = 'Cheque' if choice in ('cheque', 'check') else dict(PAYMENT_CHOICE_CHOICES).get(choice, str(choice).title() if choice else 'N/A')
 
-            if proof_url and item.get('status') not in ('bounced', 'rejected') and item.get('event') not in ('payment_bounced', 'payment_rejected') and (choice in ('cash', 'cheque', 'check', 'offline') or item.get('event') in ('payment_submitted', 'offline_payment_selected') or not item.get('payment_screenshot')):
+            if not is_icsi_item and proof_url and item.get('status') not in ('bounced', 'rejected') and item.get('event') not in ('payment_bounced', 'payment_rejected') and (choice in ('cash', 'cheque', 'check', 'offline') or item.get('event') in ('payment_submitted', 'offline_payment_selected') or not item.get('payment_screenshot')):
                 item.setdefault('payment_screenshot', proof_url)
                 item.setdefault('payment_proof', proof_url)
             else:

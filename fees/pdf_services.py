@@ -231,6 +231,9 @@ def resolve_receipt_payment_type_and_installment(payment, admission=None):
     if payment is None:
         return 'installment', empty_info
 
+    if getattr(payment, 'fee_type', 'institute') == 'icsi':
+        return 'icsi_fees', empty_info
+
     resolved_admission = admission
     if resolved_admission is None:
         resolved_admission = getattr(payment, 'admission', None)
@@ -370,6 +373,9 @@ def resolve_payment_type_display(
     (e.g. 'Full Payment', 'Token Payment', 'Installment/Finance',
     'Remaining Fee', '2nd Installment (2 of 4)').
     """
+    if payment is not None and getattr(payment, 'fee_type', 'institute') == 'icsi':
+        return 'ICSI Fees'
+
     resolved_admission = admission
     if resolved_admission is None and payment is not None:
         resolved_admission = getattr(payment, 'admission', None)

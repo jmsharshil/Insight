@@ -12,6 +12,7 @@ from django.db import transaction
 from .utils import (
     get_installment_plan_status, update_student_fee_status,
     get_recipient_emails, log_pdf_fallback_usage,
+    get_applicable_icsi_fee,
 )
 from .models import (
     StudentFee, InstallmentPlan, InstallmentItem,
@@ -59,6 +60,9 @@ def create_student_fee(student, acting_user=None):
             "Please create one before enrolling students."
         )
 
+    # Compute separate ICSI fees when student opted to pay ICSI fees through institute
+    icsi_total = get_applicable_icsi_fee(fs, admission=admission)
+
     # Create or get StudentFee
     student_fee, created = StudentFee.objects.get_or_create(
         student=student,
@@ -68,6 +72,9 @@ def create_student_fee(student, acting_user=None):
             'discount': Decimal('0'),
             'amount_paid': Decimal('0'),
             'status': 'approval_pending',
+            'icsi_total_amount': icsi_total,
+            'icsi_amount_paid': Decimal('0'),
+            'icsi_status': 'pending' if icsi_total > Decimal('0') else 'not_applicable',
             'due_date': timezone.now().date() + timezone.timedelta(days=30),
         },
     )
@@ -118,7 +125,7 @@ def create_student_fee(student, acting_user=None):
         for existing_payment in existing_payments:
             existing_payment.student = student
             existing_payment.student_fee = student_fee
-            if not existing_payment.installment_item:
+            if not existing_payment.installment_item and getattr(existing_payment, 'fee_type', 'institute') != 'icsi':
                 existing_payment.installment_item = item
             existing_payment.save(update_fields=['student', 'student_fee', 'installment_item', 'updated_at'])
 

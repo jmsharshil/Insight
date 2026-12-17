@@ -35,6 +35,7 @@ from .serializers import (
 from .utils import (
     update_student_fee_status, mark_installment_paid, get_installment_plan_status,
     get_recipient_emails, get_fee_structure_installment_items,
+    get_applicable_icsi_fee, get_icsi_fee_components, compute_icsi_fee_status,
 )
 from .services import send_payment_receipt
 
@@ -274,6 +275,25 @@ class StudentFeeByStudentView(APIView):
         total_paid = student_fees.aggregate(
             total=Sum('amount_paid')
         )['total'] or 0
+        icsi_total = student_fees.aggregate(
+            total=Sum('icsi_total_amount')
+        )['total'] or Decimal('0')
+        icsi_paid = student_fees.aggregate(
+            total=Sum('icsi_amount_paid')
+        )['total'] or Decimal('0')
+        admission = getattr(student, 'admission', None)
+        if icsi_total <= Decimal('0') and admission is not None:
+            fs = student_fees.first().fee_structure if student_fees.exists() else getattr(admission, 'fee_structure', None)
+            icsi_total = get_applicable_icsi_fee(fs, admission=admission)
+        icsi_remaining = max(Decimal('0'), Decimal(str(icsi_total)) - Decimal(str(icsi_paid)))
+        pending_icsi_statuses = set(
+            Payment.objects.filter(
+                student=student,
+                fee_type='icsi',
+                status__in=PENDING_PAYMENT_STATUSES,
+            ).values_list('status', flat=True)
+        )
+        icsi_status = compute_icsi_fee_status(icsi_total, icsi_paid, pending_statuses=pending_icsi_statuses)
 
         serializer = StudentFeeListSerializer(student_fees, many=True)
         return Response({
@@ -286,6 +306,11 @@ class StudentFeeByStudentView(APIView):
                     'total_discount': total_discount,
                     'total_paid': total_paid,
                     'total_due': total_billed - total_discount - total_paid,
+                    'icsi_fees_payment': getattr(admission, 'icsi_fees_payment', None) if admission else None,
+                    'icsi_fees_total': icsi_total,
+                    'icsi_fees_paid': icsi_paid,
+                    'icsi_fees_remaining': icsi_remaining,
+                    'icsi_fees_status': icsi_status,
                 },
                 'fees': serializer.data,
             },
@@ -579,6 +604,7 @@ def _build_grouped_payment_payloads(page_entries, include_payments=True):
         e['student'].id for e in page_entries if e['student'] is not None
     }
     verified_by_group = {}
+    pending_icsi_by_group = {}
     if page_admission_ids or page_student_ids:
         verified_q = Q()
         if page_admission_ids:
@@ -589,7 +615,7 @@ def _build_grouped_payment_payloads(page_entries, include_payments=True):
         verified_rows = Payment.objects.filter(
             status__in=FINAL_APPROVED_PAYMENT_STATUSES
         ).filter(verified_q).values(
-            'id', 'admission_id', 'student_id', 'student__admission_id', 'student_fee_id', 'amount'
+            'id', 'admission_id', 'student_id', 'student__admission_id', 'student_fee_id', 'amount', 'fee_type'
         ).distinct()
 
         for row in verified_rows:
@@ -601,6 +627,23 @@ def _build_grouped_payment_payloads(page_entries, include_payments=True):
             else:
                 r_key = ('payment', str(row['id']))
             verified_by_group.setdefault(r_key, []).append(row)
+
+        pending_icsi_rows = Payment.objects.filter(
+            fee_type='icsi',
+            status__in=PENDING_PAYMENT_STATUSES,
+        ).filter(verified_q).values(
+            'id', 'admission_id', 'student_id', 'student__admission_id', 'status'
+        ).distinct()
+
+        for row in pending_icsi_rows:
+            row_adm_id = row['admission_id'] or row['student__admission_id']
+            if row_adm_id is not None:
+                r_key = ('admission', row_adm_id)
+            elif row['student_id'] is not None:
+                r_key = ('student', str(row['student_id']))
+            else:
+                r_key = ('payment', str(row['id']))
+            pending_icsi_by_group.setdefault(r_key, set()).add(row['status'])
 
     payloads = []
     min_dt = dt_datetime.min.replace(tzinfo=dt_timezone.utc)
@@ -620,7 +663,11 @@ def _build_grouped_payment_payloads(page_entries, include_payments=True):
                 sf_map[p.student_fee_id] = p.student_fee
         student_fees = list(sf_map.values())
 
-        # Calculate fee totals
+        group_verified_rows = verified_by_group.get(g_key, [])
+        institute_verified_rows = [r for r in group_verified_rows if (r.get('fee_type') or 'institute') != 'icsi']
+        icsi_verified_rows = [r for r in group_verified_rows if r.get('fee_type') == 'icsi']
+
+        # Calculate institute fee totals (strictly separate from ICSI fees)
         if student_fees:
             sf_ids = set(sf_map.keys())
             total_billed = sum((Decimal(str(sf.total_amount or 0)) for sf in student_fees), Decimal('0'))
@@ -630,7 +677,7 @@ def _build_grouped_payment_payloads(page_entries, include_payments=True):
             unlinked_verified = sum(
                 (
                     Decimal(str(r['amount'] or 0))
-                    for r in verified_by_group.get(g_key, [])
+                    for r in institute_verified_rows
                     if r['student_fee_id'] not in sf_ids
                 ),
                 Decimal('0'),
@@ -638,10 +685,27 @@ def _build_grouped_payment_payloads(page_entries, include_payments=True):
             total_fees = total_billed
             total_paid = sf_paid + unlinked_verified
             remaining_fees = max(Decimal('0'), net_total - total_paid)
+
+            # Separate ICSI fee totals
+            icsi_fees_total = sum((Decimal(str(sf.icsi_total_amount or 0)) for sf in student_fees), Decimal('0'))
+            if icsi_fees_total <= Decimal('0') and admission is not None:
+                fs = student_fees[0].fee_structure or getattr(admission, 'fee_structure', None)
+                icsi_fees_total = get_applicable_icsi_fee(fs, admission=admission)
+            sf_icsi_paid = sum((Decimal(str(sf.icsi_amount_paid or 0)) for sf in student_fees), Decimal('0'))
+            unlinked_icsi_verified = sum(
+                (
+                    Decimal(str(r['amount'] or 0))
+                    for r in icsi_verified_rows
+                    if r['student_fee_id'] not in sf_ids
+                ),
+                Decimal('0'),
+            )
+            icsi_fees_paid = sf_icsi_paid + unlinked_icsi_verified
+            icsi_fees_remaining = max(Decimal('0'), icsi_fees_total - icsi_fees_paid)
         elif admission is not None:
             total_fees = Decimal(str(admission.total_fees or 0))
             verified_sum = sum(
-                (Decimal(str(r['amount'] or 0)) for r in verified_by_group.get(g_key, [])),
+                (Decimal(str(r['amount'] or 0)) for r in institute_verified_rows),
                 Decimal('0'),
             )
             if verified_sum > Decimal('0'):
@@ -651,16 +715,56 @@ def _build_grouped_payment_payloads(page_entries, include_payments=True):
             else:
                 total_paid = Decimal('0')
             remaining_fees = max(Decimal('0'), total_fees - total_paid)
+
+            icsi_fees_total = get_applicable_icsi_fee(getattr(admission, 'fee_structure', None), admission=admission)
+            icsi_fees_paid = sum(
+                (Decimal(str(r['amount'] or 0)) for r in icsi_verified_rows),
+                Decimal('0'),
+            )
+            icsi_fees_remaining = max(Decimal('0'), icsi_fees_total - icsi_fees_paid)
         else:
             total_fees = sum(
-                (Decimal(str(p.amount or 0)) for p in group_payments if p.status != 'rejected'),
+                (
+                    Decimal(str(p.amount or 0))
+                    for p in group_payments
+                    if p.status != 'rejected' and getattr(p, 'fee_type', 'institute') != 'icsi'
+                ),
                 Decimal('0'),
             )
             total_paid = sum(
-                (Decimal(str(p.amount or 0)) for p in group_payments if p.status in FINAL_APPROVED_PAYMENT_STATUSES),
+                (
+                    Decimal(str(p.amount or 0))
+                    for p in group_payments
+                    if p.status in FINAL_APPROVED_PAYMENT_STATUSES and getattr(p, 'fee_type', 'institute') != 'icsi'
+                ),
                 Decimal('0'),
             )
             remaining_fees = max(Decimal('0'), total_fees - total_paid)
+
+            icsi_fees_total = sum(
+                (
+                    Decimal(str(p.amount or 0))
+                    for p in group_payments
+                    if p.status != 'rejected' and getattr(p, 'fee_type', 'institute') == 'icsi'
+                ),
+                Decimal('0'),
+            )
+            icsi_fees_paid = sum(
+                (
+                    Decimal(str(p.amount or 0))
+                    for p in group_payments
+                    if p.status in FINAL_APPROVED_PAYMENT_STATUSES and getattr(p, 'fee_type', 'institute') == 'icsi'
+                ),
+                Decimal('0'),
+            )
+            icsi_fees_remaining = max(Decimal('0'), icsi_fees_total - icsi_fees_paid)
+
+        icsi_fees_payment = getattr(admission, 'icsi_fees_payment', None) if admission is not None else None
+        icsi_fees_status = compute_icsi_fee_status(
+            icsi_fees_total,
+            icsi_fees_paid,
+            pending_statuses=pending_icsi_by_group.get(g_key, set()),
+        )
 
         sorted_payments = sorted(
             group_payments,
@@ -699,6 +803,11 @@ def _build_grouped_payment_payloads(page_entries, include_payments=True):
             'total_fees': total_fees,
             'total_paid': total_paid,
             'remaining_fees': remaining_fees,
+            'icsi_fees_payment': icsi_fees_payment,
+            'icsi_fees_total': icsi_fees_total,
+            'icsi_fees_paid': icsi_fees_paid,
+            'icsi_fees_remaining': icsi_fees_remaining,
+            'icsi_fees_status': icsi_fees_status,
             'payment_count': len(sorted_payments),
             'latest_payment_date': latest_payment_date,
         }
@@ -711,7 +820,7 @@ def _build_grouped_payment_payloads(page_entries, include_payments=True):
 
 class PaymentListView(APIView):
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
-    filterset_fields = ['status', 'payment_mode']
+    filterset_fields = ['status', 'payment_mode', 'fee_type']
     search_fields = [
         'student__first_name', 'student__surname', 'student__admission_number',
         'student__admission__admission_code',
@@ -733,6 +842,7 @@ class PaymentListView(APIView):
         admission_id = request.GET.get('admission_id') or request.GET.get('admission')
         payment_status = request.GET.get('status')
         payment_mode = request.GET.get('payment_mode')
+        fee_type_filter = request.GET.get('fee_type')
         date_from = request.GET.get('date_from')
         date_to = request.GET.get('date_to')
 
@@ -760,6 +870,8 @@ class PaymentListView(APIView):
             queryset = queryset.filter(status=payment_status)
         if payment_mode:
             queryset = queryset.filter(payment_mode=payment_mode)
+        if fee_type_filter:
+            queryset = queryset.filter(fee_type=fee_type_filter)
         if date_from:
             queryset = queryset.filter(payment_date__gte=date_from[:10])
         if date_to:
@@ -860,39 +972,84 @@ class PaymentListView(APIView):
         # Notify admins if approval pending
         if payment.status == 'approval_pending':
             from core.utils import notify_users_by_role
+            is_icsi_pay = (getattr(payment, 'fee_type', 'institute') == 'icsi')
+            target_student_name = (
+                payment.student.first_name
+                if payment.student
+                else (payment.admission.first_name if payment.admission else 'Student')
+            )
+            notify_roles = ['front_desk', 'accountant', 'super_admin'] if (is_icsi_pay or payment.payment_mode == 'cash') else ['super_admin', 'branch_manager']
+            notif_title = 'ICSI Cash Payment Approval Required' if is_icsi_pay else 'Payment Approval Required'
+            notif_body = (
+                f"A new ICSI cash payment of ₹{payment.amount} by {target_student_name} requires approval."
+                if is_icsi_pay
+                else f"A new payment of ₹{payment.amount} by {target_student_name} requires approval."
+            )
             notify_users_by_role(
-                roles=['super_admin', 'branch_manager'],
-                title='Payment Approval Required',
-                body=f"A new payment of ₹{payment.amount} by {payment.student.first_name} requires approval.",
+                roles=notify_roles,
+                title=notif_title,
+                body=notif_body,
                 organization=payment.student.branch.organization if getattr(payment.student, 'branch', None) else None,
                 branch=payment.student.branch if getattr(payment.student, 'branch', None) else None,
                 metadata={
                     'payment_id': str(payment.id),
+                    'fee_type': payment.fee_type,
                     'type': 'payment_approval_pending',
                 },
-                email_subject='Pending Payment Approval',
+                email_subject='Pending ICSI Payment Approval' if is_icsi_pay else 'Pending Payment Approval',
                 notification_type='fees',
                 action_required=True,
             )
-            admission = getattr(payment.student, 'admission', None)
+            admission = payment.admission or (getattr(payment.student, 'admission', None) if payment.student else None)
             if admission:
-                admission.add_payment_history_entry('payment_approval_pending', {
-                    'payment_choice': payment.payment_mode,
-                    'payment_type': admission.payment_type,
-                    'payment_type_display': admission.get_payment_type_display(),
-                    'amount': float(payment.amount),
-                    'total_fees': float(admission.total_fees),
-                    'remaining_fees': float(admission.remaining_fees),
-                    'transaction_id': payment.transaction_ref,
-                    'receipt_number': payment.receipt_number,
-                    'status': 'approval_pending',
-                    'date': timezone.now().date().isoformat(),
-                    'note': f"Manual {payment.payment_mode} payment recorded in Student Fees. Pending approval.",
-                })
+                proof_url = None
+                if payment.payment_proof:
+                    try:
+                        proof_url = request.build_absolute_uri(payment.payment_proof.url)
+                    except Exception:
+                        proof_url = str(payment.payment_proof)
+                if is_icsi_pay:
+                    admission.add_payment_history_entry('payment_approval_pending', {
+                        'fee_type': 'icsi',
+                        'fee_type_display': 'ICSI Fee',
+                        'payment_choice': payment.payment_mode,
+                        'payment_type': 'icsi_fees',
+                        'payment_type_display': 'ICSI Fees',
+                        'amount': float(payment.amount),
+                        'amount_to_pay': float(payment.amount),
+                        'icsi_fees_total': float(admission.icsi_fees_total),
+                        'icsi_fees_paid': float(admission.icsi_fees_paid),
+                        'icsi_fees_remaining': float(admission.icsi_fees_remaining),
+                        'transaction_id': payment.transaction_ref,
+                        'receipt_number': payment.receipt_number,
+                        'status': 'approval_pending',
+                        'payment_screenshot': proof_url,
+                        'payment_proof': proof_url,
+                        'date': timezone.now().date().isoformat(),
+                        'note': payment.note or "ICSI fee cash payment recorded. Pending approval.",
+                    })
+                else:
+                    admission.add_payment_history_entry('payment_approval_pending', {
+                        'fee_type': 'institute',
+                        'fee_type_display': 'Institute Fee',
+                        'payment_choice': payment.payment_mode,
+                        'payment_type': admission.payment_type,
+                        'payment_type_display': admission.get_payment_type_display(),
+                        'amount': float(payment.amount),
+                        'total_fees': float(admission.total_fees),
+                        'remaining_fees': float(admission.remaining_fees),
+                        'transaction_id': payment.transaction_ref,
+                        'receipt_number': payment.receipt_number,
+                        'status': 'approval_pending',
+                        'payment_screenshot': proof_url,
+                        'payment_proof': proof_url,
+                        'date': timezone.now().date().isoformat(),
+                        'note': f"Manual {payment.payment_mode} payment recorded in Student Fees. Pending approval.",
+                    })
 
         return Response(
             {'success': True, 'message': 'Payment recorded.',
-             'data': PaymentDetailSerializer(payment).data},
+             'data': PaymentDetailSerializer(payment, context={'request': request}).data},
             status=status.HTTP_201_CREATED,
         )
 
@@ -942,12 +1099,15 @@ class StudentPaymentDetailView(APIView):
 
         payment_status = request.GET.get('status')
         payment_mode = request.GET.get('payment_mode')
+        fee_type_filter = request.GET.get('fee_type')
         date_from = request.GET.get('date_from')
         date_to = request.GET.get('date_to')
         if payment_status:
             payments_qs = payments_qs.filter(status=payment_status)
         if payment_mode:
             payments_qs = payments_qs.filter(payment_mode=payment_mode)
+        if fee_type_filter:
+            payments_qs = payments_qs.filter(fee_type=fee_type_filter)
         if date_from:
             payments_qs = payments_qs.filter(payment_date__gte=date_from[:10])
         if date_to:
@@ -1047,6 +1207,7 @@ class PaymentVerifyView(APIView):
         mode_lower = (payment.payment_mode or '').strip().lower()
         is_cash = mode_lower == 'cash'
         is_cheque = mode_lower in ('cheque', 'check')
+        is_icsi_payment = (getattr(payment, 'fee_type', 'institute') == 'icsi')
 
         # Front Desk is authorized to handle cash payments and mark cheque payments as collected
         if not (is_cash or is_cheque) and not (is_super_admin or is_accountant):
@@ -1137,10 +1298,14 @@ class PaymentVerifyView(APIView):
                     payment.note = note
                 payment.save(update_fields=['status', 'verified_by', 'verified_at', 'note'])
 
-                received_note = note or f'Cash payment marked as received by {role_label} via Payment Tab.'
+                received_note = note or (
+                    f'ICSI cash payment marked as received by {role_label} via Payment Tab.'
+                    if is_icsi_payment
+                    else f'Cash payment marked as received by {role_label} via Payment Tab.'
+                )
                 if admission:
                     from onboarding.utils import AdmissionService
-                    if admission.status in ('approval_pending', 'payment_submitted', 'payment_pending'):
+                    if not is_icsi_payment and admission.status in ('approval_pending', 'payment_submitted', 'payment_pending'):
                         AdmissionService.update_status(
                             admission=admission,
                             new_status='approved',
@@ -1148,11 +1313,18 @@ class PaymentVerifyView(APIView):
                             user=request.user,
                         )
 
-                    admission.update_current_payment_history_entry('payment_received', {
+                    received_history_payload = {
+                        'fee_type': 'icsi' if is_icsi_payment else 'institute',
+                        'fee_type_display': 'ICSI Fee' if is_icsi_payment else 'Institute Fee',
                         'payment_choice': payment.payment_mode,
-                        'payment_type': getattr(admission, 'payment_type', 'full'),
-                        'payment_type_display': admission.get_payment_type_display() if hasattr(admission, 'get_payment_type_display') else '',
+                        'payment_type': 'icsi_fees' if is_icsi_payment else getattr(admission, 'payment_type', 'full'),
+                        'payment_type_display': (
+                            'ICSI Fees'
+                            if is_icsi_payment
+                            else (admission.get_payment_type_display() if hasattr(admission, 'get_payment_type_display') else '')
+                        ),
                         'amount': float(payment.amount),
+                        'amount_to_pay': float(payment.amount),
                         'total_fees': float(getattr(admission, 'total_fees', 0) or 0),
                         'remaining_fees': float(getattr(admission, 'remaining_fees', 0) or 0),
                         'transaction_id': payment.transaction_ref,
@@ -1166,13 +1338,19 @@ class PaymentVerifyView(APIView):
                         'payment_screenshot': proof_url,
                         'payment_proof': proof_url,
                         'note': received_note,
-                    })
+                    }
+                    if is_icsi_payment:
+                        received_history_payload['icsi_fees_total'] = float(admission.icsi_fees_total)
+                        received_history_payload['icsi_fees_paid'] = float(admission.icsi_fees_paid)
+                        received_history_payload['icsi_fees_remaining'] = float(admission.icsi_fees_remaining)
+                    admission.update_current_payment_history_entry('payment_received', received_history_payload)
 
-                    try:
-                        from onboarding.notifications import send_payment_verification_whatsapp
-                        send_payment_verification_whatsapp(admission, level=2)
-                    except Exception as exc:
-                        logger.error(f"Failed to dispatch Level 2 WhatsApp: {exc}")
+                    if not is_icsi_payment:
+                        try:
+                            from onboarding.notifications import send_payment_verification_whatsapp
+                            send_payment_verification_whatsapp(admission, level=2)
+                        except Exception as exc:
+                            logger.error(f"Failed to dispatch Level 2 WhatsApp: {exc}")
 
                 # Mark Step-1 pending payment/admission notifications as read before notifying Super Admin
                 _mark_payment_notifications_read(
@@ -1198,17 +1376,22 @@ class PaymentVerifyView(APIView):
                     target_org = getattr(target_branch, 'organization', None) if target_branch else None
                     notify_users_by_role(
                         roles=['super_admin'],
-                        title='Cash Payment Received — Approval Required',
-                        body=f"Cash payment of ₹{payment.amount} for {target_name} was marked as received by {role_label} and requires Super Admin approval.",
+                        title='ICSI Cash Payment Received — Approval Required' if is_icsi_payment else 'Cash Payment Received — Approval Required',
+                        body=(
+                            f"ICSI cash payment of ₹{payment.amount} for {target_name} was marked as received by {role_label} and requires Super Admin approval."
+                            if is_icsi_payment
+                            else f"Cash payment of ₹{payment.amount} for {target_name} was marked as received by {role_label} and requires Super Admin approval."
+                        ),
                         organization=target_org,
                         branch=target_branch,
                         metadata={
                             'payment_id': str(payment.id),
                             'admission_id': str(admission.id) if admission else '',
+                            'fee_type': payment.fee_type,
                             'step': 'level_2_approval',
                             'type': 'payment_approval_pending',
                         },
-                        email_subject=f'Cash Payment Approval Required: {target_name}',
+                        email_subject=f"{'ICSI ' if is_icsi_payment else ''}Cash Payment Approval Required: {target_name}",
                         notification_type='fees',
                         action_required=True,
                     )
@@ -1217,8 +1400,12 @@ class PaymentVerifyView(APIView):
 
                 return Response({
                     'success': True,
-                    'message': f'Cash payment marked as received by {role_label}. Pending final approval by Super Admin.',
-                    'data': PaymentDetailSerializer(payment).data,
+                    'message': (
+                        f'ICSI cash payment marked as received by {role_label}. Pending final approval by Super Admin.'
+                        if is_icsi_payment
+                        else f'Cash payment marked as received by {role_label}. Pending final approval by Super Admin.'
+                    ),
+                    'data': PaymentDetailSerializer(payment, context={'request': request}).data,
                 }, status=status.HTTP_200_OK)
 
             elif new_status in ('approved', 'verified'):
@@ -1239,8 +1426,12 @@ class PaymentVerifyView(APIView):
                     payment.note = note
                 payment.save(update_fields=['status', 'verified_by', 'verified_at', 'note'])
 
-                final_note = note or 'Cash payment approved by Super Admin via Payment Tab.'
-                if admission:
+                final_note = note or (
+                    'ICSI cash payment approved by Super Admin via Payment Tab.'
+                    if is_icsi_payment
+                    else 'Cash payment approved by Super Admin via Payment Tab.'
+                )
+                if admission and not is_icsi_payment:
                     from onboarding.utils import AdmissionService
                     if admission.status != 'enrolled':
                         AdmissionService.update_status(
@@ -1274,12 +1465,28 @@ class PaymentVerifyView(APIView):
                     payment.student_fee = payment.student.student_fees.first()
                     payment.save(update_fields=['student_fee'])
 
+                if payment.student_fee_id:
+                    update_student_fee_status(payment.student_fee_id)
+
+                if payment.installment_item_id and not is_icsi_payment:
+                    try:
+                        mark_installment_paid(payment.installment_item_id)
+                    except Exception as e:
+                        logger.error(f'Failed to mark installment paid: {e}')
+
                 if admission:
-                    admission.update_current_payment_history_entry('payment_approved', {
+                    approved_history_payload = {
+                        'fee_type': 'icsi' if is_icsi_payment else 'institute',
+                        'fee_type_display': 'ICSI Fee' if is_icsi_payment else 'Institute Fee',
                         'payment_choice': payment.payment_mode,
-                        'payment_type': getattr(admission, 'payment_type', 'full'),
-                        'payment_type_display': admission.get_payment_type_display() if hasattr(admission, 'get_payment_type_display') else '',
+                        'payment_type': 'icsi_fees' if is_icsi_payment else getattr(admission, 'payment_type', 'full'),
+                        'payment_type_display': (
+                            'ICSI Fees'
+                            if is_icsi_payment
+                            else (admission.get_payment_type_display() if hasattr(admission, 'get_payment_type_display') else '')
+                        ),
                         'amount': float(payment.amount),
+                        'amount_to_pay': float(payment.amount),
                         'total_fees': float(getattr(admission, 'total_fees', 0) or 0),
                         'remaining_fees': float(getattr(admission, 'remaining_fees', 0) or 0),
                         'transaction_id': payment.transaction_ref,
@@ -1293,16 +1500,12 @@ class PaymentVerifyView(APIView):
                         'payment_screenshot': proof_url,
                         'payment_proof': proof_url,
                         'note': final_note,
-                    })
-
-                if payment.student_fee_id:
-                    update_student_fee_status(payment.student_fee_id)
-
-                if payment.installment_item_id:
-                    try:
-                        mark_installment_paid(payment.installment_item_id)
-                    except Exception as e:
-                        logger.error(f'Failed to mark installment paid: {e}')
+                    }
+                    if is_icsi_payment:
+                        approved_history_payload['icsi_fees_total'] = float(admission.icsi_fees_total)
+                        approved_history_payload['icsi_fees_paid'] = float(admission.icsi_fees_paid)
+                        approved_history_payload['icsi_fees_remaining'] = float(admission.icsi_fees_remaining)
+                    admission.update_current_payment_history_entry('payment_approved', approved_history_payload)
 
                 send_payment_receipt(payment)
 
@@ -1310,8 +1513,8 @@ class PaymentVerifyView(APIView):
 
                 return Response({
                     'success': True,
-                    'message': 'Cash payment approved successfully.',
-                    'data': PaymentDetailSerializer(payment).data,
+                    'message': 'ICSI cash payment approved successfully.' if is_icsi_payment else 'Cash payment approved successfully.',
+                    'data': PaymentDetailSerializer(payment, context={'request': request}).data,
                 }, status=status.HTTP_200_OK)
 
             elif new_status == 'rejected':
@@ -1934,17 +2137,25 @@ class PaymentVerifyView(APIView):
 
             if admission:
                 from onboarding.utils import AdmissionService
-                AdmissionService.update_status(
-                    admission=admission,
-                    new_status='rejected',
-                    note=note or 'Payment rejected via Payment Tab.',
-                    user=request.user,
-                )
-                admission.update_current_payment_history_entry('payment_rejected', {
+                if not is_icsi_payment and admission.status != 'enrolled':
+                    AdmissionService.update_status(
+                        admission=admission,
+                        new_status='rejected',
+                        note=note or 'Payment rejected via Payment Tab.',
+                        user=request.user,
+                    )
+                rejected_history_payload = {
+                    'fee_type': 'icsi' if is_icsi_payment else 'institute',
+                    'fee_type_display': 'ICSI Fee' if is_icsi_payment else 'Institute Fee',
                     'payment_choice': payment.payment_mode,
-                    'payment_type': getattr(admission, 'payment_type', 'full'),
-                    'payment_type_display': admission.get_payment_type_display() if hasattr(admission, 'get_payment_type_display') else '',
+                    'payment_type': 'icsi_fees' if is_icsi_payment else getattr(admission, 'payment_type', 'full'),
+                    'payment_type_display': (
+                        'ICSI Fees'
+                        if is_icsi_payment
+                        else (admission.get_payment_type_display() if hasattr(admission, 'get_payment_type_display') else '')
+                    ),
                     'amount': float(payment.amount),
+                    'amount_to_pay': float(payment.amount),
                     'total_fees': float(getattr(admission, 'total_fees', 0) or 0),
                     'remaining_fees': float(getattr(admission, 'remaining_fees', 0) or 0),
                     'transaction_id': payment.transaction_ref,
@@ -1954,8 +2165,13 @@ class PaymentVerifyView(APIView):
                     'date': timezone.now().date().isoformat(),
                     'payment_screenshot': proof_url,
                     'payment_proof': proof_url,
-                    'note': payment.note or 'Payment rejected in Student Fees.',
-                })
+                    'note': payment.note or ('ICSI payment rejected in Student Fees.' if is_icsi_payment else 'Payment rejected in Student Fees.'),
+                }
+                if is_icsi_payment:
+                    rejected_history_payload['icsi_fees_total'] = float(admission.icsi_fees_total)
+                    rejected_history_payload['icsi_fees_paid'] = float(admission.icsi_fees_paid)
+                    rejected_history_payload['icsi_fees_remaining'] = float(admission.icsi_fees_remaining)
+                admission.update_current_payment_history_entry('payment_rejected', rejected_history_payload)
 
             recipients = []
             if payment.student:
@@ -2867,11 +3083,73 @@ class MyFeesAPIView(APIView):
         payment_serializer = PaymentListSerializer(payments, many=True, context={'request': request})
         refund_serializer = RefundListSerializer(refunds, many=True, context={'request': request})
         
-        # Summary
-        total_billed = student_fees.aggregate(total=Sum('total_amount'))['total'] or 0
-        total_discount = student_fees.aggregate(total=Sum('discount'))['total'] or 0
-        total_paid = student_fees.aggregate(total=Sum('amount_paid'))['total'] or 0
-        total_due = max(0, total_billed - total_discount - total_paid)
+        # Summary (Institute Fees — strictly separate from ICSI Fees)
+        total_billed = student_fees.aggregate(total=Sum('total_amount'))['total'] or Decimal('0')
+        total_discount = student_fees.aggregate(total=Sum('discount'))['total'] or Decimal('0')
+        total_paid = student_fees.aggregate(total=Sum('amount_paid'))['total'] or Decimal('0')
+        total_due = max(Decimal('0'), Decimal(str(total_billed)) - Decimal(str(total_discount)) - Decimal(str(total_paid)))
+
+        # Separate ICSI Fees Summary (applicable when student chose pay_through_institute)
+        admission = getattr(student, 'admission', None)
+        icsi_fees_payment = getattr(admission, 'icsi_fees_payment', None) if admission else None
+        primary_sf = student_fees.first()
+        primary_fs = primary_sf.fee_structure if primary_sf else (getattr(admission, 'fee_structure', None) if admission else None)
+        icsi_components = get_icsi_fee_components(primary_fs, admission=admission)
+
+        icsi_fees_total = student_fees.aggregate(total=Sum('icsi_total_amount'))['total'] or Decimal('0')
+        if icsi_fees_total <= Decimal('0') and icsi_components['total'] > Decimal('0'):
+            icsi_fees_total = icsi_components['total']
+        icsi_fees_paid = student_fees.aggregate(total=Sum('icsi_amount_paid'))['total'] or Decimal('0')
+        icsi_fees_remaining = max(Decimal('0'), Decimal(str(icsi_fees_total)) - Decimal(str(icsi_fees_paid)))
+
+        icsi_pending_qs = payments.filter(fee_type='icsi', status__in=PENDING_PAYMENT_STATUSES).order_by('-created_at')
+        pending_icsi_statuses = set(icsi_pending_qs.values_list('status', flat=True))
+        icsi_fees_status = compute_icsi_fee_status(
+            icsi_fees_total, icsi_fees_paid, pending_statuses=pending_icsi_statuses
+        )
+        latest_pending_icsi = icsi_pending_qs.first()
+        pending_icsi_payment_data = None
+        if latest_pending_icsi is not None:
+            p_icsi_proof = None
+            if latest_pending_icsi.payment_proof:
+                try:
+                    p_icsi_proof = request.build_absolute_uri(latest_pending_icsi.payment_proof.url)
+                except Exception:
+                    p_icsi_proof = str(latest_pending_icsi.payment_proof)
+            pending_icsi_payment_data = {
+                'payment_id': str(latest_pending_icsi.id),
+                'receipt_number': latest_pending_icsi.receipt_number,
+                'amount': float(latest_pending_icsi.amount),
+                'payment_mode': latest_pending_icsi.payment_mode,
+                'status': latest_pending_icsi.status,
+                'status_display': latest_pending_icsi.get_status_display(),
+                'payment_proof_url': p_icsi_proof,
+                'payment_date': latest_pending_icsi.payment_date.isoformat() if latest_pending_icsi.payment_date else None,
+            }
+
+        icsi_fee_options = None
+        if icsi_fees_total > Decimal('0'):
+            icsi_fee_options = {
+                'icsi_fees_payment': icsi_fees_payment,
+                'total_amount': float(icsi_fees_total),
+                'amount_paid': float(icsi_fees_paid),
+                'amount_due': float(icsi_fees_remaining),
+                'icsi_registration_fees': float(icsi_components['icsi_registration_fees']),
+                'icsi_exam_fees': float(icsi_components['icsi_exam_fees']),
+                'status': icsi_fees_status,
+                'payment_type': 'icsi_fees',
+                'payment_choices': [
+                    {'key': 'cash', 'label': 'Cash'},
+                ],
+                'has_pending_payment': latest_pending_icsi is not None,
+                'pending_payment': pending_icsi_payment_data,
+                'instruction': (
+                    f"ICSI fees of ₹{float(icsi_fees_remaining):,.0f} must be paid in Cash. "
+                    "Submit POST /api/v1/fees/my-fees/ with payment_type='icsi_fees', payment_choice='cash', and upload payment_proof."
+                    if icsi_fees_remaining > Decimal('0')
+                    else "ICSI fees have been paid."
+                ),
+            }
 
         admission_id = getattr(student, 'admission_id', None)
         admission_number = getattr(student, 'admission_number', None)
@@ -2973,8 +3251,13 @@ class MyFeesAPIView(APIView):
                         p_proof = request.build_absolute_uri(p.payment_proof.url) if request else p.payment_proof.url
                     except Exception:
                         p_proof = str(p.payment_proof)
+                p_fee_type = getattr(p, 'fee_type', 'institute') or 'institute'
                 payment_history.append({
                     'event': 'payment_approved' if p.status in FINAL_APPROVED_PAYMENT_STATUSES else ('payment_rejected' if p.status == 'rejected' else ('payment_received' if p.status == 'received' else 'payment_approval_pending')),
+                    'fee_type': p_fee_type,
+                    'fee_type_display': 'ICSI Fee' if p_fee_type == 'icsi' else 'Institute Fee',
+                    'payment_type': 'icsi_fees' if p_fee_type == 'icsi' else 'full_payment',
+                    'payment_type_display': 'ICSI Fees' if p_fee_type == 'icsi' else 'Full Payment',
                     'payment_choice': p.payment_mode,
                     'payment_choice_display': p.payment_mode.title() if p.payment_mode else 'N/A',
                     'amount': float(p.amount),
@@ -2990,6 +3273,9 @@ class MyFeesAPIView(APIView):
                     'remaining_fees': float(total_due),
                 })
 
+        is_institute_fees_paid = (total_due == 0 and not has_unpaid_installments)
+        is_icsi_fees_paid = (icsi_fees_remaining == 0)
+
         return Response({
             'success': True, 
             'role': role, 
@@ -3000,15 +3286,23 @@ class MyFeesAPIView(APIView):
             'data': {
                 'admission_id': admission_id,
                 'admission_number': admission_number,
-                'is_fully_paid': (total_due == 0 and not has_unpaid_installments),
+                'is_fully_paid': (is_institute_fees_paid and is_icsi_fees_paid),
+                'is_institute_fees_paid': is_institute_fees_paid,
+                'is_icsi_fees_paid': is_icsi_fees_paid,
                 'summary': {
                     'total_billed': total_billed,
                     'total_discount': total_discount,
                     'total_paid': total_paid,
                     'total_due': total_due,
+                    'icsi_fees_payment': icsi_fees_payment,
+                    'icsi_fees_total': icsi_fees_total,
+                    'icsi_fees_paid': icsi_fees_paid,
+                    'icsi_fees_remaining': icsi_fees_remaining,
+                    'icsi_fees_status': icsi_fees_status,
                 },
                 'finance_notice': finance_notice,
                 'remaining_fee_options': remaining_fee_options,
+                'icsi_fee_options': icsi_fee_options,
                 'installment_payment_options': installment_payment_options,
                 'fees': fee_serializer.data,
                 'installments': installments_data,
@@ -3057,25 +3351,224 @@ class MyFeesAPIView(APIView):
 
         installment_item_id = request.data.get('installment_item_id') or request.data.get('installment_item')
         raw_payment_type = (request.data.get('payment_type') or '').strip().lower()
-        if raw_payment_type:
+        if raw_payment_type in ('icsi', 'icsi_fee', 'icsi_fees'):
+            payment_type = 'icsi_fees'
+        elif raw_payment_type:
             payment_type = raw_payment_type
         elif installment_item_id:
             payment_type = 'installment'
         else:
             payment_type = 'full_payment'
 
-        payment_choice = (request.data.get('payment_choice') or request.data.get('payment_mode') or 'online').strip().lower()
+        default_choice = 'cash' if payment_type == 'icsi_fees' else 'online'
+        payment_choice = (request.data.get('payment_choice') or request.data.get('payment_mode') or default_choice).strip().lower()
 
         # Validate payment_type
-        if payment_type not in ('full_payment', 'finance', 'installment'):
+        if payment_type not in ('full_payment', 'finance', 'installment', 'icsi_fees'):
             return Response({
                 'success': False,
-                'message': "Invalid payment_type. Must be 'full_payment', 'finance', or 'installment'."
+                'message': "Invalid payment_type. Must be 'full_payment', 'finance', 'installment', or 'icsi_fees'."
             }, status=status.HTTP_400_BAD_REQUEST)
 
         installment_item = None
         installment_label = None
         student_fee_id_param = request.data.get('student_fee_id')
+
+        # ── 0. Separate ICSI Fee Cash Payment Flow ────────────────────────────
+        if payment_type == 'icsi_fees':
+            if payment_choice != 'cash':
+                return Response({
+                    'success': False,
+                    'message': "ICSI fees can only be paid via cash (payment_choice='cash').",
+                }, status=status.HTTP_400_BAD_REQUEST)
+
+            if student_fee_id_param:
+                student_fee = StudentFee.objects.select_related('fee_structure').filter(
+                    id=student_fee_id_param, student=student
+                ).first()
+            else:
+                student_fee = StudentFee.objects.select_related('fee_structure').filter(
+                    student=student
+                ).order_by('-created_at').first()
+            if not student_fee:
+                return Response({'success': False, 'message': 'No student fee record found.'}, status=404)
+
+            admission = getattr(student, 'admission', None)
+            icsi_total = Decimal(str(student_fee.icsi_total_amount or 0))
+            if icsi_total <= Decimal('0') and admission is not None:
+                inferred_icsi = get_applicable_icsi_fee(student_fee.fee_structure, admission=admission)
+                if inferred_icsi > Decimal('0'):
+                    student_fee.icsi_total_amount = inferred_icsi
+                    student_fee.icsi_status = 'pending' if Decimal(str(student_fee.icsi_amount_paid or 0)) <= Decimal('0') else student_fee.icsi_status
+                    student_fee.save(update_fields=['icsi_total_amount', 'icsi_status', 'updated_at'])
+                    icsi_total = inferred_icsi
+
+            if icsi_total <= Decimal('0'):
+                return Response({
+                    'success': False,
+                    'message': 'No ICSI fees are payable through the institute for this enrollment.',
+                }, status=status.HTTP_400_BAD_REQUEST)
+
+            icsi_paid = Decimal(str(student_fee.icsi_amount_paid or 0))
+            icsi_remaining = max(Decimal('0'), icsi_total - icsi_paid)
+            if icsi_remaining <= Decimal('0'):
+                return Response({
+                    'success': False,
+                    'message': 'ICSI fees have already been fully paid.',
+                    'data': {
+                        'icsi_fees_total': float(icsi_total),
+                        'icsi_fees_paid': float(icsi_paid),
+                        'icsi_fees_remaining': 0.0,
+                        'icsi_fees_status': 'paid',
+                    },
+                }, status=status.HTTP_400_BAD_REQUEST)
+
+            pending_icsi_qs = Payment.objects.filter(
+                student_fee=student_fee,
+                fee_type='icsi',
+                status__in=PENDING_PAYMENT_STATUSES,
+            ).order_by('-created_at')
+            pending_icsi_sum = pending_icsi_qs.aggregate(total=Sum('amount'))['total'] or Decimal('0')
+            available_icsi_due = max(Decimal('0'), icsi_remaining - Decimal(str(pending_icsi_sum)))
+            if available_icsi_due <= Decimal('0'):
+                existing_pending = pending_icsi_qs.first()
+                return Response({
+                    'success': False,
+                    'message': 'An ICSI cash payment proof is already submitted and pending approval.',
+                    'data': {
+                        'payment_id': str(existing_pending.id) if existing_pending else None,
+                        'receipt_number': existing_pending.receipt_number if existing_pending else None,
+                        'amount': float(existing_pending.amount) if existing_pending else float(pending_icsi_sum),
+                        'payment_mode': 'cash',
+                        'fee_type': 'icsi',
+                        'status': existing_pending.status if existing_pending else 'approval_pending',
+                    },
+                }, status=status.HTTP_409_CONFLICT)
+
+            raw_amount = request.data.get('amount')
+            if raw_amount is not None and str(raw_amount).strip() != '':
+                try:
+                    amount_to_pay = Decimal(str(raw_amount))
+                except Exception:
+                    return Response({
+                        'success': False,
+                        'message': 'Please provide a valid ICSI payment amount.',
+                    }, status=status.HTTP_400_BAD_REQUEST)
+                if amount_to_pay <= Decimal('0'):
+                    return Response({
+                        'success': False,
+                        'message': 'ICSI payment amount must be greater than 0.',
+                    }, status=status.HTTP_400_BAD_REQUEST)
+                if amount_to_pay > available_icsi_due + Decimal('0.01'):
+                    return Response({
+                        'success': False,
+                        'message': f"ICSI payment amount (₹{amount_to_pay}) exceeds the remaining ICSI fee due (₹{available_icsi_due}).",
+                    }, status=status.HTTP_400_BAD_REQUEST)
+            else:
+                amount_to_pay = available_icsi_due
+
+            payment_proof = request.FILES.get('payment_proof') or request.FILES.get('payment_screenshot')
+            transaction_ref = (request.data.get('transaction_ref') or request.data.get('transaction_id') or '').strip()
+            payment_note = (request.data.get('payment_note') or request.data.get('note') or '').strip()
+
+            note_text = "ICSI fee payment (CASH) submitted by student."
+            if payment_note:
+                note_text += f" Note: {payment_note}"
+
+            payment = Payment.objects.create(
+                student=student,
+                admission=admission,
+                student_fee=student_fee,
+                installment_item=None,
+                fee_type='icsi',
+                amount=amount_to_pay,
+                payment_mode='cash',
+                transaction_ref=transaction_ref,
+                payment_proof=payment_proof,
+                status='approval_pending',
+                payment_date=timezone.now().date(),
+                note=note_text,
+            )
+
+            proof_url = None
+            if payment.payment_proof:
+                try:
+                    proof_url = request.build_absolute_uri(payment.payment_proof.url)
+                except Exception:
+                    proof_url = str(payment.payment_proof)
+
+            if admission is not None:
+                admission.add_payment_history_entry('payment_approval_pending', {
+                    'fee_type': 'icsi',
+                    'fee_type_display': 'ICSI Fee',
+                    'payment_choice': 'cash',
+                    'payment_type': 'icsi_fees',
+                    'payment_type_display': 'ICSI Fees',
+                    'amount': float(amount_to_pay),
+                    'amount_to_pay': float(amount_to_pay),
+                    'icsi_fees_total': float(icsi_total),
+                    'icsi_fees_paid': float(icsi_paid),
+                    'icsi_fees_remaining': float(icsi_remaining),
+                    'transaction_id': transaction_ref,
+                    'receipt_number': payment.receipt_number,
+                    'status': 'approval_pending',
+                    'payment_screenshot': proof_url,
+                    'payment_proof': proof_url,
+                    'date': timezone.now().date().isoformat(),
+                    'note': note_text,
+                })
+
+            try:
+                from core.utils import notify_users_by_role
+                notify_users_by_role(
+                    roles=['front_desk', 'accountant', 'super_admin'],
+                    title='ICSI Fee Cash Payment Proof Submitted',
+                    body=(
+                        f"Student {student.full_name} submitted ICSI fee cash payment proof of "
+                        f"₹{float(amount_to_pay):,.0f}. Ref: {transaction_ref or 'N/A'}. Pending approval."
+                    ),
+                    organization=student.branch.organization if getattr(student, 'branch', None) else None,
+                    branch=student.branch if getattr(student, 'branch', None) else None,
+                    metadata={
+                        'payment_id': str(payment.id),
+                        'admission_id': str(admission.id) if admission else '',
+                        'fee_type': 'icsi',
+                        'type': 'payment_approval_pending',
+                    },
+                    notification_type='fees',
+                    action_required=True,
+                )
+            except Exception as notify_err:
+                logger.error(f"Failed to notify staff of ICSI cash payment: {notify_err}")
+
+            return Response({
+                'success': True,
+                'payment_type': 'icsi_fees',
+                'payment_choice': 'cash',
+                'fee_type': 'icsi',
+                'message': (
+                    'ICSI fee cash payment proof submitted successfully! '
+                    'It is pending verification by Front Desk / Accountant and final approval by Super Admin.'
+                ),
+                'data': {
+                    'payment_id': str(payment.id),
+                    'receipt_number': payment.receipt_number,
+                    'student_id': str(student.id),
+                    'admission_id': getattr(student, 'admission_id', None),
+                    'student_fee_id': str(student_fee.id),
+                    'fee_type': 'icsi',
+                    'fee_type_display': 'ICSI Fee',
+                    'payment_type': 'icsi_fees',
+                    'payment_type_display': 'ICSI Fees',
+                    'amount': float(payment.amount),
+                    'payment_mode': payment.payment_mode,
+                    'transaction_ref': payment.transaction_ref,
+                    'status': payment.status,
+                    'status_display': payment.get_status_display(),
+                    'payment_date': payment.payment_date.isoformat(),
+                    'payment_proof_url': proof_url,
+                },
+            }, status=status.HTTP_201_CREATED)
 
         if payment_type == 'installment':
             if installment_item_id:
@@ -3502,13 +3995,19 @@ class MyFeesAPIView(APIView):
         )
 
         if getattr(student, 'admission', None):
+            offline_proof_url = request.build_absolute_uri(payment.payment_proof.url) if payment.payment_proof else None
             offline_history_payload = {
+                'fee_type': 'institute',
+                'fee_type_display': 'Institute Fee',
                 'payment_choice': payment_choice,
                 'payment_type': payment_type,
+                'amount': float(amount_to_pay),
                 'amount_to_pay': float(amount_to_pay),
                 'transaction_id': transaction_ref,
                 'receipt_number': payment.receipt_number,
                 'status': 'approval_pending',
+                'payment_screenshot': offline_proof_url,
+                'payment_proof': offline_proof_url,
                 'date': timezone.now().date().isoformat(),
                 'note': note_text,
             }
