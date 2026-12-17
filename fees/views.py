@@ -3132,6 +3132,9 @@ class MyFeesAPIView(APIView):
             icsi_fee_options = {
                 'icsi_fees_payment': icsi_fees_payment,
                 'total_amount': float(icsi_fees_total),
+                'base_total_amount': float(icsi_components['base_total']),
+                'icsi_discount_percent': float(icsi_components['discount_percent']),
+                'is_sc_st_concession': icsi_components['is_sc_st_concession'],
                 'amount_paid': float(icsi_fees_paid),
                 'amount_due': float(icsi_fees_remaining),
                 'icsi_registration_fees': float(icsi_components['icsi_registration_fees']),
@@ -3144,7 +3147,9 @@ class MyFeesAPIView(APIView):
                 'has_pending_payment': latest_pending_icsi is not None,
                 'pending_payment': pending_icsi_payment_data,
                 'instruction': (
-                    f"ICSI fees of ₹{float(icsi_fees_remaining):,.0f} must be paid in Cash. "
+                    f"ICSI fees of ₹{float(icsi_fees_remaining):,.0f}"
+                    f"{' (50% SC/ST concession applied)' if icsi_components['is_sc_st_concession'] else ''} "
+                    "must be paid in Cash. "
                     "Submit POST /api/v1/fees/my-fees/ with payment_type='icsi_fees', payment_choice='cash', and upload payment_proof."
                     if icsi_fees_remaining > Decimal('0')
                     else "ICSI fees have been paid."
@@ -3295,6 +3300,7 @@ class MyFeesAPIView(APIView):
                     'total_paid': total_paid,
                     'total_due': total_due,
                     'icsi_fees_payment': icsi_fees_payment,
+                    'icsi_discount_percent': float(icsi_components['discount_percent']),
                     'icsi_fees_total': icsi_fees_total,
                     'icsi_fees_paid': icsi_fees_paid,
                     'icsi_fees_remaining': icsi_fees_remaining,

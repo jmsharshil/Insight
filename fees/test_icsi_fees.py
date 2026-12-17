@@ -87,13 +87,14 @@ class ICSIFeesCashFlowTest(TestCase):
             icsi_exam_fees=Decimal('1500.00'),
         )
 
-    def _create_enrolled_student(self, icsi_choice='pay_through_institute', email='cseet_student@example.com', user=None):
+    def _create_enrolled_student(self, icsi_choice='pay_through_institute', email='cseet_student@example.com', user=None, category='gen'):
         user = user or self.student_user
         admission = Admission.objects.create(
             first_name='Aarav',
             surname='Mehta',
             email=email,
             phone_student='9876543210',
+            category=category,
             course='cseet',
             batch_attempt='may',
             attempt_year=2026,
@@ -114,7 +115,7 @@ class ICSIFeesCashFlowTest(TestCase):
             father_name='Suresh',
             mother_name='Kavita',
             dob=date(2005, 3, 15),
-            category='general',
+            category=category,
             email=email,
             phone_student='9876543210',
             phone_father='9876543211',
@@ -469,3 +470,116 @@ class ICSIFeesCashFlowTest(TestCase):
         self.assertEqual(data['fee_type'], 'icsi')
         self.assertEqual(data['payment_type'], 'icsi_fees')
         self.assertEqual(data['status'], 'approval_pending')
+
+    @patch('fees.views.send_payment_receipt')
+    @patch('core.utils.notify_users_by_role')
+    def test_sc_st_category_gets_50_percent_icsi_fee_concession_end_to_end(self, mock_notify, mock_receipt):
+        admission, student, student_fee = self._create_enrolled_student(
+            icsi_choice='pay_through_institute',
+            category='sc_st',
+        )
+        student_fee.refresh_from_db()
+
+        # Institute fees remain 50,000 (10,000 paid, 40,000 remaining); ICSI fees are 50% = 4,500
+        self.assertEqual(student_fee.total_amount, Decimal('50000.00'))
+        self.assertEqual(student_fee.amount_due, Decimal('40000.00'))
+        self.assertEqual(student_fee.icsi_total_amount, Decimal('4500.00'))
+        self.assertEqual(student_fee.icsi_amount_paid, Decimal('0.00'))
+        self.assertEqual(student_fee.icsi_amount_due, Decimal('4500.00'))
+        self.assertEqual(student_fee.icsi_status, 'pending')
+
+        # Admission detail API exposes 50% discounted ICSI fees
+        adm_res = self.admin_client.get(f'/api/v1/admissions/{admission.id}/')
+        self.assertEqual(adm_res.status_code, 200)
+        adm_data = adm_res.json()['data']
+        self.assertEqual(adm_data['category'], 'sc_st')
+        self.assertEqual(adm_data['icsi_discount_percent'], 50)
+        self.assertEqual(adm_data['icsi_registration_fees'], '3750.00')
+        self.assertEqual(adm_data['icsi_exam_fees'], '750.00')
+        self.assertEqual(adm_data['icsi_fees_total'], '4500.00')
+        self.assertEqual(adm_data['icsi_fees_remaining'], '4500.00')
+        self.assertEqual(adm_data['icsi_fees_status'], 'pending')
+
+        # Admission payment setup API also returns 50% discounted ICSI fees
+        setup_res = self.admin_client.post(
+            f'/api/v1/admissions/{admission.id}/setup/',
+            {'payment_choice': 'cash', 'payment_type': 'token', 'icsi_fees_payment': 'pay_through_institute'},
+            content_type='application/json',
+        )
+        self.assertEqual(setup_res.status_code, 200)
+        setup_data = setup_res.json()['data']
+        self.assertEqual(setup_data['category'], 'sc_st')
+        self.assertEqual(setup_data['icsi_discount_percent'], 50)
+        self.assertEqual(Decimal(str(setup_data['icsi_registration_fees'])), Decimal('3750.00'))
+        self.assertEqual(Decimal(str(setup_data['icsi_exam_fees'])), Decimal('750.00'))
+        self.assertEqual(Decimal(str(setup_data['icsi_fees_total'])), Decimal('4500.00'))
+
+        # Grouped payment detail API reflects 4,500 ICSI fee
+        pay_detail = self.admin_client.get(f'/api/v1/payments/{admission.id}/').json()['data']
+        self.assertEqual(pay_detail['total_fees'], '50000.00')
+        self.assertEqual(pay_detail['remaining_fees'], '40000.00')
+        self.assertEqual(pay_detail['icsi_fees_total'], '4500.00')
+        self.assertEqual(pay_detail['icsi_fees_remaining'], '4500.00')
+        self.assertEqual(pay_detail['icsi_fees_status'], 'pending')
+
+        # My Fees API reflects 50% SC/ST concession (3,750 + 750 = 4,500)
+        my_fees = self.student_client.get('/api/v1/fees/my-fees/').json()['data']
+        self.assertEqual(Decimal(str(my_fees['summary']['icsi_fees_total'])), Decimal('4500.00'))
+        self.assertEqual(my_fees['summary']['icsi_discount_percent'], 50.0)
+        self.assertEqual(my_fees['icsi_fee_options']['total_amount'], 4500.0)
+        self.assertEqual(my_fees['icsi_fee_options']['base_total_amount'], 9000.0)
+        self.assertEqual(my_fees['icsi_fee_options']['icsi_registration_fees'], 3750.0)
+        self.assertEqual(my_fees['icsi_fee_options']['icsi_exam_fees'], 750.0)
+        self.assertEqual(my_fees['icsi_fee_options']['icsi_discount_percent'], 50.0)
+        self.assertTrue(my_fees['icsi_fee_options']['is_sc_st_concession'])
+
+        # Overpaying 9,000 for an SC/ST student is blocked
+        over_res = self.student_client.post('/api/v1/fees/my-fees/', {
+            'payment_type': 'icsi_fees',
+            'payment_choice': 'cash',
+            'amount': '9000.00',
+        })
+        self.assertEqual(over_res.status_code, 400)
+
+        # Submitting without explicit amount defaults to 4,500 and enters 2-stage Cash flow
+        submit_res = self.student_client.post('/api/v1/fees/my-fees/', {
+            'payment_type': 'icsi_fees',
+            'payment_choice': 'cash',
+            'transaction_ref': 'ICSI-SCST-01',
+        })
+        self.assertEqual(submit_res.status_code, 201)
+        self.assertEqual(submit_res.json()['data']['amount'], 4500.0)
+        icsi_payment_id = submit_res.json()['data']['payment_id']
+
+        # Front desk marks received -> Super Admin marks approved
+        rec_res = self.front_desk_client.post(
+            f'/api/v1/payments/{icsi_payment_id}/verify/',
+            {'status': 'received'},
+            content_type='application/json',
+        )
+        self.assertEqual(rec_res.status_code, 200)
+        app_res = self.admin_client.post(
+            f'/api/v1/payments/{icsi_payment_id}/verify/',
+            {'status': 'approved'},
+            content_type='application/json',
+        )
+        self.assertEqual(app_res.status_code, 200)
+
+        student_fee.refresh_from_db()
+        self.assertEqual(student_fee.icsi_amount_paid, Decimal('4500.00'))
+        self.assertEqual(student_fee.icsi_amount_due, Decimal('0.00'))
+        self.assertEqual(student_fee.icsi_status, 'paid')
+        # Institute fee still 40,000 remaining
+        self.assertEqual(student_fee.amount_due, Decimal('40000.00'))
+
+    def test_obc_category_pays_full_100_percent_icsi_fees(self):
+        admission, student, student_fee = self._create_enrolled_student(
+            icsi_choice='pay_through_institute',
+            category='obc',
+        )
+        student_fee.refresh_from_db()
+        self.assertEqual(student_fee.icsi_total_amount, Decimal('9000.00'))
+        self.assertEqual(admission.icsi_discount_percent, 0)
+        self.assertEqual(admission.icsi_registration_fees, Decimal('7500.00'))
+        self.assertEqual(admission.icsi_exam_fees, Decimal('1500.00'))
+

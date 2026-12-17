@@ -390,7 +390,7 @@ class Admission(models.Model):
 
     @property
     def icsi_fees_total(self):
-        """Total ICSI fees payable through institute (registration + exam). 0 if pay_yourself."""
+        """Total ICSI fees payable through institute (50% for SC/ST; 0 if pay_yourself)."""
         try:
             if hasattr(self, 'student_profile') and self.student_profile:
                 sf = self.student_profile.student_fees.first()
@@ -403,6 +403,33 @@ class Admission(models.Model):
             return get_applicable_icsi_fee(self.fee_structure, admission=self)
         except Exception:
             return Decimal('0')
+
+    @property
+    def icsi_registration_fees(self):
+        """Applicable ICSI registration fees (50% for SC/ST; 0 if pay_yourself)."""
+        try:
+            from fees.utils import get_icsi_fee_components
+            return get_icsi_fee_components(self.fee_structure, admission=self)['icsi_registration_fees']
+        except Exception:
+            return Decimal('0')
+
+    @property
+    def icsi_exam_fees(self):
+        """Applicable ICSI exam fees (50% for SC/ST; 0 if pay_yourself)."""
+        try:
+            from fees.utils import get_icsi_fee_components
+            return get_icsi_fee_components(self.fee_structure, admission=self)['icsi_exam_fees']
+        except Exception:
+            return Decimal('0')
+
+    @property
+    def icsi_discount_percent(self):
+        """Concession percentage applied to ICSI fees (50 for SC/ST, 0 otherwise)."""
+        try:
+            from fees.utils import get_icsi_fee_components
+            return int(get_icsi_fee_components(self.fee_structure, admission=self)['discount_percent'])
+        except Exception:
+            return 0
 
     @property
     def icsi_fees_paid(self):

@@ -1076,6 +1076,16 @@ class AdmissionListView(APIView):
                     'payment_choice_display':  admission.get_payment_choice_display(),
                     'total_fees':              admission.total_fees,
                     'remaining_fees':          admission.remaining_fees,
+                    'category':                admission.category,
+                    'icsi_fees_payment':       admission.icsi_fees_payment,
+                    'icsi_fees_payment_display': admission.get_icsi_fees_payment_display(),
+                    'icsi_registration_fees':  admission.icsi_registration_fees,
+                    'icsi_exam_fees':          admission.icsi_exam_fees,
+                    'icsi_discount_percent':   admission.icsi_discount_percent,
+                    'icsi_fees_total':         admission.icsi_fees_total,
+                    'icsi_fees_paid':          admission.icsi_fees_paid,
+                    'icsi_fees_remaining':     admission.icsi_fees_remaining,
+                    'icsi_fees_status':        admission.icsi_fees_status,
                     'is_paid':                 admission.is_paid,
                     'is_razorpay_paid':        admission.is_razorpay_paid,
                     'razorpay_payment_status': admission.razorpay_payment_status,
@@ -1395,6 +1405,16 @@ class AdmissionUpdateView(APIView):
                 ):
                     admission.payment_amount = new_amount
                     admission.save(update_fields=['payment_amount', 'updated_at'])
+            if fee_or_type_updated or 'category' in request.data:
+                if hasattr(admission, 'student_profile') and admission.student_profile:
+                    from fees.utils import get_applicable_icsi_fee
+                    for sf in admission.student_profile.student_fees.all():
+                        if _Dec(str(sf.icsi_amount_paid or 0)) <= _Dec('0'):
+                            new_icsi = get_applicable_icsi_fee(sf.fee_structure or admission.fee_structure, admission=admission)
+                            sf.icsi_total_amount = new_icsi
+                            sf.icsi_status = 'pending' if new_icsi > _Dec('0') else 'not_applicable'
+                            sf.save(update_fields=['icsi_total_amount', 'icsi_status', 'updated_at'])
+
             if fee_or_type_updated and admission.status in ('form_pending', 'payment_pending'):
                 amount_error = _configured_payment_amount_error(admission)
                 if amount_error:
@@ -1903,6 +1923,16 @@ class AdmissionPaymentSubmitView(APIView):
                     'payment_choice':          admission.payment_choice,
                     'total_fees':              admission.total_fees,
                     'remaining_fees':          admission.remaining_fees,
+                    'category':                admission.category,
+                    'icsi_fees_payment':       admission.icsi_fees_payment,
+                    'icsi_fees_payment_display': admission.get_icsi_fees_payment_display(),
+                    'icsi_registration_fees':  admission.icsi_registration_fees,
+                    'icsi_exam_fees':          admission.icsi_exam_fees,
+                    'icsi_discount_percent':   admission.icsi_discount_percent,
+                    'icsi_fees_total':         admission.icsi_fees_total,
+                    'icsi_fees_paid':          admission.icsi_fees_paid,
+                    'icsi_fees_remaining':     admission.icsi_fees_remaining,
+                    'icsi_fees_status':        admission.icsi_fees_status,
                     'is_paid':                 admission.is_paid,
                     'is_razorpay_paid':        admission.is_razorpay_paid,
                     'razorpay_payment_status': admission.razorpay_payment_status,
@@ -2111,6 +2141,11 @@ class AdmissionPaymentSetupView(APIView):
             admission.icsi_fees_payment = raw_icsi
             update_fields.append('icsi_fees_payment')
 
+        raw_category = data.get('category')
+        if raw_category and admission.category != raw_category:
+            admission.category = raw_category
+            update_fields.append('category')
+
         raw_fee_structure = data.get('fee_structure', data.get('fee_structure_id'))
         if isinstance(raw_fee_structure, dict):
             raw_fee_structure = raw_fee_structure.get('id')
@@ -2220,6 +2255,16 @@ class AdmissionPaymentSetupView(APIView):
                     'payment_choice_display':  admission.get_payment_choice_display(),
                     'total_fees':              admission.total_fees,
                     'remaining_fees':          admission.remaining_fees,
+                    'category':                admission.category,
+                    'icsi_fees_payment':       admission.icsi_fees_payment,
+                    'icsi_fees_payment_display': admission.get_icsi_fees_payment_display(),
+                    'icsi_registration_fees':  admission.icsi_registration_fees,
+                    'icsi_exam_fees':          admission.icsi_exam_fees,
+                    'icsi_discount_percent':   admission.icsi_discount_percent,
+                    'icsi_fees_total':         admission.icsi_fees_total,
+                    'icsi_fees_paid':          admission.icsi_fees_paid,
+                    'icsi_fees_remaining':     admission.icsi_fees_remaining,
+                    'icsi_fees_status':        admission.icsi_fees_status,
                     'is_paid':                 admission.is_paid,
                     'is_razorpay_paid':        admission.is_razorpay_paid,
                     'razorpay_payment_status': admission.razorpay_payment_status,
