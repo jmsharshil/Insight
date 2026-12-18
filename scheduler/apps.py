@@ -109,6 +109,12 @@ class SchedulerConfig(AppConfig):
         TaskScheduler.register("auto_start_sales_activities", auto_start_sales_activities)
         from batches.tasks import auto_activate_scheduled_batches
         TaskScheduler.register("auto_activate_scheduled_batches", auto_activate_scheduled_batches)
+        from fees.tasks import (
+            process_24h_fee_escalation_and_expired_links,
+            check_payment_link_expiry,
+        )
+        TaskScheduler.register("process_24h_fee_escalation_and_expired_links", process_24h_fee_escalation_and_expired_links)
+        TaskScheduler.register("check_payment_link_expiry", check_payment_link_expiry)
         print("[SCHEDULER APP] All task types registered.")
 
     @staticmethod
@@ -171,6 +177,15 @@ class SchedulerConfig(AppConfig):
                 f"[SCHEDULER APP] Cancelled {stale_count} stale "
                 f"detect_missing_scans_all_branches task(s) to re-schedule at correct time."
             )
+
+        # Cancel any stale 10-minute sweep task so the 1-minute interval takes effect on restart
+        stale_fee_tasks = ScheduledTask.objects.filter(
+            task_type="process_24h_fee_escalation_and_expired_links",
+            status="pending",
+            interval_seconds__gt=60,
+        )
+        if stale_fee_tasks.exists():
+            stale_fee_tasks.update(status="cancelled", updated_at=timezone.now())
 
         detect_missing_scans_delay = self._seconds_until_target_ist(22, 30)
         print(
@@ -262,6 +277,12 @@ class SchedulerConfig(AppConfig):
                 "task_type": "auto_activate_scheduled_batches",
                 "interval_seconds": 3600,        # hourly (activates batches on start_date & promotes completed upgrades)
                 "delay_seconds": 90,             # 90s after startup
+                "max_retries": 3,
+            },
+            {
+                "task_type": "process_24h_fee_escalation_and_expired_links",
+                "interval_seconds": 60,          # every 1 minute (24h fee escalation + expired Razorpay link WhatsApp alerts)
+                "delay_seconds": 30,             # 30s after startup
                 "max_retries": 3,
             },
         ]

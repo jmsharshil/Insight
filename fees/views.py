@@ -36,6 +36,9 @@ from .utils import (
     update_student_fee_status, mark_installment_paid, get_installment_plan_status,
     get_recipient_emails, get_fee_structure_installment_items,
     get_applicable_icsi_fee, get_icsi_fee_components, compute_icsi_fee_status,
+    sync_student_fee_after_24_hours, get_remaining_fee_link_expiry, get_student_fee_token_paid_at,
+    get_fee_timing_config, format_duration_label,
+    REMAINING_FEE_WINDOW_DAYS, AFTER_24H_WINDOW_HOURS,
 )
 from .services import send_payment_receipt
 
@@ -264,6 +267,8 @@ class StudentFeeByStudentView(APIView):
         student_fees = StudentFee.objects.select_related(
             'fee_structure'
         ).filter(student=student).order_by('-created_at')
+        for sf in student_fees:
+            sync_student_fee_after_24_hours(sf)
 
         # Summary
         total_billed = student_fees.aggregate(
@@ -662,6 +667,8 @@ def _build_grouped_payment_payloads(page_entries, include_payments=True):
             if p.student_fee_id and p.student_fee:
                 sf_map[p.student_fee_id] = p.student_fee
         student_fees = list(sf_map.values())
+        for sf in student_fees:
+            sync_student_fee_after_24_hours(sf)
 
         group_verified_rows = verified_by_group.get(g_key, [])
         institute_verified_rows = [r for r in group_verified_rows if (r.get('fee_type') or 'institute') != 'icsi']
@@ -1859,6 +1866,9 @@ class PaymentVerifyView(APIView):
                 payment.verified_at = now_ts
                 payment.save(update_fields=['status', 'bounced_at', 'bounce_reason', 'note', 'verified_by', 'verified_at'])
 
+                if payment.student_fee_id and getattr(payment, 'fee_type', 'institute') == 'institute':
+                    sync_student_fee_after_24_hours(payment.student_fee)
+
                 if admission:
                     admission.update_current_payment_history_entry('payment_bounced', {
                         'payment_choice': payment.payment_mode,
@@ -2132,6 +2142,9 @@ class PaymentVerifyView(APIView):
             payment.verified_by = request.user if request.user.is_authenticated else None
             payment.verified_at = timezone.now()
             payment.save(update_fields=['status', 'note', 'verified_by', 'verified_at'])
+
+            if payment.student_fee_id and not is_icsi_payment:
+                sync_student_fee_after_24_hours(payment.student_fee)
 
             _mark_payment_notifications_read(payment, admission=admission, is_final=True, action_status='rejected')
 
@@ -3072,6 +3085,8 @@ class MyFeesAPIView(APIView):
             return Response({'success': False, 'message': 'Student profile not found or access denied.'}, status=404)
             
         student_fees = StudentFee.objects.select_related('fee_structure').filter(student=student).order_by('-created_at')
+        for sf in student_fees:
+            sync_student_fee_after_24_hours(sf)
         payments = Payment.objects.filter(student=student).order_by('-payment_date', '-created_at')
         
         from .models import Refund
@@ -3168,21 +3183,24 @@ class MyFeesAPIView(APIView):
         finance_notice = None
         remaining_fee_options = None
 
+        timing_cfg = get_fee_timing_config()
+        window_days = timing_cfg['remaining_fee_window_days']
+
         if total_due > 0:
             # Enrolled date when credentials were generated & issued
             enrolled_datetime = getattr(student, 'enrolled_at', None) or getattr(student, 'created_at', None) or timezone.now()
             enrolled_date = enrolled_datetime.date() if hasattr(enrolled_datetime, 'date') else enrolled_datetime
 
-            finance_deadline_date = enrolled_date + timezone.timedelta(days=15)
+            finance_deadline_date = enrolled_date + timezone.timedelta(days=window_days)
             today = timezone.now().date()
             days_left = (finance_deadline_date - today).days
 
             if days_left > 0:
                 is_moved_to_finance = False
                 note_message = (
-                    f"Please pay your remaining fee of ₹{total_due:,.0f} within 15 days of receiving your login credentials "
+                    f"Please pay your remaining fee of ₹{total_due:,.0f} within {window_days} days of receiving your login credentials "
                     f"(deadline: {finance_deadline_date.strftime('%d %b %Y')}, {days_left} day(s) remaining). "
-                    "If not paid within 15 days, your fee balance will automatically be moved to the finance process."
+                    f"If not paid within {window_days} days, your fee balance will automatically be moved to the finance process."
                 )
             elif days_left == 0:
                 is_moved_to_finance = False
@@ -3194,7 +3212,7 @@ class MyFeesAPIView(APIView):
                 is_moved_to_finance = True
                 days_overdue = abs(days_left)
                 note_message = (
-                    f"The 15-day payment window for remaining fees expired on {finance_deadline_date.strftime('%d %b %Y')} "
+                    f"The {window_days}-day payment window for remaining fees expired on {finance_deadline_date.strftime('%d %b %Y')} "
                     f"({days_overdue} day(s) ago). Your remaining fee balance of ₹{total_due:,.0f} has been moved to the finance process. "
                     "Our finance team will coordinate the finance/loan process with you."
                 )
@@ -3281,6 +3299,35 @@ class MyFeesAPIView(APIView):
         is_institute_fees_paid = (total_due == 0 and not has_unpaid_installments)
         is_icsi_fees_paid = (icsi_fees_remaining == 0)
 
+        after_24h_fee_info = None
+        if primary_sf is not None and primary_fs is not None:
+            raw_after_24h = getattr(primary_fs, 'after_24_hours_till_15_days_amount', None)
+            if raw_after_24h is not None and Decimal(str(raw_after_24h)) > Decimal('0'):
+                token_ts = get_student_fee_token_paid_at(primary_sf)
+                deadline_24h_dt = (token_ts + timezone.timedelta(minutes=timing_cfg['fee_escalation_after_minutes'])) if token_ts else None
+                base_total = primary_sf.original_total_amount or primary_sf.total_amount
+                after_24h_dec = Decimal(str(raw_after_24h))
+                after_24h_fee_info = {
+                    'has_after_24h_tier': True,
+                    'after_24h_fee_applied': bool(primary_sf.after_24h_fee_applied),
+                    'after_24h_fee_applied_at': (
+                        primary_sf.after_24h_fee_applied_at.isoformat()
+                        if primary_sf.after_24h_fee_applied_at
+                        else None
+                    ),
+                    'original_total_amount': float(base_total),
+                    'after_24h_total_amount': float(after_24h_dec),
+                    'remaining_within_24h': float(max(Decimal('0'), Decimal(str(base_total)) - Decimal(str(primary_sf.discount or 0)) - Decimal(str(primary_sf.amount_paid or 0)))),
+                    'remaining_after_24h': float(max(Decimal('0'), after_24h_dec - Decimal(str(primary_sf.discount or 0)) - Decimal(str(primary_sf.amount_paid or 0)))),
+                    'token_paid_at': token_ts.isoformat() if token_ts else None,
+                    'deadline_24h': deadline_24h_dt.isoformat() if deadline_24h_dt else None,
+                    'next_link_expiry': (
+                        format_duration_label(timing_cfg['second_remaining_link_expiry_minutes'])
+                        if primary_sf.after_24h_fee_applied
+                        else format_duration_label(timing_cfg['first_remaining_link_expiry_minutes'])
+                    ),
+                }
+
         return Response({
             'success': True, 
             'role': role, 
@@ -3306,6 +3353,7 @@ class MyFeesAPIView(APIView):
                     'icsi_fees_remaining': icsi_fees_remaining,
                     'icsi_fees_status': icsi_fees_status,
                 },
+                'after_24h_fee_info': after_24h_fee_info,
                 'finance_notice': finance_notice,
                 'remaining_fee_options': remaining_fee_options,
                 'icsi_fee_options': icsi_fee_options,
@@ -3680,6 +3728,9 @@ class MyFeesAPIView(APIView):
             if not student_fee:
                 return Response({'success': False, 'message': 'No student fee record found.'}, status=404)
 
+            # Apply 24-hour fee escalation if >24h elapsed since token payment (for Online, Cash & Cheque)
+            sync_student_fee_after_24_hours(student_fee)
+
             amount_due = student_fee.amount_due
             if amount_due <= 0:
                 return Response({
@@ -3765,11 +3816,34 @@ class MyFeesAPIView(APIView):
                     )
 
                     if live_status in ('expired', 'cancelled'):
-                        # Dead link -> allow generating a fresh one or paying offline.
+                        # Dead link -> mark expired, notify once if expired, re-sync 24h fee, allow fresh link/offline.
                         pending_entry['status'] = live_status
                         pending_entry['whatsapp_sent'] = pending_entry.get('whatsapp_sent', False)
+                        already_notified = bool(pending_entry.get('expiry_notified'))
+                        if live_status == 'expired':
+                            pending_entry['expired_at'] = timezone.now().isoformat()
+                            pending_entry['expiry_notified'] = True
                         admission.payment_history = history
-                        admission.save(update_fields=['payment_history', 'updated_at'])
+                        upd_f = ['payment_history', 'updated_at']
+                        if admission.razorpay_payment_link_id == old_link_id:
+                            admission.razorpay_payment_link = None
+                            admission.razorpay_payment_link_id = None
+                            upd_f.extend(['razorpay_payment_link', 'razorpay_payment_link_id'])
+                        admission.save(update_fields=upd_f)
+                        if live_status == 'expired':
+                            if installment_item is None:
+                                sync_student_fee_after_24_hours(student_fee)
+                                amount_due = student_fee.amount_due
+                                target_amount = Decimal(str(amount_due))
+                            if not already_notified:
+                                from .razorpay_service import send_payment_link_expired_whatsapp
+                                send_payment_link_expired_whatsapp(
+                                    admission=admission,
+                                    student=student,
+                                    amount=pending_amount,
+                                    remaining_amount=target_amount,
+                                    is_enrolled_student=True,
+                                )
                     elif live_status == 'paid' and same_target:
                         return Response({
                             'success': False,
@@ -3829,6 +3903,18 @@ class MyFeesAPIView(APIView):
             }
             if installment_item is not None:
                 notes['installment_item_id'] = str(installment_item.id)
+                inst_mins = get_fee_timing_config()['second_remaining_link_expiry_minutes']
+                expires_at_dt = timezone.now() + timezone.timedelta(minutes=inst_mins)
+                link_expiry_info = {
+                    'expire_by': int(expires_at_dt.timestamp()),
+                    'expires_at': expires_at_dt,
+                    'expiry_label': format_duration_label(inst_mins),
+                    'fee_tier': 'installment',
+                }
+            else:
+                link_expiry_info = get_remaining_fee_link_expiry(student_fee)
+                target_amount = Decimal(str(student_fee.amount_due))
+                notes['fee_tier'] = link_expiry_info['fee_tier']
 
             result = create_payment_link(
                 amount=float(target_amount),
@@ -3838,6 +3924,7 @@ class MyFeesAPIView(APIView):
                 customer_contact=clean_phone,
                 description=description,
                 notes=notes,
+                expire_by=link_expiry_info['expire_by'],
             )
 
             if not result.get('success'):
@@ -3850,29 +3937,49 @@ class MyFeesAPIView(APIView):
             rp_data = result.get('data', {})
             link_url = rp_data.get('short_url') or rp_data.get('url') or ''
             link_id = rp_data.get('id')
+            effective_expire_by = int(rp_data.get('expire_by') or link_expiry_info['expire_by'])
+            effective_expires_at = link_expiry_info['expires_at'].isoformat()
 
             if getattr(student, 'admission', None):
                 student.admission.razorpay_payment_link = link_url
                 student.admission.razorpay_payment_link_id = link_id
                 student.admission.save(update_fields=['razorpay_payment_link', 'razorpay_payment_link_id', 'updated_at'])
                 history_payload = {
+                    'fee_type': 'institute',
+                    'fee_type_display': 'Institute Fee',
+                    'link_scope': 'student_fee',
+                    'student_fee_id': str(student_fee.id),
                     'payment_choice': 'online',
                     'payment_type': payment_type,
                     'amount': float(target_amount),
                     'razorpay_payment_link': link_url,
                     'razorpay_payment_link_id': link_id,
+                    'expire_by': effective_expire_by,
+                    'expires_at': effective_expires_at,
+                    'expiry_label': link_expiry_info['expiry_label'],
+                    'fee_tier': link_expiry_info['fee_tier'],
                     'status': 'payment_pending',
                     'date': timezone.now().date().isoformat(),
                     'note': (
                         f'{installment_label} payment link generated via Razorpay.'
                         if installment_item is not None
-                        else 'Remaining fee payment link generated via Razorpay.'
+                        else f"Remaining fee payment link generated via Razorpay (expires in {link_expiry_info['expiry_label']})."
                     ),
                 }
                 if installment_item is not None:
                     history_payload['installment_item_id'] = str(installment_item.id)
                     history_payload['installment_label'] = installment_label
                 student.admission.add_payment_history_entry('payment_link_created', history_payload)
+                try:
+                    from .tasks import schedule_payment_link_expiry_check
+                    schedule_payment_link_expiry_check(
+                        link_id=link_id,
+                        expire_by=effective_expire_by,
+                        admission_id=student.admission.id,
+                        student_fee_id=student_fee.id,
+                    )
+                except Exception as sched_err:
+                    logger.warning(f"[MyFees] Failed scheduling expiry check for {link_id}: {sched_err}")
 
             # Send WhatsApp razorpay_link template to student if phone is available
             recipient_phone = clean_phone or getattr(student, 'phone_student', None) or (getattr(student.admission, 'phone_student', None) if getattr(student, 'admission', None) else None)
@@ -3921,6 +4028,10 @@ class MyFeesAPIView(APIView):
                 'amount': float(target_amount),
                 'payment_link_url': link_url,
                 'payment_link_id': link_id,
+                'expire_by': effective_expire_by,
+                'expires_at': effective_expires_at,
+                'expiry_label': link_expiry_info['expiry_label'],
+                'fee_tier': link_expiry_info['fee_tier'],
                 'payment_mode': 'online',
                 'status': 'link_generated',
             }
@@ -4177,6 +4288,13 @@ class RazorpayGeneratePaymentLinkView(APIView):
         }
         if installment_item is not None:
             notes['installment_item_id'] = str(installment_item.id)
+            inst_mins = get_fee_timing_config()['second_remaining_link_expiry_minutes']
+            expires_at_dt = timezone.now() + timezone.timedelta(minutes=inst_mins)
+            gen_expire_by = int(expires_at_dt.timestamp())
+        else:
+            gen_expiry_info = get_remaining_fee_link_expiry(sf)
+            gen_expire_by = gen_expiry_info['expire_by']
+            expires_at_dt = gen_expiry_info['expires_at']
 
         result = create_payment_link(
             amount               = amount,
@@ -4186,12 +4304,14 @@ class RazorpayGeneratePaymentLinkView(APIView):
             customer_contact     = student.phone or '',
             description          = f"Fee Payment — {fee_structure.name if fee_structure else 'Insight Institute'}",
             notes                = notes,
+            expire_by            = gen_expire_by,
         )
 
         if not result['success']:
             return Response({'success': False, 'message': result['error'], 'detail': result.get('detail')}, status=502)
 
         rp = result['data']
+        effective_gen_expire_by = int(rp.get('expire_by') or gen_expire_by)
 
         # Persist link back to admission record if available
         try:
@@ -4199,6 +4319,29 @@ class RazorpayGeneratePaymentLinkView(APIView):
                 admission.razorpay_payment_link    = rp.get('short_url', '')
                 admission.razorpay_payment_link_id = rp.get('id', '')
                 admission.save(update_fields=['razorpay_payment_link', 'razorpay_payment_link_id', 'updated_at'])
+                admission.add_payment_history_entry('payment_link_created', {
+                    'fee_type': 'institute',
+                    'fee_type_display': 'Institute Fee',
+                    'link_scope': 'student_fee',
+                    'student_fee_id': str(sf.id),
+                    'payment_choice': 'online',
+                    'payment_type': str(payment_type),
+                    'amount': float(amount),
+                    'razorpay_payment_link': rp.get('short_url', ''),
+                    'razorpay_payment_link_id': rp.get('id', ''),
+                    'expire_by': effective_gen_expire_by,
+                    'expires_at': expires_at_dt.isoformat(),
+                    'status': 'payment_pending',
+                    'date': timezone.now().date().isoformat(),
+                    'note': 'Payment link generated via Razorpay.',
+                })
+                from .tasks import schedule_payment_link_expiry_check
+                schedule_payment_link_expiry_check(
+                    link_id=rp.get('id', ''),
+                    expire_by=effective_gen_expire_by,
+                    admission_id=admission.id,
+                    student_fee_id=sf.id,
+                )
         except Exception:
             pass
 

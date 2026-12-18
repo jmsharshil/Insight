@@ -485,6 +485,17 @@ class Admission(models.Model):
         falling back to FeeStructure.total_amount, StudentFee, or course defaults.
         """
         from decimal import Decimal
+        if hasattr(self, 'student_profile') and self.student_profile:
+            try:
+                sf = self.student_profile.student_fees.select_related('fee_structure').first()
+                if sf:
+                    from fees.utils import sync_student_fee_after_24_hours
+                    sync_student_fee_after_24_hours(sf)
+                    if getattr(sf, 'after_24h_fee_applied', False) and Decimal(str(sf.total_amount or 0)) > Decimal('0'):
+                        return Decimal(str(sf.total_amount))
+            except Exception:
+                pass
+
         fs = self.fee_structure
         if not fs:
             try:
@@ -551,13 +562,16 @@ class Admission(models.Model):
     @property
     def token_payment_terms_note(self):
         """
-        Notice for token payment: remaining fees must be paid in 15 days or considered as Installment/Finance.
+        Notice for token payment: remaining fees must be paid within REMAINING_FEE_WINDOW_DAYS
+        or considered as Installment/Finance.
         """
         if self.payment_type == 'token':
+            from fees.utils import get_fee_timing_config
+            window_days = get_fee_timing_config()['remaining_fee_window_days']
             remaining = self.remaining_fees
             if remaining > 0:
-                return f"In 15 days you have to pay remaining fees (₹{float(remaining):,.0f}) otherwise it will be considered as Installment/Finance."
-            return "In 15 days you have to pay remaining fees otherwise it will be considered as Installment/Finance."
+                return f"In {window_days} days you have to pay remaining fees (₹{float(remaining):,.0f}) otherwise it will be considered as Installment/Finance."
+            return f"In {window_days} days you have to pay remaining fees otherwise it will be considered as Installment/Finance."
         return None
 
     def add_payment_history_entry(self, event: str, data: dict):

@@ -170,11 +170,13 @@ class SalesDailyPlanConflictTests(TestCase):
 
 
 class ContactFormBrochureWhatsAppTests(TestCase):
-    def test_contact_form_queues_brochure_whatsapp_template_with_blob_document(self):
+    def test_contact_form_queues_brochure_and_video_whatsapp_templates(self):
         from unittest.mock import patch
 
         brochure_url = "https://insightsinstitutes.blob.core.windows.net/media/IIPS_Brochure.pdf"
+        thumbnail_url = "https://img.youtube.com/vi/8cf1jzWKrks/maxresdefault.jpg"
         with patch('leads.utils.CONTACT_FORM_BROCHURE_URL', brochure_url), \
+             patch('leads.utils.CONTACT_FORM_VIDEO_THUMBNAIL_URL', thumbnail_url), \
              patch('chat.notifications.send_whatsapp_with_fallback', return_value='task-123') as mock_wa, \
              patch('core.utils.notify_users_by_role'):
             request = APIRequestFactory().post(
@@ -191,13 +193,14 @@ class ContactFormBrochureWhatsAppTests(TestCase):
             response = LeadListView.as_view()(request)
 
         self.assertEqual(response.status_code, 201, response.data)
-        mock_wa.assert_called_once()
-        kwargs = mock_wa.call_args.kwargs
-        self.assertEqual(kwargs['to'], '9876543210')
-        self.assertEqual(kwargs['template_name'], 'contact_form_brochure__')
-        self.assertEqual(kwargs['language_code'], 'en_US')
+        self.assertEqual(mock_wa.call_count, 2)
+
+        brochure_kwargs = mock_wa.call_args_list[0].kwargs
+        self.assertEqual(brochure_kwargs['to'], '9876543210')
+        self.assertEqual(brochure_kwargs['template_name'], 'contact_form_brochure__')
+        self.assertEqual(brochure_kwargs['language_code'], 'en_US')
         self.assertEqual(
-            kwargs['components'],
+            brochure_kwargs['components'],
             [
                 {
                     'type': 'header',
@@ -214,10 +217,33 @@ class ContactFormBrochureWhatsAppTests(TestCase):
             ],
         )
 
-    def test_contact_form_skips_brochure_whatsapp_when_url_not_configured(self):
+        video_kwargs = mock_wa.call_args_list[1].kwargs
+        self.assertEqual(video_kwargs['to'], '9876543210')
+        self.assertEqual(video_kwargs['template_name'], 'contact_form_video_')
+        self.assertEqual(video_kwargs['language_code'], 'en_US')
+        self.assertEqual(video_kwargs['delay_seconds'], 3)
+        self.assertEqual(
+            video_kwargs['components'],
+            [
+                {
+                    'type': 'header',
+                    'parameters': [
+                        {
+                            'type': 'image',
+                            'image': {
+                                'link': thumbnail_url,
+                            },
+                        }
+                    ],
+                }
+            ],
+        )
+
+    def test_contact_form_skips_templates_when_urls_not_configured(self):
         from unittest.mock import patch
 
         with patch('leads.utils.CONTACT_FORM_BROCHURE_URL', ''), \
+             patch('leads.utils.CONTACT_FORM_VIDEO_THUMBNAIL_URL', ''), \
              patch('chat.notifications.send_whatsapp_with_fallback') as mock_wa, \
              patch('core.utils.notify_users_by_role'):
             request = APIRequestFactory().post(

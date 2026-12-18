@@ -17,12 +17,94 @@ class FeeStructureAdmin(admin.ModelAdmin):
 
 @admin.register(StudentFee)
 class StudentFeeAdmin(admin.ModelAdmin):
-    list_display = ('id', 'student', 'fee_structure', 'total_amount', 'discount', 'discount_reason', 'amount_paid', 'status', 'due_date', 'created_at',)
-    list_filter = ('due_date', 'status', 'updated_at', 'fee_structure', 'created_at', 'student',)
+    list_display = (
+        'id', 'student', 'fee_structure', 'total_amount', 'original_total_amount',
+        'discount', 'amount_paid', 'status',
+        'icsi_total_amount', 'icsi_amount_paid', 'icsi_status',
+        'token_paid_at', 'after_24h_fee_applied', 'due_date', 'created_at',
+    )
+    list_filter = ('due_date', 'status', 'icsi_status', 'after_24h_fee_applied', 'updated_at', 'fee_structure', 'created_at', 'student',)
     search_fields = ['student__first_name', 'student__surname', 'student__email', 'fee_structure__name']
     ordering = ['-created_at']
     date_hierarchy = 'due_date'
-    list_editable = ('total_amount', 'discount', 'discount_reason', 'amount_paid', 'status', 'due_date',)
+    list_editable = ('total_amount', 'discount', 'amount_paid', 'status', 'due_date',)
+    actions = ['run_escalation_and_expiry_sweep']
+
+    @admin.action(description='Run 24h fee escalation & expired Razorpay link check now')
+    def run_escalation_and_expiry_sweep(self, request, queryset):
+        from fees.tasks import process_24h_fee_escalation_and_expired_links
+        result = process_24h_fee_escalation_and_expired_links()
+        self.message_user(
+            request,
+            f"Sweep completed — Escalated: {result['escalated_count']}, Expired links processed: {result['expired_links_processed']}.",
+        )
+
+
+@admin.register(FeeTimingConfig)
+class FeeTimingConfigAdmin(admin.ModelAdmin):
+    list_display = (
+        'id',
+        'admission_link_expiry_minutes',
+        'fee_escalation_after_minutes',
+        'first_remaining_link_expiry_minutes',
+        'second_remaining_link_expiry_minutes',
+        'remaining_fee_window_days',
+        'updated_at',
+    )
+    list_editable = (
+        'admission_link_expiry_minutes',
+        'fee_escalation_after_minutes',
+        'first_remaining_link_expiry_minutes',
+        'second_remaining_link_expiry_minutes',
+        'remaining_fee_window_days',
+    )
+    actions = [
+        'enable_testing_timings_16m_1h',
+        'restore_production_timings_24h_15d',
+        'run_escalation_and_expiry_sweep_now',
+    ]
+
+    def has_add_permission(self, request):
+        return not FeeTimingConfig.objects.exists()
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    @admin.action(description='Switch to Testing Mode (16 min / 1 hour)')
+    def enable_testing_timings_16m_1h(self, request, queryset):
+        cfg = FeeTimingConfig.get_solo()
+        cfg.admission_link_expiry_minutes = 16
+        cfg.fee_escalation_after_minutes = 16
+        cfg.first_remaining_link_expiry_minutes = 16
+        cfg.second_remaining_link_expiry_minutes = 60
+        cfg.save()
+        self.message_user(
+            request,
+            'Testing Mode enabled: Admission/1st link & escalation = 16 minutes; 2nd link = 60 minutes (1 hour).',
+        )
+
+    @admin.action(description='Restore Production Defaults (24 hours / 15 days)')
+    def restore_production_timings_24h_15d(self, request, queryset):
+        cfg = FeeTimingConfig.get_solo()
+        cfg.admission_link_expiry_minutes = 1440
+        cfg.fee_escalation_after_minutes = 1440
+        cfg.first_remaining_link_expiry_minutes = 1440
+        cfg.second_remaining_link_expiry_minutes = 21600
+        cfg.remaining_fee_window_days = 15
+        cfg.save()
+        self.message_user(
+            request,
+            'Production defaults restored: 24 hours (1440 min) and 15 days (21600 min).',
+        )
+
+    @admin.action(description='Run expired links & fee escalation sweep now')
+    def run_escalation_and_expiry_sweep_now(self, request, queryset):
+        from fees.tasks import process_24h_fee_escalation_and_expired_links
+        result = process_24h_fee_escalation_and_expired_links()
+        self.message_user(
+            request,
+            f"Sweep completed — Escalated: {result['escalated_count']}, Expired links processed: {result['expired_links_processed']}.",
+        )
 
 @admin.register(InstallmentPlan)
 class InstallmentPlanAdmin(admin.ModelAdmin):

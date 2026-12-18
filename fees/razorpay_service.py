@@ -55,6 +55,7 @@ def create_payment_link(
     description="Fee Payment",
     upi_id=None,
     notes=None,
+    expire_by=None,
 ) -> dict:
     """
     Create a Razorpay Payment Link.
@@ -106,6 +107,13 @@ def create_payment_link(
     }
     if notes and isinstance(notes, dict):
         payload["notes"] = {str(k): str(v)[:256] for k, v in notes.items()}
+    if expire_by is not None:
+        try:
+            expire_ts = int(expire_by.timestamp()) if hasattr(expire_by, 'timestamp') else int(expire_by)
+            if expire_ts > 0:
+                payload["expire_by"] = expire_ts
+        except (ValueError, TypeError):
+            logger.warning(f"Invalid expire_by value ignored: {expire_by}")
 
     try:
         resp = http_requests.post(
@@ -169,6 +177,8 @@ def fetch_payment_link(link_id: str) -> dict:
                     "amount": rp.get("amount", 0) / 100,
                     "amount_paid": rp.get("amount_paid", 0) / 100,
                     "status": rp.get("status"),
+                    "expire_by": rp.get("expire_by"),
+                    "notes": rp.get("notes") or {},
                     "payments": rp.get("payments", []),
                 },
             }
@@ -1386,17 +1396,253 @@ def process_refund_processed_event(payload: dict) -> dict:
         return {"success": False, "error": str(exc)}
 
 
+def build_admission_form_link(admission) -> str:
+    """
+    Build the student's admission form URL containing their admission code/ID
+    (same format sent after inquiry form submission).
+    """
+    adm_code = (
+        getattr(admission, 'admission_code', None)
+        or getattr(admission, 'admission_number', None)
+        or f"IIPS-{admission.id:06d}"
+    )
+    frontend_base = getattr(settings, 'FRONTEND_BASE_URL', 'http://127.0.0.1:5173').rstrip('/')
+    return f"{frontend_base}/insight/student/admission-form?id={adm_code}"
+
+
+def send_payment_link_expired_whatsapp(
+    *,
+    admission=None,
+    student=None,
+    amount=None,
+    remaining_amount=None,
+    is_enrolled_student: bool = False,
+) -> bool:
+    """
+    Notify the student via WhatsApp when their Razorpay payment link expires:
+      - If NOT enrolled (admission form link `ADM_`): tells them the link expired and
+        includes their admission form link with their admission ID so they can generate a new link.
+      - If enrolled student (post-token remaining fee link `SF_`): tells them the link expired
+        and asks them to generate a new link from the student portal (My Fees), mentioning
+        the updated remaining fee when available.
+    """
+    phone = None
+    name = 'Student'
+    if student is not None:
+        name = getattr(student, 'full_name', None) or f"{getattr(student, 'first_name', '')} {getattr(student, 'surname', '')}".strip() or 'Student'
+        phone = (
+            getattr(student, 'phone_student', None)
+            or getattr(student, 'phone', None)
+            or (getattr(student.user, 'phone', None) if getattr(student, 'user', None) else None)
+        )
+    if admission is not None:
+        if name == 'Student':
+            name = f"{getattr(admission, 'first_name', '')} {getattr(admission, 'surname', '')}".strip() or 'Student'
+        if not phone:
+            phone = getattr(admission, 'phone_student', None)
+
+    if not phone:
+        logger.warning("[Razorpay Expiry WA] No student phone number available; skipping WhatsApp alert.")
+        return False
+
+    amt_num = f"{float(amount):,.0f}" if amount and float(amount) > 0 else "0"
+    amt_str = f"₹{amt_num}" if amount and float(amount) > 0 else "your fee"
+    org_name = "Insight Institute of Professional Studies"
+
+    if is_enrolled_student:
+        rem_val = remaining_amount if (remaining_amount is not None and float(remaining_amount) > 0) else amount
+        rem_num = f"{float(rem_val):,.0f}" if rem_val and float(rem_val) > 0 else amt_num
+        rem_clause = (
+            f" Your updated remaining fee is ₹{rem_num}."
+            if rem_val is not None and float(rem_val) > 0
+            else ""
+        )
+        body = (
+            f"Dear {name},\n\n"
+            f"Your Razorpay payment link for {amt_str} has expired.{rem_clause}\n\n"
+            f"Please log in to your student portal (My Fees) and generate a new payment link to complete your remaining fee payment.\n\n"
+            f"Best Regards,\n{org_name}"
+        )
+        template_name = "student_payment_link_expired"
+        components = [
+            {
+                "type": "body",
+                "parameters": [
+                    {"type": "text", "text": str(name)},
+                    {"type": "text", "text": str(amt_num)},
+                    {"type": "text", "text": str(rem_num)},
+                ],
+            }
+        ]
+    else:
+        adm_code = (
+            (
+                getattr(admission, 'admission_code', None)
+                or getattr(admission, 'admission_number', None)
+                or f"IIPS-{admission.id:06d}"
+            )
+            if admission is not None
+            else "N/A"
+        )
+        admission_link = build_admission_form_link(admission) if admission is not None else ""
+        link_section = f"\n\nAdmission Link: {admission_link}" if admission_link else ""
+        body = (
+            f"Dear {name},\n\n"
+            f"Your Razorpay payment link for {amt_str} (Admission Code: {adm_code}) has expired.\n\n"
+            f"Please open your admission form using the link below to generate a new payment link and complete your admission:{link_section}\n\n"
+            f"Best Regards,\n{org_name}"
+        )
+        template_name = "admission_payment_link_expired"
+        components = [
+            {
+                "type": "body",
+                "parameters": [
+                    {"type": "text", "text": str(name)},
+                    {"type": "text", "text": str(amt_num)},
+                    {"type": "text", "text": str(adm_code)},
+                ],
+            },
+            {
+                "type": "button",
+                "sub_type": "url",
+                "index": 0,
+                "parameters": [
+                    {"type": "text", "text": str(adm_code)},
+                ],
+            },
+        ]
+
+    try:
+        from chat.notifications import send_whatsapp_with_fallback
+        send_whatsapp_with_fallback(
+            to=phone,
+            template_name=template_name,
+            language_code="en",
+            components=components,
+            fallback_body=body,
+        )
+        logger.info(
+            f"[Razorpay Expiry WA] Sent template '{template_name}' to {phone} "
+            f"(enrolled={is_enrolled_student}, admission={getattr(admission, 'id', None)})"
+        )
+        return True
+    except Exception as exc:
+        logger.error(f"[Razorpay Expiry WA] Failed to send WhatsApp to {phone}: {exc}")
+        return False
+
+
 def process_payment_link_cancelled_event(payload: dict) -> dict:
     """
-    Handle 'payment_link.cancelled' and 'payment_link.expired' webhook events.
-    Clears the payment link ID from the associated records if necessary.
+    Handle 'payment_link.cancelled' and 'payment_link.expired' webhook events for both:
+      - `ADM_...` (admission form links — full payment or token, before enrollment)
+      - `SF_...`  (enrolled student remaining-fee links generated from My Fees)
+    Clears stale link references, marks the `payment_history` entry expired/cancelled,
+    triggers 24-hour fee escalation for enrolled students when applicable, and dispatches
+    the expiry WhatsApp notification once (idempotent via `expiry_notified`).
     """
     try:
+        from django.utils import timezone
+        event_name    = str(payload.get('event', '') or '').strip().lower()
         link_entity   = payload.get('payload', {}).get('payment_link', {}).get('entity', {})
-        reference_id  = link_entity.get('reference_id', '')
-        link_id       = link_entity.get('id', '')
+        reference_id  = str(link_entity.get('reference_id', '') or '')
+        link_id       = str(link_entity.get('id', '') or '')
+        entity_status = str(link_entity.get('status', '') or '').strip().lower()
+        notes         = link_entity.get('notes') or {}
+        if not isinstance(notes, dict):
+            notes = {}
 
-        # ── Admission flow ────────────────────────────────────────────────
+        is_expired = (event_name == 'payment_link.expired' or entity_status == 'expired')
+        new_status = 'expired' if is_expired else 'cancelled'
+        raw_paise = link_entity.get('amount')
+        link_amount = (Decimal(str(raw_paise)) / Decimal('100')) if raw_paise else None
+        now_iso = timezone.now().isoformat()
+
+        def _mark_history_entry(adm, target_link_id):
+            """Update matching payment_history entry; returns (entry_found, already_notified, entry_amount)."""
+            history = list(adm.payment_history or [])
+            matched_idx = None
+            for idx in range(len(history) - 1, -1, -1):
+                item = history[idx]
+                if not isinstance(item, dict):
+                    continue
+                if target_link_id and item.get('razorpay_payment_link_id') == target_link_id:
+                    matched_idx = idx
+                    break
+            if matched_idx is None:
+                return False, False, None
+
+            entry = history[matched_idx]
+            already_notified = bool(entry.get('expiry_notified'))
+            entry_amt = entry.get('amount')
+            if entry.get('status') not in ('paid', 'verified', 'approved'):
+                entry['status'] = new_status
+                if is_expired:
+                    entry['expired_at'] = now_iso
+                    entry['expiry_notified'] = True
+                    entry['note'] = entry.get('note') or 'Razorpay payment link expired.'
+                else:
+                    entry['cancelled_at'] = now_iso
+            adm.payment_history = history
+            update_fields = ['payment_history', 'updated_at']
+            if target_link_id and adm.razorpay_payment_link_id == target_link_id:
+                adm.razorpay_payment_link = None
+                adm.razorpay_payment_link_id = None
+                update_fields.extend(['razorpay_payment_link', 'razorpay_payment_link_id'])
+            adm.save(update_fields=list(set(update_fields)))
+            return True, already_notified, entry_amt
+
+        # ── 1. Enrolled Student Remaining Fee flow (`SF_...`) ─────────────
+        if reference_id.startswith('SF_') or notes.get('student_fee_id'):
+            from fees.models import StudentFee
+            from fees.utils import sync_student_fee_after_24_hours
+
+            student_fee = None
+            sf_id = notes.get('student_fee_id')
+            if sf_id:
+                student_fee = StudentFee.objects.select_related('student', 'student__admission', 'fee_structure').filter(pk=sf_id).first()
+
+            admission = None
+            if student_fee and getattr(student_fee, 'student', None):
+                admission = getattr(student_fee.student, 'admission', None)
+
+            if admission is None and link_id:
+                from onboarding.models import Admission
+                admission = Admission.objects.select_related('student_profile').filter(
+                    razorpay_payment_link_id=link_id
+                ).first()
+                if admission and student_fee is None and hasattr(admission, 'student_profile') and admission.student_profile:
+                    student_fee = admission.student_profile.student_fees.select_related('fee_structure').order_by('-created_at').first()
+
+            already_notified = False
+            entry_amt = None
+            if admission is not None:
+                found, already_notified, entry_amt = _mark_history_entry(admission, link_id)
+                if not found and admission.razorpay_payment_link_id == link_id:
+                    admission.razorpay_payment_link = None
+                    admission.razorpay_payment_link_id = None
+                    admission.save(update_fields=['razorpay_payment_link', 'razorpay_payment_link_id', 'updated_at'])
+
+            # Escalate fee if 24 hours have passed since token payment
+            if is_expired and student_fee is not None:
+                sync_student_fee_after_24_hours(student_fee)
+
+            if is_expired and not already_notified:
+                student = getattr(student_fee, 'student', None) if student_fee else (
+                    getattr(admission, 'student_profile', None) if admission else None
+                )
+                updated_rem = student_fee.amount_due if student_fee is not None else None
+                send_payment_link_expired_whatsapp(
+                    admission=admission,
+                    student=student,
+                    amount=link_amount or entry_amt,
+                    remaining_amount=updated_rem,
+                    is_enrolled_student=True,
+                )
+
+            logger.info(f"[Razorpay] StudentFee link {link_id} ({reference_id}) marked {new_status}.")
+            return {"success": True, "processed": "SF", "status": new_status}
+
+        # ── 2. Admission Form flow (`ADM_...`) ────────────────────────────
         if reference_id.startswith('ADM_'):
             adm_id = reference_id.split('_')[1]
             from onboarding.models import Admission
@@ -1409,12 +1655,23 @@ def process_payment_link_cancelled_event(payload: dict) -> dict:
                 if num_part.isdigit():
                     adm_lookup |= Q(id=int(num_part))
             admission = Admission.objects.filter(adm_lookup).first()
-            if admission and admission.razorpay_payment_link_id == link_id:
-                admission.razorpay_payment_link = None
-                admission.razorpay_payment_link_id = None
-                admission.save(update_fields=['razorpay_payment_link', 'razorpay_payment_link_id'])
-                logger.info(f"[Razorpay] Admission {adm_id} payment link {link_id} cancelled/expired, cleared from record.")
-                return {"success": True, "processed": "ADM"}
+            if admission is not None:
+                found, already_notified, entry_amt = _mark_history_entry(admission, link_id)
+                if not found and admission.razorpay_payment_link_id == link_id:
+                    admission.razorpay_payment_link = None
+                    admission.razorpay_payment_link_id = None
+                    admission.save(update_fields=['razorpay_payment_link', 'razorpay_payment_link_id', 'updated_at'])
+
+                # Send WhatsApp with admission form link (not enrolled -> new link stays original total_fees)
+                if is_expired and not already_notified and admission.status != 'enrolled' and not admission.is_paid:
+                    send_payment_link_expired_whatsapp(
+                        admission=admission,
+                        amount=link_amount or entry_amt or admission.payment_amount or admission.total_fees,
+                        is_enrolled_student=False,
+                    )
+
+                logger.info(f"[Razorpay] Admission {adm_id} payment link {link_id} marked {new_status}, cleared from record.")
+                return {"success": True, "processed": "ADM", "status": new_status}
 
         return {"success": True, "processed": "unknown", "reference_id": reference_id}
 
@@ -1476,6 +1733,24 @@ def sync_payment_link_status(link_id: str, reference_id_fallback: str = "", asyn
             },
         }
         proc_res = process_payment_link_paid_event(simulated_payload, async_dispatch=async_dispatch)
+        res["auto_processed"] = proc_res
+    elif link_status in ("expired", "cancelled"):
+        ref_id = data.get("reference_id") or reference_id_fallback
+        simulated_payload = {
+            "event": f"payment_link.{link_status}",
+            "payload": {
+                "payment_link": {
+                    "entity": {
+                        "id": link_id,
+                        "reference_id": ref_id,
+                        "amount": _to_paise(data.get("amount") or 0),
+                        "status": link_status,
+                        "notes": data.get("notes") or {},
+                    }
+                }
+            },
+        }
+        proc_res = process_payment_link_cancelled_event(simulated_payload)
         res["auto_processed"] = proc_res
 
     return res

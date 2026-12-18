@@ -75,6 +75,7 @@ def create_student_fee(student, acting_user=None):
             'icsi_total_amount': icsi_total,
             'icsi_amount_paid': Decimal('0'),
             'icsi_status': 'pending' if icsi_total > Decimal('0') else 'not_applicable',
+            'token_paid_at': timezone.now(),
             'due_date': timezone.now().date() + timezone.timedelta(days=30),
         },
     )
