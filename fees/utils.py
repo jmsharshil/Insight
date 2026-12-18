@@ -154,17 +154,32 @@ def select_bank_accounts_for_payment(amount, limit=None, require_razorpay_linked
     return eligible_accounts
 
 
+def is_sc_st_category(category):
+    """Returns True if the admission/student category is SC/ST (eligible for 50% ICSI fee concession)."""
+    if not category:
+        return False
+    c = str(category).strip().lower().replace('/', '_').replace('-', '_').replace(' ', '_')
+    return c in ('sc_st', 'sc', 'st', 'scst')
+
+
 def get_icsi_fee_components(fee_structure, admission=None):
     """
     Returns a dict of applicable ICSI fee components for a fee_structure + optional admission.
-    When `admission` is provided and `admission.icsi_fees_payment` is NOT pay-through-institute,
-    all amounts are Decimal('0').
+    - When `admission` is provided and `admission.icsi_fees_payment` is NOT pay-through-institute,
+      all amounts are Decimal('0').
+    - When `admission.category` is SC/ST ('sc_st'), a 50% concession is applied to the ICSI fees
+      (both registration and exam fees).
     """
     zero = Decimal('0')
     empty = {
         'icsi_registration_fees': zero,
         'icsi_exam_fees': zero,
         'total': zero,
+        'base_icsi_registration_fees': zero,
+        'base_icsi_exam_fees': zero,
+        'base_total': zero,
+        'discount_percent': zero,
+        'is_sc_st_concession': False,
     }
     if not fee_structure:
         return empty
@@ -190,12 +205,31 @@ def get_icsi_fee_components(fee_structure, admission=None):
     else:
         extra_reg = via_cseet + direct
 
-    total_reg = reg + extra_reg
-    total = total_reg + exam
+    base_reg = (reg + extra_reg).quantize(Decimal('0.01'))
+    base_exam = exam.quantize(Decimal('0.01'))
+    base_total = (base_reg + base_exam).quantize(Decimal('0.01'))
+
+    sc_st = is_sc_st_category(getattr(admission, 'category', None)) if admission is not None else False
+    if sc_st and base_total > zero:
+        final_reg = (base_reg * Decimal('0.50')).quantize(Decimal('0.01'))
+        final_exam = (base_exam * Decimal('0.50')).quantize(Decimal('0.01'))
+        final_total = (base_total * Decimal('0.50')).quantize(Decimal('0.01'))
+        discount_percent = Decimal('50')
+    else:
+        final_reg = base_reg
+        final_exam = base_exam
+        final_total = base_total
+        discount_percent = zero
+
     return {
-        'icsi_registration_fees': total_reg,
-        'icsi_exam_fees': exam,
-        'total': total,
+        'icsi_registration_fees': final_reg,
+        'icsi_exam_fees': final_exam,
+        'total': final_total,
+        'base_icsi_registration_fees': base_reg,
+        'base_icsi_exam_fees': base_exam,
+        'base_total': base_total,
+        'discount_percent': discount_percent,
+        'is_sc_st_concession': bool(sc_st and base_total > zero),
     }
 
 

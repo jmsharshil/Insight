@@ -355,6 +355,13 @@ class AdmissionListSerializer(serializers.ModelSerializer):
     total_fees = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     paid_amount = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     remaining_fees = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    icsi_registration_fees = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    icsi_exam_fees = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    icsi_discount_percent = serializers.IntegerField(read_only=True)
+    icsi_fees_total = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    icsi_fees_paid = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    icsi_fees_remaining = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    icsi_fees_status = serializers.CharField(read_only=True)
     is_paid = serializers.BooleanField(read_only=True)
     is_razorpay_paid = serializers.BooleanField(read_only=True)
     razorpay_payment_status = serializers.CharField(read_only=True)
@@ -372,8 +379,11 @@ class AdmissionListSerializer(serializers.ModelSerializer):
             'gender', 'gender_display',
             'course', 'batch_attempt', 'attempt_year', 'fee_structure', 'payment_type', 'payment_choice', 'payment_choice_display', 'icsi_fees_payment', 'status', 'status_display', 'location',
             'assigned_counsellor', 'note', 'submitted_at',
-            'total_fees', 'paid_amount', 'remaining_fees', 'is_paid', 'is_razorpay_paid', 'razorpay_payment_status', 'payment_history', 'token_payment_terms_note',
-            'category_display', 'course_display', 'group_module_display', 'batch_attempt_display', 'qualification_display', 'reference_display', 'tenth_medium_display', 'tenth_board_display', 'twelfth_medium_display', 'twelfth_board_display', 'fee_structure_display', 'payment_type_display', 'icsi_fees_payment_display'
+            'total_fees', 'paid_amount', 'remaining_fees',
+            'icsi_registration_fees', 'icsi_exam_fees', 'icsi_discount_percent',
+            'icsi_fees_total', 'icsi_fees_paid', 'icsi_fees_remaining', 'icsi_fees_status',
+            'is_paid', 'is_razorpay_paid', 'razorpay_payment_status', 'payment_history', 'token_payment_terms_note',
+            'category', 'category_display', 'course_display', 'group_module_display', 'batch_attempt_display', 'qualification_display', 'reference_display', 'tenth_medium_display', 'tenth_board_display', 'twelfth_medium_display', 'twelfth_board_display', 'fee_structure_display', 'payment_type_display', 'icsi_fees_payment_display'
         ]
 
 
@@ -402,6 +412,13 @@ class AdmissionDetailSerializer(serializers.ModelSerializer):
     total_fees = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     paid_amount = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     remaining_fees = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    icsi_registration_fees = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    icsi_exam_fees = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    icsi_discount_percent = serializers.IntegerField(read_only=True)
+    icsi_fees_total = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    icsi_fees_paid = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    icsi_fees_remaining = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    icsi_fees_status = serializers.CharField(read_only=True)
     is_paid = serializers.BooleanField(read_only=True)
     is_razorpay_paid = serializers.BooleanField(read_only=True)
     razorpay_payment_status = serializers.CharField(read_only=True)
