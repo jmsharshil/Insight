@@ -337,6 +337,19 @@ class StudentFee(models.Model):
     icsi_status = models.CharField(
         max_length=20, choices=ICSI_FEE_STATUS_CHOICES, default='not_applicable',
     )
+    token_paid_at = models.DateTimeField(
+        null=True, blank=True,
+        help_text='Timestamp when the initial token payment was approved / student enrolled (24-hour fee window starts here).',
+    )
+    original_total_amount = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True,
+        help_text='Original total_amount before 24-hour fee escalation was applied.',
+    )
+    after_24h_fee_applied = models.BooleanField(
+        default=False,
+        help_text='True once total_amount has been escalated to FeeStructure.after_24_hours_till_15_days_amount after 24 hours.',
+    )
+    after_24h_fee_applied_at = models.DateTimeField(null=True, blank=True)
     due_date       = models.DateField(null=True, blank=True)
     created_at     = models.DateTimeField(auto_now_add=True)
     updated_at     = models.DateTimeField(auto_now=True)
@@ -586,6 +599,77 @@ class Refund(models.Model):
 
     def __str__(self):
         return f"Refund ₹{self.amount} for {self.payment.receipt_number} — {self.status}"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  Fee Timing Config (Singleton — editable from Django Admin for testing & prod)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class FeeTimingConfig(models.Model):
+    """
+    Singleton configuration editable in Django Admin to control Razorpay link expiry
+    and the post-token fee escalation window (e.g. 24h / 15d in prod, 16 min / 1h for testing).
+    """
+    admission_link_expiry_minutes = models.PositiveIntegerField(
+        default=1440,
+        help_text="Expiry in minutes for Admission Form Razorpay links (default: 1440 = 24 hours; testing: 16). Razorpay minimum is 15 min.",
+    )
+    fee_escalation_after_minutes = models.PositiveIntegerField(
+        default=1440,
+        help_text="Minutes after token payment before fee escalates to 'after_24_hours_till_15_days_amount' (default: 1440 = 24 hours; testing: 16).",
+    )
+    first_remaining_link_expiry_minutes = models.PositiveIntegerField(
+        default=1440,
+        help_text="Expiry in minutes for the 1st post-token remaining-fee Razorpay link (default: 1440 = 24 hours; testing: 16). Razorpay minimum is 15 min.",
+    )
+    second_remaining_link_expiry_minutes = models.PositiveIntegerField(
+        default=21600,
+        help_text="Expiry in minutes for the 2nd post-escalation & installment Razorpay links (default: 21600 = 15 days; testing: 60 = 1 hour). Razorpay minimum is 15 min.",
+    )
+    remaining_fee_window_days = models.PositiveIntegerField(
+        default=15,
+        help_text="Days shown in the finance-rule notice & token terms note (default: 15).",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'fee_timing_config'
+        verbose_name = 'Fee Timing & Link Expiry Config'
+        verbose_name_plural = 'Fee Timing & Link Expiry Config'
+
+    def __str__(self):
+        return (
+            f"Fee Timing Config (Escalation: {self.fee_escalation_after_minutes}m | "
+            f"1st Link: {self.first_remaining_link_expiry_minutes}m | "
+            f"2nd Link: {self.second_remaining_link_expiry_minutes}m)"
+        )
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+        errors = {}
+        for field in (
+            'admission_link_expiry_minutes',
+            'first_remaining_link_expiry_minutes',
+            'second_remaining_link_expiry_minutes',
+        ):
+            val = getattr(self, field, None)
+            if val is not None and val < 16:
+                errors[field] = 'Must be at least 16 minutes (Razorpay requires expire_by >= 15 minutes in the future).'
+        if self.fee_escalation_after_minutes is not None and self.fee_escalation_after_minutes < 1:
+            errors['fee_escalation_after_minutes'] = 'Must be at least 1 minute.'
+        if self.remaining_fee_window_days is not None and self.remaining_fee_window_days < 1:
+            errors['remaining_fee_window_days'] = 'Must be at least 1 day.'
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def get_solo(cls):
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

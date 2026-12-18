@@ -483,16 +483,23 @@ def _setup_payment_bank_and_notify(admission):
         except Exception as cleanup_err:
             logger.warning(f"Failed cleaning stale offline payments for admission {admission.id}: {cleanup_err}")
         try:
-            # If no payment link exists yet, create one via Razorpay
+            # If no payment link exists yet, create one via Razorpay (expires in 24 hours)
+            link_expires_at = None
+            link_expire_by = None
             if not razorpay_link_url:
                 import time
+                from datetime import timedelta as _td
                 unique_ref = f"ADM_{admission.id}_{int(time.time())}"
                 payment_type_label = (
                     "Token" if admission.payment_type == 'token'
                     else "Installment/Finance" if admission.payment_type == 'finance'
                     else "Full Payment"
                 )
-                
+                from fees.utils import get_fee_timing_config
+                adm_expiry_mins = get_fee_timing_config()['admission_link_expiry_minutes']
+                link_expires_at = timezone.now() + _td(minutes=adm_expiry_mins)
+                link_expire_by = int(link_expires_at.timestamp())
+
                 response = create_payment_link(
                     amount=amount_to_pay,
                     reference_id=unique_ref,
@@ -500,6 +507,7 @@ def _setup_payment_bank_and_notify(admission):
                     customer_email=admission.email,
                     customer_contact=admission.phone_student,
                     description=f"Insight Institute Fee Payment ({payment_type_label})",
+                    expire_by=link_expire_by,
                 )
                 print("================================================")
                 print(response)
@@ -510,9 +518,20 @@ def _setup_payment_bank_and_notify(admission):
                     if rp_link and 'short_url' in rp_link:
                         razorpay_link_url = rp_link['short_url']
                         rp_link_id = rp_link.get('id')
+                        if rp_link.get('expire_by'):
+                            link_expire_by = int(rp_link['expire_by'])
                         admission.razorpay_payment_link = razorpay_link_url
                         admission.razorpay_payment_link_id = rp_link_id
                         admission.save(update_fields=['razorpay_payment_link', 'razorpay_payment_link_id', 'updated_at'])
+                        try:
+                            from fees.tasks import schedule_payment_link_expiry_check
+                            schedule_payment_link_expiry_check(
+                                link_id=rp_link_id,
+                                expire_by=link_expire_by,
+                                admission_id=admission.id,
+                            )
+                        except Exception as sched_err:
+                            logger.warning(f"Failed scheduling expiry check for admission {admission.id}: {sched_err}")
                         print(f"Razorpay link generated successfully for admission {admission.id}: {razorpay_link_url}")
                     else:
                         print(f"Razorpay response missing short_url: {rp_link}")
@@ -532,7 +551,13 @@ def _setup_payment_bank_and_notify(admission):
                     'fee_terms_note': admission.token_payment_terms_note,
                     'razorpay_payment_link': razorpay_link_url,
                     'razorpay_payment_link_id': rp_link_id,
+                    'link_scope': 'admission',
                 }
+                if link_expire_by:
+                    link_entry_updates['expire_by'] = link_expire_by
+                if link_expires_at:
+                    link_entry_updates['expires_at'] = link_expires_at.isoformat()
+
                 # Never move an already (partially) paid entry back to payment_pending.
                 existing_link_entry = next(
                     (
@@ -542,14 +567,34 @@ def _setup_payment_bank_and_notify(admission):
                     ),
                     None,
                 )
+                last_link_entry = next(
+                    (
+                        e for e in reversed(admission.payment_history or [])
+                        if e.get('event') == 'payment_link_created'
+                    ),
+                    None,
+                )
                 if not existing_link_entry or existing_link_entry.get('status') not in ('partially_paid', 'verified', 'paid'):
                     link_entry_updates['status'] = 'payment_pending'
-                admission.update_payment_history_entry(
-                    'payment_link_created',
-                    link_entry_updates,
-                    fallback_event='payment_link_created',
-                    fallback_data={**link_entry_updates, 'status': 'payment_pending'},
-                )
+
+                # If the previous link was expired/cancelled and this is a brand-new link,
+                # append a fresh entry instead of overwriting the expired link history.
+                if (
+                    existing_link_entry is None
+                    and last_link_entry is not None
+                    and last_link_entry.get('status') in ('expired', 'cancelled')
+                ):
+                    admission.add_payment_history_entry(
+                        'payment_link_created',
+                        {**link_entry_updates, 'status': 'payment_pending'},
+                    )
+                else:
+                    admission.update_payment_history_entry(
+                        'payment_link_created',
+                        link_entry_updates,
+                        fallback_event='payment_link_created',
+                        fallback_data={**link_entry_updates, 'status': 'payment_pending'},
+                    )
                 print(f"Payment history entry 'payment_link_created' recorded for admission {admission.id}")
         except Exception as e:
             print(f"Failed to create Razorpay link for admission {admission.id} (amount={amount_to_pay}): {e}", exc_info=True)

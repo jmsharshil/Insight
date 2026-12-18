@@ -1,7 +1,9 @@
+from django.conf import settings
 from django.db import transaction
 from django.db.models import Q, Sum
 from .models import (
     StudentFee, Payment, InstallmentItem, Refund, InstallmentPlan, BankAccount,
+    FeeTimingConfig,
     FINAL_APPROVED_PAYMENT_STATUSES, PENDING_PAYMENT_STATUSES,
 )
 from decimal import Decimal
@@ -11,6 +13,52 @@ from django.utils import timezone
 from datetime import timedelta
 
 logger = logging.getLogger(__name__)
+
+# Fallback defaults if FeeTimingConfig table is unavailable (e.g. before migration).
+# In normal operation, edit `Fee Timing & Link Expiry Config` directly in Django Admin!
+REMAINING_FEE_WINDOW_DAYS = 15
+AFTER_24H_WINDOW_HOURS = 24
+
+
+def get_fee_timing_config():
+    """
+    Returns live timing values from the singleton `FeeTimingConfig` row (editable in Django Admin),
+    falling back gracefully to code defaults if the table hasn't been migrated yet.
+    """
+    defaults = {
+        'admission_link_expiry_minutes': AFTER_24H_WINDOW_HOURS * 60,
+        'fee_escalation_after_minutes': AFTER_24H_WINDOW_HOURS * 60,
+        'first_remaining_link_expiry_minutes': AFTER_24H_WINDOW_HOURS * 60,
+        'second_remaining_link_expiry_minutes': REMAINING_FEE_WINDOW_DAYS * 24 * 60,
+        'remaining_fee_window_days': REMAINING_FEE_WINDOW_DAYS,
+    }
+    try:
+        cfg = FeeTimingConfig.objects.filter(pk=1).first()
+        if cfg is not None:
+            return {
+                'admission_link_expiry_minutes': max(16, int(cfg.admission_link_expiry_minutes or defaults['admission_link_expiry_minutes'])),
+                'fee_escalation_after_minutes': max(1, int(cfg.fee_escalation_after_minutes or defaults['fee_escalation_after_minutes'])),
+                'first_remaining_link_expiry_minutes': max(16, int(cfg.first_remaining_link_expiry_minutes or defaults['first_remaining_link_expiry_minutes'])),
+                'second_remaining_link_expiry_minutes': max(16, int(cfg.second_remaining_link_expiry_minutes or defaults['second_remaining_link_expiry_minutes'])),
+                'remaining_fee_window_days': max(1, int(cfg.remaining_fee_window_days or defaults['remaining_fee_window_days'])),
+            }
+    except Exception:
+        pass
+    return defaults
+
+
+def format_duration_label(minutes: int) -> str:
+    """Format a duration in minutes into a clean label ('15 days', '24 hours', '1 hour', '16 minutes')."""
+    mins = int(minutes or 0)
+    if mins >= 1440 and mins % 1440 == 0:
+        days = mins // 1440
+        if days == 1:
+            return '24 hours'
+        return f'{days} days'
+    if mins >= 60 and mins % 60 == 0:
+        hours = mins // 60
+        return '1 hour' if hours == 1 else f'{hours} hours'
+    return '1 minute' if mins == 1 else f'{mins} minutes'
 
 
 def get_installment_plan_status(level_or_course, num_installments):
@@ -263,6 +311,203 @@ def compute_icsi_fee_status(total_amount, paid_amount, pending_statuses=None):
     return 'pending'
 
 
+def get_student_fee_token_paid_at(student_fee):
+    """
+    Resolve the timestamp when the student's initial token/enrollment payment occurred.
+    The 24-hour fee window starts from this timestamp.
+    """
+    if not student_fee:
+        return None
+    if getattr(student_fee, 'token_paid_at', None):
+        return student_fee.token_paid_at
+
+    first_approved = Payment.objects.filter(
+        student_fee=student_fee,
+        fee_type='institute',
+        status__in=FINAL_APPROVED_PAYMENT_STATUSES,
+    ).order_by('created_at').first()
+    if first_approved:
+        return first_approved.verified_at or first_approved.created_at
+
+    student = getattr(student_fee, 'student', None)
+    if student is not None:
+        enrolled_at = getattr(student, 'enrolled_at', None)
+        if enrolled_at:
+            return enrolled_at
+
+    return getattr(student_fee, 'created_at', None)
+
+
+def sync_student_fee_after_24_hours(student_fee, now=None):
+    """
+    Idempotent 24-hour fee escalation helper (applies uniformly to Online, Cash & Cheque):
+    - If an enrolled student paid a token (amount_paid > 0, amount_due > 0) and 24 hours have
+      elapsed since `token_paid_at` without paying the remaining fee, escalates
+      `student_fee.total_amount` to `fee_structure.after_24_hours_till_15_days_amount`
+      (e.g. 50,000 -> 53,000, making remaining fee 43,000 instead of 40,000).
+    - Respects pending Cash/Cheque proofs submitted BEFORE the 24-hour cutoff: does not
+      escalate while a covering payment submitted in time is awaiting approval (escalates
+      automatically if that payment is later rejected or bounced).
+    Returns True if escalation was applied in this call, else False.
+    """
+    if not student_fee or getattr(student_fee, 'after_24h_fee_applied', False):
+        return False
+
+    fs = getattr(student_fee, 'fee_structure', None)
+    if not fs:
+        return False
+
+    raw_after_24h = getattr(fs, 'after_24_hours_till_15_days_amount', None)
+    if raw_after_24h is None:
+        return False
+    after_24h_amount = Decimal(str(raw_after_24h))
+    if after_24h_amount <= Decimal(str(student_fee.total_amount or 0)):
+        return False
+
+    amount_paid = Decimal(str(student_fee.amount_paid or 0))
+    amount_due = Decimal(str(student_fee.amount_due or 0))
+    if amount_paid <= Decimal('0') or amount_due <= Decimal('0'):
+        return False
+
+    now_ts = now or timezone.now()
+    token_paid_at = get_student_fee_token_paid_at(student_fee)
+    if not token_paid_at:
+        return False
+
+    if not student_fee.token_paid_at:
+        StudentFee.objects.filter(pk=student_fee.pk, token_paid_at__isnull=True).update(
+            token_paid_at=token_paid_at
+        )
+        student_fee.token_paid_at = token_paid_at
+
+    timing = get_fee_timing_config()
+    deadline_24h = token_paid_at + timedelta(minutes=timing['fee_escalation_after_minutes'])
+    if now_ts < deadline_24h:
+        return False
+
+    # Do not escalate if a covering Cash/Cheque payment proof was submitted BEFORE the 24h deadline
+    pending_before_deadline = Payment.objects.filter(
+        student_fee=student_fee,
+        fee_type='institute',
+        status__in=PENDING_PAYMENT_STATUSES,
+        created_at__lte=deadline_24h,
+    ).aggregate(total=Sum('amount'))['total'] or Decimal('0')
+    if Decimal(str(pending_before_deadline)) >= amount_due - Decimal('0.01'):
+        return False
+
+    with transaction.atomic():
+        sf = StudentFee.objects.select_for_update().select_related(
+            'fee_structure', 'student', 'student__admission'
+        ).get(pk=student_fee.pk)
+        if sf.after_24h_fee_applied:
+            student_fee.total_amount = sf.total_amount
+            student_fee.original_total_amount = sf.original_total_amount
+            student_fee.after_24h_fee_applied = True
+            student_fee.after_24h_fee_applied_at = sf.after_24h_fee_applied_at
+            return False
+
+        sf_due = Decimal(str(sf.amount_due or 0))
+        if Decimal(str(sf.amount_paid or 0)) <= Decimal('0') or sf_due <= Decimal('0'):
+            return False
+        if after_24h_amount <= Decimal(str(sf.total_amount or 0)):
+            return False
+
+        orig_total = sf.total_amount
+        sf.original_total_amount = orig_total
+        sf.total_amount = after_24h_amount
+        sf.after_24h_fee_applied = True
+        sf.after_24h_fee_applied_at = now_ts
+        if not sf.token_paid_at:
+            sf.token_paid_at = token_paid_at
+        sf.save(update_fields=[
+            'original_total_amount', 'total_amount',
+            'after_24h_fee_applied', 'after_24h_fee_applied_at',
+            'token_paid_at', 'updated_at',
+        ])
+
+        # Keep auto-created single-item default lumpsum InstallmentItem in sync
+        for plan in InstallmentPlan.objects.filter(student_fee=sf).prefetch_related('items'):
+            items = list(plan.items.all())
+            if len(items) == 1 and not items[0].is_paid and abs(Decimal(str(items[0].amount)) - Decimal(str(orig_total))) <= Decimal('0.01'):
+                items[0].amount = after_24h_amount
+                items[0].save(update_fields=['amount'])
+
+        new_due = max(Decimal('0'), sf.total_amount - sf.discount - sf.amount_paid)
+        admission = getattr(getattr(sf, 'student', None), 'admission', None)
+        if admission is not None:
+            try:
+                admission.add_payment_history_entry('fee_escalated_after_24h', {
+                    'fee_type': 'institute',
+                    'fee_type_display': 'Institute Fee',
+                    'previous_total_fees': float(orig_total),
+                    'new_total_fees': float(sf.total_amount),
+                    'paid_amount': float(sf.amount_paid),
+                    'remaining_fees': float(new_due),
+                    'status': 'fee_updated',
+                    'date': now_ts.date().isoformat(),
+                    'note': (
+                        f"24-hour window after token payment expired. Total fee updated from "
+                        f"₹{float(orig_total):,.0f} to ₹{float(sf.total_amount):,.0f} "
+                        f"(remaining fee: ₹{float(new_due):,.0f})."
+                    ),
+                })
+            except Exception as exc:
+                logger.error(f"Failed to log 24h fee escalation history for admission {admission.id}: {exc}")
+
+        # Sync in-memory instance for callers
+        student_fee.original_total_amount = sf.original_total_amount
+        student_fee.total_amount = sf.total_amount
+        student_fee.after_24h_fee_applied = sf.after_24h_fee_applied
+        student_fee.after_24h_fee_applied_at = sf.after_24h_fee_applied_at
+        student_fee.token_paid_at = sf.token_paid_at
+
+        logger.info(
+            f"[24h Fee Escalation] StudentFee {sf.id} escalated from ₹{orig_total} to "
+            f"₹{sf.total_amount} (paid=₹{sf.amount_paid}, remaining=₹{new_due})."
+        )
+        return True
+
+
+def get_remaining_fee_link_expiry(student_fee, now=None):
+    """
+    Compute Razorpay `expire_by` for a remaining-fee payment link (`SF_...`):
+    - First calls `sync_student_fee_after_24_hours(student_fee, now=now)`.
+    - If after 24-hour fee tier is active (`after_24h_fee_applied=True`):
+      link expires in **15 days** from link generation.
+    - If within the initial 24-hour window after token payment:
+      link expires at `token_paid_at + 24 hours` (min 20 minutes from now for Razorpay API safety).
+    """
+    now_ts = now or timezone.now()
+    sync_student_fee_after_24_hours(student_fee, now=now_ts)
+
+    timing = get_fee_timing_config()
+    if getattr(student_fee, 'after_24h_fee_applied', False):
+        second_mins = timing['second_remaining_link_expiry_minutes']
+        expires_at = now_ts + timedelta(minutes=second_mins)
+        return {
+            'expire_by': int(expires_at.timestamp()),
+            'expires_at': expires_at,
+            'expiry_label': format_duration_label(second_mins),
+            'fee_tier': 'after_24h',
+        }
+
+    first_mins = timing['first_remaining_link_expiry_minutes']
+    esc_mins = timing['fee_escalation_after_minutes']
+    token_paid_at = get_student_fee_token_paid_at(student_fee) or now_ts
+    deadline_24h = token_paid_at + timedelta(minutes=esc_mins)
+    min_safe = now_ts + timedelta(minutes=16)
+    if deadline_24h > min_safe and first_mins >= esc_mins:
+        expires_at = deadline_24h
+    else:
+        expires_at = now_ts + timedelta(minutes=first_mins)
+    return {
+        'expire_by': int(expires_at.timestamp()),
+        'expires_at': expires_at,
+        'expiry_label': format_duration_label(first_mins),
+        'fee_tier': 'within_24h',
+    }
+
+
 def update_student_fee_status(student_fee_id):
     """
     Recalculates amount_paid/status (institute fees) and icsi_amount_paid/icsi_status (ICSI fees)
@@ -347,11 +592,23 @@ def update_student_fee_status(student_fee_id):
     else:
         student_fee.icsi_status = 'pending'
 
-    student_fee.save(update_fields=[
+    update_fields = [
         'amount_paid', 'status',
         'icsi_total_amount', 'icsi_amount_paid', 'icsi_status',
         'updated_at',
-    ])
+    ]
+    if not student_fee.token_paid_at and net_paid > Decimal('0') and amount_due > Decimal('0'):
+        first_paid = Payment.objects.filter(
+            student_fee=student_fee,
+            fee_type='institute',
+            status__in=FINAL_APPROVED_PAYMENT_STATUSES,
+        ).order_by('created_at').first()
+        student_fee.token_paid_at = (
+            (first_paid.verified_at or first_paid.created_at) if first_paid else timezone.now()
+        )
+        update_fields.append('token_paid_at')
+
+    student_fee.save(update_fields=update_fields)
     logger.info(
         f"Updated StudentFee {student_fee.id} (status={student_fee.status}, "
         f"paid={net_paid}, due={amount_due}, icsi_status={student_fee.icsi_status}, "

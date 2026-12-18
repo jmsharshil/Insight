@@ -10,6 +10,10 @@ logger = logging.getLogger(__name__)
 # Azure Blob URL of the brochure PDF sent with the `contact_form_brochure__` WhatsApp template
 CONTACT_FORM_BROCHURE_URL = "https://insightsinstitutes.blob.core.windows.net/media/Receipt_RCT-202612-0010.pdf"
 
+# Public HTTPS URL of the YouTube thumbnail image sent with the `contact_form_video_` WhatsApp template
+# (e.g. https://img.youtube.com/vi/<VIDEO_ID>/maxresdefault.jpg or Azure Blob image URL)
+CONTACT_FORM_VIDEO_THUMBNAIL_URL = "https://img.youtube.com/vi/U0RfAivlOuE/maxresdefault.jpg"
+
 
 class LeadService:
 
@@ -110,6 +114,13 @@ class LeadService:
                         f"send_contact_form_brochure_whatsapp failed for lead {lead.id}: {_exc}"
                     )
                     # Non-fatal — the lead was created successfully.
+                try:
+                    LeadService.send_contact_form_video_whatsapp(lead, delay_seconds=3)
+                except Exception as _exc:
+                    logger.error(
+                        f"send_contact_form_video_whatsapp failed for lead {lead.id}: {_exc}"
+                    )
+                    # Non-fatal — the lead was created successfully.
 
             logger.info(f"Lead created successfully — ID: {lead.id} | Form: {lead.form_type}")
 
@@ -180,6 +191,61 @@ class LeadService:
         logger.info(
             f"Queued contact brochure WhatsApp template 'contact_form_brochure__' "
             f"for lead {lead.id} ({phone}), task={task_id}"
+        )
+        return task_id
+
+    @staticmethod
+    def send_contact_form_video_whatsapp(lead, delay_seconds: int = 3):
+        """
+        Send the Meta WhatsApp video template (`contact_form_video_`) after the
+        brochure message, attaching the YouTube thumbnail image configured in
+        `CONTACT_FORM_VIDEO_THUMBNAIL_URL`.
+        """
+        phone = (getattr(lead, 'phone_student', None) or '').strip()
+        if not phone:
+            logger.info(f"Lead {lead.id} has no phone_student; skipping contact video WhatsApp.")
+            return None
+
+        from core.sender import WhatsAppSender
+        from chat.notifications import send_whatsapp_with_fallback
+
+        thumbnail_url = (CONTACT_FORM_VIDEO_THUMBNAIL_URL or '').strip()
+        if not thumbnail_url:
+            logger.warning(
+                f"CONTACT_FORM_VIDEO_THUMBNAIL_URL is not set; "
+                f"skipping 'contact_form_video_' WhatsApp for contact lead {lead.id}."
+            )
+            return None
+
+        components = WhatsAppSender.build_template_components(
+            header_media={
+                "type": "image",
+                "link": thumbnail_url,
+            }
+        )
+
+        fallback_body = (
+            "Watch our video from Insight Institute of Professional Studies (IIPS) "
+            "to learn more about our Company Secretary (CS) coaching and student success journey!"
+        )
+
+        task_id = send_whatsapp_with_fallback(
+            to=phone,
+            template_name="contact_form_video_",
+            language_code="en_US",
+            components=components,
+            delay_seconds=delay_seconds,
+            fallback_body=fallback_body,
+            notification_type='leads',
+            metadata={
+                'type': 'contact_form_video',
+                'lead_id': str(lead.id),
+                'form_type': lead.form_type,
+            },
+        )
+        logger.info(
+            f"Queued contact video WhatsApp template 'contact_form_video_' "
+            f"for lead {lead.id} ({phone}) with {delay_seconds}s delay, task={task_id}"
         )
         return task_id
 

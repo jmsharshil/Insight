@@ -8,7 +8,10 @@ from .models import (
     FEE_STATUS_CHOICES, INSTALLMENT_PLAN_STATUS_CHOICES,
     REFUND_STATUS_CHOICES,
 )
-from .utils import get_installment_plan_status, get_refund_policy, get_applicable_icsi_fee
+from .utils import (
+    get_installment_plan_status, get_refund_policy, get_applicable_icsi_fee,
+    sync_student_fee_after_24_hours,
+)
 from decimal import Decimal
 
 
@@ -297,7 +300,8 @@ class StudentFeeListSerializer(serializers.ModelSerializer):
     class Meta:
         model = StudentFee
         fields = ['id', 'student', 'student_name', 'fee_structure', 'fee_name',
-                  'total_amount', 'discount', 'amount_paid', 'amount_due',
+                  'total_amount', 'original_total_amount', 'after_24h_fee_applied', 'after_24h_fee_applied_at', 'token_paid_at',
+                  'discount', 'amount_paid', 'amount_due',
                   'status', 'status_display',
                   'icsi_fees_payment', 'icsi_total_amount', 'icsi_amount_paid', 'icsi_amount_due',
                   'icsi_status', 'icsi_status_display',
@@ -850,6 +854,9 @@ class PaymentCreateSerializer(serializers.ModelSerializer):
                         "amount": f"Payment amount (₹{amount}) exceeds the remaining installment amount (₹{max(Decimal('0'), item_remaining)})."
                     })
                 return data
+
+            # Ensure 24-hour escalation is applied before validating remaining balance
+            sync_student_fee_after_24_hours(student_fee)
 
             # Calculate the sum of pending institute payments
             pending_payments = Payment.objects.filter(
