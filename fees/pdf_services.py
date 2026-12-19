@@ -243,12 +243,24 @@ def resolve_receipt_payment_type_and_installment(payment, admission=None):
         except Exception:
             resolved_admission = None
 
+    from decimal import Decimal
+
     try:
         student_fee = getattr(payment, 'student_fee', None)
         student_fee_total = student_fee.total_amount if student_fee else None
+        student_fee_discount = (
+            getattr(student_fee, 'discount', Decimal('0')) or Decimal('0')
+            if student_fee else Decimal('0')
+        )
+        student_fee_net_total = (
+            max(Decimal('0'), Decimal(str(student_fee_total)) - Decimal(str(student_fee_discount)))
+            if student_fee_total is not None
+            else None
+        )
     except Exception:
         student_fee = None
         student_fee_total = None
+        student_fee_net_total = None
 
     # Inspect linked InstallmentItem chronology first
     inst_item = getattr(payment, 'installment_item', None)
@@ -270,10 +282,59 @@ def resolve_receipt_payment_type_and_installment(payment, admission=None):
 
     total_plan_items = len(plan_item_ids)
 
+    # Check if student_fee has an approved/active/completed multi-installment plan (>1 item)
+    active_multi_plan_count = 0
+    if student_fee is not None and getattr(student_fee, 'pk', None):
+        try:
+            from .models import InstallmentPlan
+            plan = (
+                InstallmentPlan.objects.filter(
+                    student_fee_id=student_fee.pk,
+                    status__in=('approved', 'active', 'completed'),
+                )
+                .order_by('-created_at')
+                .first()
+            )
+            if plan is not None:
+                plan_count = plan.items.count()
+                if plan_count > 1:
+                    active_multi_plan_count = plan_count
+        except Exception:
+            active_multi_plan_count = 0
+
+    has_multi_installment_plan = (total_plan_items > 1) or (active_multi_plan_count > 1)
+
+    # Check chronological prior institute payments on this StudentFee so we can:
+    #  1) avoid misclassifying a later remaining-fee payment as token when token == remaining
+    #  2) detect remaining-fee full payments (token + remaining == net_total) as 'full'
+    prior_institute_payment_exists = False
+    prior_approved_institute_paid = Decimal('0')
+    if student_fee is not None and getattr(student_fee, 'pk', None):
+        try:
+            from .models import Payment, FINAL_APPROVED_PAYMENT_STATUSES
+            inst_payments = list(
+                Payment.objects.filter(
+                    student_fee_id=student_fee.pk,
+                    fee_type='institute',
+                )
+                .exclude(status__in=('rejected', 'bounced'))
+                .order_by('payment_date', 'created_at', 'id')
+                .values('id', 'amount', 'status')
+            )
+            pay_pk = getattr(payment, 'pk', None)
+            for row in inst_payments:
+                if pay_pk is not None and row['id'] == pay_pk:
+                    break
+                prior_institute_payment_exists = True
+                if row['status'] in FINAL_APPROVED_PAYMENT_STATUSES:
+                    prior_approved_institute_paid += Decimal(str(row['amount'] or 0))
+        except Exception:
+            pass
+
     # Determine payment_type
     payment_type = 'installment'
     is_admission_token = False
-    if resolved_admission is not None and student_fee_total is not None:
+    if resolved_admission is not None and student_fee_total is not None and not prior_institute_payment_exists:
         try:
             adm_payment_type = getattr(resolved_admission, 'payment_type', None)
             adm_payment_amount = getattr(resolved_admission, 'payment_amount', None)
@@ -294,10 +355,31 @@ def resolve_receipt_payment_type_and_installment(payment, admission=None):
     elif linked_position is not None and total_plan_items > 1:
         # Explicitly linked to an item in a multi-installment plan
         payment_type = 'installment'
-    elif student_fee_total is not None:
+    elif student_fee_net_total is not None:
         try:
-            if payment.amount >= student_fee_total:
+            payment_amount_dec = Decimal(str(payment.amount or 0))
+            if payment_amount_dec >= student_fee_net_total:
                 payment_type = 'full'
+            elif (
+                not has_multi_installment_plan
+                and student_fee_net_total > Decimal('0')
+                and (prior_approved_institute_paid + payment_amount_dec) >= (student_fee_net_total - Decimal('0.01'))
+            ):
+                # Remaining fee payment after token (Online / Cash / Cheque) that settles the full balance
+                payment_type = 'full'
+            elif (
+                not has_multi_installment_plan
+                and student_fee_net_total > Decimal('0')
+                and prior_approved_institute_paid == Decimal('0')
+            ):
+                # Fallback when token payment wasn't linked to student_fee FK, but student_fee is now fully paid
+                from .models import FINAL_APPROVED_PAYMENT_STATUSES
+                sf_paid = Decimal(str(getattr(student_fee, 'amount_paid', 0) or 0))
+                if (
+                    getattr(payment, 'status', None) in FINAL_APPROVED_PAYMENT_STATUSES
+                    and sf_paid >= (student_fee_net_total - Decimal('0.01'))
+                ):
+                    payment_type = 'full'
         except TypeError:
             pass
     elif resolved_admission is not None and getattr(resolved_admission, 'payment_type', None):
@@ -316,31 +398,20 @@ def resolve_receipt_payment_type_and_installment(payment, admission=None):
     installment_number = linked_position
     total_installments = total_plan_items if total_plan_items > 0 else None
 
-    if installment_number is None and student_fee is not None and getattr(student_fee, 'pk', None):
+    if installment_number is None and active_multi_plan_count > 1 and student_fee is not None and getattr(student_fee, 'pk', None):
         try:
-            from .models import InstallmentPlan, Payment
-            plan = (
-                InstallmentPlan.objects.filter(
-                    student_fee_id=student_fee.pk,
-                    status__in=('approved', 'active', 'completed'),
-                )
-                .order_by('-created_at')
-                .first()
+            from .models import Payment
+            total_installments = active_multi_plan_count
+            prior_payments = list(
+                Payment.objects.filter(student_fee_id=student_fee.pk, fee_type='institute')
+                .exclude(status__in=('rejected', 'bounced'))
+                .order_by('payment_date', 'created_at', 'id')
+                .values_list('id', flat=True)
             )
-            if plan is not None:
-                plan_count = plan.items.count()
-                if plan_count > 1:
-                    total_installments = plan_count
-                    prior_payments = list(
-                        Payment.objects.filter(student_fee_id=student_fee.pk)
-                        .exclude(status__in=('rejected', 'bounced'))
-                        .order_by('payment_date', 'created_at', 'id')
-                        .values_list('id', flat=True)
-                    )
-                    if getattr(payment, 'pk', None) in prior_payments:
-                        installment_number = prior_payments.index(payment.pk) + 1
-                    else:
-                        installment_number = len(prior_payments) + 1
+            if getattr(payment, 'pk', None) in prior_payments:
+                installment_number = prior_payments.index(payment.pk) + 1
+            else:
+                installment_number = len(prior_payments) + 1
         except Exception:
             pass
 
