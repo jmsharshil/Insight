@@ -882,7 +882,7 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
                         ).first()
                     except Exception:
                         linked_installment_item = None
-                if linked_installment_item is None:
+                if linked_installment_item is None and notes.get('payment_type') != 'full_payment':
                     # Auto-link to the next unpaid installment item if paying against an approved/active plan
                     unpaid_items = list(
                         InstallmentItem.objects.filter(

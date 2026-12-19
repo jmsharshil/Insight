@@ -507,3 +507,161 @@ class After24HourFeeAndLinkExpiryTest(TestCase):
         second_delta = mock_create_link.call_args.kwargs['expire_by'] - int(timezone.now().timestamp())
         self.assertTrue(58 * 60 <= second_delta <= 62 * 60, f"Expected ~60m (1h) expiry, got {second_delta}s")
 
+    def test_remaining_fee_receipt_shows_full_payment_not_installment(self):
+        from fees.pdf_services import resolve_receipt_payment_type_and_installment, _reportlab_receipt_pdf
+        from fees.utils import update_student_fee_status, create_installment_plan_from_fee_structure
+        from django.template.loader import get_template
+
+        # 1) Token (10,000) -> escalated after 24h to 53,000 -> Remaining (43,000) paid via portal
+        admission, student, student_fee = self._create_enrolled_token_student()
+        student_fee.refresh_from_db()
+        token_payment = Payment.objects.filter(student_fee=student_fee).first()
+        self.assertIsNotNone(token_payment)
+
+        student_fee.token_paid_at = timezone.now() - timedelta(hours=25)
+        student_fee.save(update_fields=['token_paid_at'])
+        sync_student_fee_after_24_hours(student_fee)
+        student_fee.refresh_from_db()
+        self.assertEqual(student_fee.total_amount, Decimal('53000.00'))
+        self.assertEqual(student_fee.amount_due, Decimal('43000.00'))
+
+        remaining_payment = Payment.objects.create(
+            student=student,
+            student_fee=student_fee,
+            amount=Decimal('43000.00'),
+            payment_mode='online',
+            transaction_ref='pay_REM_43000',
+            status='verified',
+            payment_date=timezone.now().date(),
+            note='Auto-verified via Razorpay webhook. Link: plink_rem_1',
+        )
+        update_student_fee_status(student_fee.id)
+        student_fee.refresh_from_db()
+
+        # Token receipt must STILL resolve as 'token'
+        pt_tok, info_tok = resolve_receipt_payment_type_and_installment(token_payment, admission=admission)
+        self.assertEqual(pt_tok, 'token')
+        self.assertEqual(info_tok['installment_label'], '')
+
+        # Remaining fee receipt MUST resolve as 'full' (NOT 'installment')
+        pt_rem, info_rem = resolve_receipt_payment_type_and_installment(remaining_payment, admission=admission)
+        self.assertEqual(pt_rem, 'full')
+        self.assertEqual(info_rem['installment_label'], '')
+
+        # Verify HTML template checks Full Payment, not Installment
+        html = get_template('fees/receipt.html').render({
+            'receipt_no': remaining_payment.receipt_number,
+            'receipt_date': '19 Dec, 2026',
+            'student_name': student.full_name,
+            'amount': '₹43,000.00',
+            'amount_words': 'Rupees Forty Three Thousand Only',
+            'batch_name': 'NAR_CSEET_JUNE_27_102',
+            'payment_type': pt_rem,
+            'installment_ordinal': info_rem['installment_ordinal'],
+            'installment_label': info_rem['installment_label'],
+            'payment_mode': 'online',
+            'transaction_ref': remaining_payment.transaction_ref,
+            'transaction_date': '19 Dec, 2026',
+        })
+        self.assertIn('>✓</strong> ] Full Payment', html)
+        self.assertNotIn('>✓</strong> ] Installment', html)
+
+        # Verify ReportLab PDF renders cleanly
+        rl_buf = _reportlab_receipt_pdf({
+            'receipt_no': remaining_payment.receipt_number,
+            'receipt_date': '19 Dec, 2026',
+            'student_name': student.full_name,
+            'amount': 'Rs. 43,000.00',
+            'amount_words': 'Rupees Forty Three Thousand Only',
+            'batch_name': 'NAR_CSEET_JUNE_27_102',
+            'payment_type': pt_rem,
+            'installment_ordinal': info_rem['installment_ordinal'],
+            'installment_label': info_rem['installment_label'],
+            'payment_mode': 'online',
+            'transaction_ref': remaining_payment.transaction_ref,
+            'transaction_date': '19 Dec, 2026',
+        })
+        self.assertTrue(rl_buf.getvalue().startswith(b'%PDF'))
+
+        # 2) Equal token & remaining fee (25,000 + 25,000 = 50,000): 1st = token, 2nd = full
+        fs_eq = FeeStructure.objects.create(
+            name='Equal Split Test',
+            course=self.course,
+            total_amount=Decimal('50000.00'),
+            token_amount=Decimal('25000.00'),
+        )
+        adm_eq = Admission.objects.create(
+            first_name='Equal',
+            surname='Split',
+            email='eq@example.com',
+            phone_student='9123456780',
+            course='cseet',
+            fee_structure=fs_eq,
+            payment_type='token',
+            payment_choice='online',
+            payment_amount=Decimal('25000.00'),
+            status='enrolled',
+        )
+        sf_eq = StudentFee.objects.create(
+            student=student,
+            fee_structure=fs_eq,
+            total_amount=Decimal('50000.00'),
+        )
+        p1 = Payment.objects.create(
+            student=student,
+            admission=adm_eq,
+            student_fee=sf_eq,
+            amount=Decimal('25000.00'),
+            payment_mode='online',
+            transaction_ref='TXN-EQ-1',
+            status='verified',
+            payment_date=timezone.now().date() - timedelta(days=1),
+        )
+        p2 = Payment.objects.create(
+            student=student,
+            admission=adm_eq,
+            student_fee=sf_eq,
+            amount=Decimal('25000.00'),
+            payment_mode='cash',
+            transaction_ref='TXN-EQ-2',
+            status='approved',
+            payment_date=timezone.now().date(),
+        )
+        self.assertEqual(resolve_receipt_payment_type_and_installment(p1, admission=adm_eq)[0], 'token')
+        self.assertEqual(resolve_receipt_payment_type_and_installment(p2, admission=adm_eq)[0], 'full')
+
+        # 3) Multi-installment plan (4 installments): final 4th installment MUST remain 'installment'
+        fs_inst = FeeStructure.objects.create(
+            name='4 Installment Test',
+            course=self.course,
+            total_amount=Decimal('40000.00'),
+            token_amount=Decimal('10000.00'),
+            installment_1_amount=Decimal('10000.00'),
+            installment_2_amount=Decimal('10000.00'),
+            installment_3_amount=Decimal('10000.00'),
+            installment_4_amount=Decimal('10000.00'),
+        )
+        sf_inst = StudentFee.objects.create(
+            student=student,
+            fee_structure=fs_inst,
+            total_amount=Decimal('40000.00'),
+        )
+        plan, items = create_installment_plan_from_fee_structure(sf_inst, created_by=self.super_admin)
+        self.assertEqual(len(items), 4)
+        for idx, item in enumerate(items, start=1):
+            ip = Payment.objects.create(
+                student=student,
+                student_fee=sf_inst,
+                installment_item=item,
+                amount=item.amount,
+                payment_mode='online',
+                transaction_ref=f'TXN-4INST-{idx}',
+                status='verified',
+                payment_date=timezone.now().date() + timedelta(days=idx),
+            )
+            pt_i, info_i = resolve_receipt_payment_type_and_installment(ip, admission=admission)
+            self.assertEqual(pt_i, 'installment')
+            self.assertEqual(info_i['installment_number'], idx)
+            self.assertEqual(info_i['total_installments'], 4)
+
+
