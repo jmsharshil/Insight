@@ -47,6 +47,11 @@ def _safe_delete_payslips(qs):
         OdometerReading.objects.filter(payslip__in=qs).update(payslip=None)
     except Exception:
         pass
+    try:
+        from incentives.models import IncentiveEntry
+        IncentiveEntry.objects.filter(payslip__in=qs).update(payslip=None)
+    except Exception:
+        pass
     qs.delete()
 
 
@@ -114,7 +119,9 @@ def _send_payslip_emails_async(payslips_list):
                 try:
                     from chat.notifications import send_whatsapp_with_fallback
                     month_name = ps.payroll_run.get_month_display() if hasattr(ps.payroll_run, 'get_month_display') else str(ps.payroll_run.month)
-                    wa_body = f"Hello {recipient_user.name},\nYour payslip for {month_name} {ps.payroll_run.year} is ready.\nNet salary: \u20b9{ps.net_salary}.\nSessions: {ps.sessions_conducted}."
+                    incentive_amt = getattr(ps, 'incentive_amount', Decimal('0.00')) or Decimal('0.00')
+                    incentive_line = f"\nAnnual Incentive Included: \u20b9{incentive_amt}" if incentive_amt > 0 else ""
+                    wa_body = f"Hello {recipient_user.name},\nYour payslip for {month_name} {ps.payroll_run.year} is ready.\nNet salary: \u20b9{ps.net_salary}.{incentive_line}\nSessions: {ps.sessions_conducted}."
                     
                     if getattr(recipient_user, 'phone', None):
                         components = [{
@@ -151,6 +158,9 @@ def _send_payslip_emails_async(payslips_list):
                             fallback_body=wa_body,
                             user_id=str(recipient_user.id),
                         )
+                        if incentive_amt > 0:
+                            from incentives.services import send_incentive_payout_whatsapp
+                            send_incentive_payout_whatsapp(ps)
                 except Exception as wa_err:
                     logger.error(f"Failed to send payslip WhatsApp to {recipient_user.phone}: {wa_err}")
 
@@ -725,9 +735,10 @@ class PayslipAdjustView(APIView):
         # Recompute net salary
         reimb_amt = getattr(ps, 'reimbursements_amount', Decimal('0')) or Decimal('0')
         odometer_amt = getattr(ps, 'odometer_amount', Decimal('0')) or Decimal('0')
+        incentive_amt = getattr(ps, 'incentive_amount', Decimal('0')) or Decimal('0')
         ps.net_salary = max(
             Decimal('0.00'),
-            ps.basic_salary + ps.hour_based_amount + ps.bonus + reimb_amt + odometer_amt
+            ps.basic_salary + ps.hour_based_amount + ps.bonus + reimb_amt + odometer_amt + incentive_amt
             - ps.late_penalty - ps.absence_deductions - ps.leave_deductions - ps.other_deductions
         )
         ps.save()
@@ -884,6 +895,17 @@ class PayrollDisburseView(APIView):
             OdometerReading.objects.filter(payroll_run=pr).update(is_paid=True)
         except Exception as e:
             logger.error(f"Failed to update odometer readings as paid for payroll run {pr.id}: {e}")
+
+        # Mark all linked annual incentive entries as paid
+        try:
+            from incentives.models import IncentiveEntry
+            IncentiveEntry.objects.filter(payroll_run=pr).update(
+                is_paid=True,
+                status='paid',
+                paid_at=timezone.now(),
+            )
+        except Exception as e:
+            logger.error(f"Failed to update incentive entries as paid for payroll run {pr.id}: {e}")
 
         # Send IN-APP notification to each employee with payslip data
         for ps in payslips:

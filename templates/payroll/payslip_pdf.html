@@ -245,6 +245,12 @@
                     <td class="amount">{{ odometer_amount|floatformat:2 }}</td>
                 </tr>
                 {% endif %}
+                {% if incentive_amount and incentive_amount > 0 %}
+                <tr>
+                    <td>Annual Incentive</td>
+                    <td class="amount">{{ incentive_amount|floatformat:2 }}</td>
+                </tr>
+                {% endif %}
                 <tr>
                     <th>Gross Salary</th>
                     <th class="amount">{{ gross_salary|floatformat:2 }}</th>
@@ -373,6 +379,36 @@
                     <td class="amount">{{ o.kms|floatformat:2 }}</td>
                     <td class="amount">{{ o.rate_per_km|floatformat:2 }}</td>
                     <td class="amount">{{ o.expense|floatformat:2 }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% endif %}
+
+        {% if incentive_notes %}
+        <div style="margin-top: 15px; margin-bottom: 10px;">
+            <span class="label" style="font-size: 14px; color: #333; text-decoration: underline;">Annual Incentives Breakdown</span>
+        </div>
+        <table class="table" style="margin-top: 0; font-size: 12px;">
+            <thead>
+                <tr>
+                    <th>Date</th>
+                    <th>Student</th>
+                    <th>Source</th>
+                    <th>Role</th>
+                    <th class="amount">Share (%)</th>
+                    <th class="amount">Amount (Rs.)</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for inc in incentive_notes %}
+                <tr>
+                    <td>{{ inc.earned_date }}</td>
+                    <td>{{ inc.student }} ({{ inc.admission_number }})</td>
+                    <td>{{ inc.source }}</td>
+                    <td>{{ inc.role }}</td>
+                    <td class="amount">{{ inc.percentage|floatformat:2 }}%</td>
+                    <td class="amount">{{ inc.amount|floatformat:2 }}</td>
                 </tr>
                 {% endfor %}
             </tbody>

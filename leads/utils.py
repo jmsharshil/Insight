@@ -67,6 +67,14 @@ class LeadService:
                 validated_data['assigned_to'] = assigned_to_user
             # If user is None (public form submission) we silently ignore assigned_to.
 
+            # Auto-populate role attribution fields from creator/assignee if not explicitly provided
+            from incentives.services import infer_role_bucket_for_user
+            for candidate in (user, validated_data.get('assigned_to')):
+                if candidate is not None:
+                    bucket = infer_role_bucket_for_user(candidate)
+                    if bucket and not validated_data.get(bucket):
+                        validated_data[bucket] = candidate
+
             # ── Step 3: Create the Lead ───────────────────────────────────────
             lead = Lead.objects.create(**validated_data)
 
@@ -313,6 +321,14 @@ class LeadService:
             location=lead.location or '',
             qualification=lead.qualification or 'appearing_12',
             reference=lead.reference or 'none',
+            incentive_source=getattr(lead, 'incentive_source', None),
+            school=getattr(lead, 'school', None),
+            school_name_manual=getattr(lead, 'school_name_manual', '') or '',
+            tele_caller=getattr(lead, 'tele_caller', None),
+            counsellor=getattr(lead, 'counsellor', None) or assigned_counsellor,
+            sales_person=getattr(lead, 'sales_person', None),
+            front_desk=getattr(lead, 'front_desk', None),
+            role_attributions=dict(getattr(lead, 'role_attributions', None) or {}),
             consent=True,
             tenth_medium=lead.tenth_medium or 'cbse',
             tenth_school=lead.tenth_school or '',

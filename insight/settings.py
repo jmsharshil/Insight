@@ -70,6 +70,7 @@ INSTALLED_APPS = [
     'dashboard',
     'support',
     'reimbursements',
+    'incentives',
     'schofee_finance',
     'django_filters',
 ]

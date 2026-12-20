@@ -89,6 +89,7 @@ class PaySlip(models.Model):
     attendance_bonus = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     leave_encashment = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     reimbursements_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0, help_text="Total approved expense reimbursements added to this payslip")
+    incentive_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0, help_text="Total annual incentive released and credited to this payslip")
     net_salary = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     leaves_taken = models.IntegerField(default=0)
     working_days = models.IntegerField(default=0)

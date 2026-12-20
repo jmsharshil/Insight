@@ -153,6 +153,55 @@ class Lead(models.Model):
     inquiry_date = models.DateField(null=True, blank=True)
     reference_name = models.CharField(max_length=100,blank=True)
 
+    # ── Incentive Source, School & Role Attribution ───────────────────────────
+    incentive_source = models.ForeignKey(
+        'incentives.IncentiveSource',
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='leads',
+        help_text="Configured incentive source selected during lead capture or Excel upload.",
+    )
+    school = models.ForeignKey(
+        'incentives.School',
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='leads',
+        help_text="School selected from dropdown when the source requires a school.",
+    )
+    school_name_manual = models.CharField(
+        max_length=255,
+        blank=True,
+        default='',
+        help_text="Manually entered school name when the school is not in the dropdown list.",
+    )
+    tele_caller = models.ForeignKey(
+        User, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='tele_caller_leads',
+        help_text="Tele Caller attributed to this lead for incentive calculation.",
+    )
+    counsellor = models.ForeignKey(
+        User, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='counsellor_leads',
+        help_text="Counsellor attributed to this lead for incentive calculation.",
+    )
+    sales_person = models.ForeignKey(
+        User, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='sales_person_leads',
+        help_text="Sales Person attributed to this lead for incentive calculation.",
+    )
+    front_desk = models.ForeignKey(
+        User, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='front_desk_leads',
+        help_text="Front Desk staff attributed to this lead for incentive calculation.",
+    )
+    role_attributions = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Dynamic mapping of {role_code: user_uuid} for incentive attribution across any staff role.",
+    )
+
     # ── Section 3: 10th Education (Inquiry only) ──────────────────────────────
     tenth_medium     = models.CharField(max_length=10, choices=MEDIUM_TYPE_CHOICES, blank=True)
     tenth_board      = models.CharField(max_length=10, choices=BOARD_TYPE_CHOICES, blank=True)

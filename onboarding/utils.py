@@ -75,6 +75,22 @@ class AdmissionService:
             from leads.models import Lead
             lead = Lead.objects.filter(id=lead_id).first()
 
+        # Inherit incentive source, school, and staff role attributions from linked Lead if not explicitly passed
+        if lead is not None:
+            if not validated_data.get('incentive_source') and getattr(lead, 'incentive_source_id', None):
+                validated_data['incentive_source'] = lead.incentive_source
+            if not validated_data.get('school') and getattr(lead, 'school_id', None):
+                validated_data['school'] = lead.school
+            if not validated_data.get('school_name_manual') and getattr(lead, 'school_name_manual', ''):
+                validated_data['school_name_manual'] = lead.school_name_manual
+            for role_field in ('tele_caller', 'counsellor', 'sales_person', 'front_desk'):
+                if not validated_data.get(role_field) and getattr(lead, f'{role_field}_id', None):
+                    validated_data[role_field] = getattr(lead, role_field)
+            if getattr(lead, 'role_attributions', None):
+                merged_attr = dict(lead.role_attributions)
+                merged_attr.update(validated_data.get('role_attributions') or {})
+                validated_data['role_attributions'] = merged_attr
+
         # Build document fields separately (FileField objects)
         DOC_FIELDS = [
             'doc_signature', 'doc_photo', 'doc_dob_certificate', 'doc_id_card',

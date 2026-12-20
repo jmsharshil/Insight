@@ -165,6 +165,55 @@ class Admission(models.Model):
     consent       = models.BooleanField(default=False)
     reference_name = models.CharField(max_length=100,blank=True)
 
+    # ── Incentive Source, School & Role Attribution ───────────────────────────
+    incentive_source = models.ForeignKey(
+        'incentives.IncentiveSource',
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='admissions',
+        help_text="Configured incentive source carried from lead or selected on admission form.",
+    )
+    school = models.ForeignKey(
+        'incentives.School',
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='admissions',
+        help_text="School selected from dropdown when the source requires a school.",
+    )
+    school_name_manual = models.CharField(
+        max_length=255,
+        blank=True,
+        default='',
+        help_text="Manually entered school name when the school is not in the dropdown list.",
+    )
+    tele_caller = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='tele_caller_admissions',
+        help_text="Tele Caller attributed to this admission for incentive calculation.",
+    )
+    counsellor = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='counsellor_admissions',
+        help_text="Counsellor attributed to this admission for incentive calculation.",
+    )
+    sales_person = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='sales_person_admissions',
+        help_text="Sales Person attributed to this admission for incentive calculation.",
+    )
+    front_desk = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='front_desk_admissions',
+        help_text="Front Desk staff attributed to this admission for incentive calculation.",
+    )
+    role_attributions = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Dynamic mapping of {role_code: user_uuid} for incentive attribution across any staff role.",
+    )
+
     # ── 10th Education ────────────────────────────────────────────────────────
     tenth_medium     = models.CharField(max_length=10, choices=MEDIUM_TYPE_CHOICES, blank=True, null=True)
     tenth_board      = models.CharField(max_length=10, choices=BOARD_TYPE_CHOICES, blank=True, null=True)

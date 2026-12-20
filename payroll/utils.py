@@ -713,6 +713,47 @@ def _get_odometer_expenses_for_user(user, payroll_run):
         return None, Decimal('0')
 
 
+def _get_incentives_for_user(user, payroll_run):
+    """
+    Auto-release any approved annual incentives whose 13th-month payout month/year
+    has arrived for this payroll run, then return payable/linked incentive entries
+    for the user.
+    Returns (incentive_entries_qs, total_amount).
+    """
+    if not user:
+        return None, Decimal('0')
+    try:
+        from incentives.models import IncentiveEntry
+        from incentives.services import release_due_incentives
+        from django.db.models import Q
+
+        # Transition due 'approved' entries to 'payable' for this payroll month/year
+        release_due_incentives(
+            year=payroll_run.year,
+            month=payroll_run.month,
+            user=user,
+            send_notifications=False,
+        )
+
+        due_unlinked = (
+            Q(status='payable', is_paid=False, payslip__isnull=True)
+            & (
+                Q(payout_year__lt=payroll_run.year)
+                | Q(payout_year=payroll_run.year, payout_month__lte=payroll_run.month)
+            )
+        )
+        entries = IncentiveEntry.objects.filter(
+            recipient_user=user,
+        ).exclude(role_type='school').filter(
+            due_unlinked | Q(payroll_run=payroll_run)
+        )
+        total = sum((e.amount for e in entries), Decimal('0'))
+        return entries, total
+    except Exception as e:
+        logger.error(f"Error fetching incentives for user {getattr(user, 'id', 'N/A')}: {e}")
+        return None, Decimal('0')
+
+
 def get_pending_odometer_readings_for_payroll(payroll_run):
     """
     Return odometer readings that have not been approved or rejected for the
@@ -1748,11 +1789,12 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
     net = net_before_retention - retention_deduction + retention_refund
     net = max(net, Decimal(0))
 
-    # Add approved expense reimbursements and travel odometer expenses
+    # Add approved expense reimbursements, travel odometer expenses, and released annual incentives
     reimbs, reimbursements_total = _get_reimbursements_for_user(faculty_profile.user, payroll_run)
     odometer_readings, odometer_total = _get_odometer_expenses_for_user(faculty_profile.user, payroll_run)
+    incentive_entries, incentive_total = _get_incentives_for_user(faculty_profile.user, payroll_run)
     total_reimbursements = reimbursements_total + odometer_total
-    net = max(Decimal(0), net + total_reimbursements)
+    net = max(Decimal(0), net + total_reimbursements + incentive_total)
 
     deduction_note_str = build_deduction_note(
         late_penalty=late_penalty,
@@ -1792,6 +1834,11 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
             OdometerReading.objects.filter(payslip=existing_ps).update(payslip=None)
         except Exception:
             pass
+        try:
+            from incentives.models import IncentiveEntry
+            IncentiveEntry.objects.filter(payslip=existing_ps).update(payslip=None)
+        except Exception:
+            pass
         existing_ps.delete()
 
     if was_manually_adjusted:
@@ -1825,6 +1872,7 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
         attendance_bonus=attendance_bonus,
         leave_encashment=leave_encashment,
         reimbursements_amount=reimbursements_total,
+        incentive_amount=incentive_total,
         deduction_note=deduction_note_str,
         net_salary=net,
         leaves_taken=int(leave_days),
@@ -1835,6 +1883,8 @@ def compute_payslip_for_faculty(faculty_profile, month, year, payroll_run):
         reimbs.update(payslip=payslip, payroll_run=payroll_run)
     if odometer_readings:
         odometer_readings.update(payslip=payslip, payroll_run=payroll_run)
+    if incentive_entries:
+        incentive_entries.update(payslip=payslip, payroll_run=payroll_run)
 
 
     # 11. Save Late penalty logs (per session)
@@ -2897,11 +2947,12 @@ def compute_payslip_for_user(user, month, year, payroll_run):
             attendance_bonus=attendance_bonus,
         )
 
-        # Add approved expense reimbursements and travel odometer expenses
+        # Add approved expense reimbursements, travel odometer expenses, and released annual incentives
         reimbs, reimbursements_total = _get_reimbursements_for_user(user, payroll_run)
         odometer_readings, odometer_total = _get_odometer_expenses_for_user(user, payroll_run)
+        incentive_entries, incentive_total = _get_incentives_for_user(user, payroll_run)
         total_reimbursements = reimbursements_total + odometer_total
-        net = max(Decimal(0), net + total_reimbursements)
+        net = max(Decimal(0), net + total_reimbursements + incentive_total)
 
         # Preserve manual adjustments and disbursement flag on regeneration
         existing_ps = PaySlip.objects.filter(payroll_run=payroll_run, user=user, faculty__isnull=True).first()
@@ -2920,6 +2971,11 @@ def compute_payslip_for_user(user, month, year, payroll_run):
             try:
                 from leads.models import OdometerReading
                 OdometerReading.objects.filter(payslip=existing_ps).update(payslip=None)
+            except Exception:
+                pass
+            try:
+                from incentives.models import IncentiveEntry
+                IncentiveEntry.objects.filter(payslip=existing_ps).update(payslip=None)
             except Exception:
                 pass
             existing_ps.delete()
@@ -2946,6 +3002,7 @@ def compute_payslip_for_user(user, month, year, payroll_run):
             attendance_bonus=attendance_bonus,
             leave_encashment=leave_encashment,
             reimbursements_amount=reimbursements_total,
+            incentive_amount=incentive_total,
             deduction_note=deduction_note_str,
             net_salary=net,
             leaves_taken=leaves_taken,
@@ -2956,6 +3013,8 @@ def compute_payslip_for_user(user, month, year, payroll_run):
             reimbs.update(payslip=payslip, payroll_run=payroll_run)
         if odometer_readings:
             odometer_readings.update(payslip=payslip, payroll_run=payroll_run)
+        if incentive_entries:
+            incentive_entries.update(payslip=payslip, payroll_run=payroll_run)
         return payslip
 
     # Role check once (supports primary role + additional_roles=["exam_supervisor"]
@@ -3324,6 +3383,11 @@ def compute_payslip_for_user(user, month, year, payroll_run):
             OdometerReading.objects.filter(payslip=existing_ps).update(payslip=None)
         except Exception:
             pass
+        try:
+            from incentives.models import IncentiveEntry
+            IncentiveEntry.objects.filter(payslip=existing_ps).update(payslip=None)
+        except Exception:
+            pass
         existing_ps.delete()
 
     late_penalty_minutes = total_late_penalty_minutes
@@ -3346,11 +3410,12 @@ def compute_payslip_for_user(user, month, year, payroll_run):
         attendance_bonus=attendance_bonus,
     )
 
-    # Add approved expense reimbursements and travel odometer expenses
+    # Add approved expense reimbursements, travel odometer expenses, and released annual incentives
     reimbs, reimbursements_total = _get_reimbursements_for_user(user, payroll_run)
     odometer_readings, odometer_total = _get_odometer_expenses_for_user(user, payroll_run)
+    incentive_entries, incentive_total = _get_incentives_for_user(user, payroll_run)
     total_reimbursements = reimbursements_total + odometer_total
-    net = max(Decimal(0), net + total_reimbursements)
+    net = max(Decimal(0), net + total_reimbursements + incentive_total)
 
     if was_manually_adjusted:
         bonus = manual_bonus
@@ -3383,6 +3448,7 @@ def compute_payslip_for_user(user, month, year, payroll_run):
         attendance_bonus=attendance_bonus,
         leave_encashment=leave_encashment,
         reimbursements_amount=reimbursements_total,
+        incentive_amount=incentive_total,
         deduction_note=deduction_note_str,
         net_salary=net,
         leaves_taken=int(leave_days),
@@ -3393,6 +3459,8 @@ def compute_payslip_for_user(user, month, year, payroll_run):
         reimbs.update(payslip=payslip, payroll_run=payroll_run)
     if odometer_readings:
         odometer_readings.update(payslip=payslip, payroll_run=payroll_run)
+    if incentive_entries:
+        incentive_entries.update(payslip=payslip, payroll_run=payroll_run)
 
     payslip._exam_supervisor_summary = supervisor_summary
     return payslip

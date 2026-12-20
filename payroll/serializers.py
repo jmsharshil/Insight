@@ -156,6 +156,7 @@ class PaySlipSerializer(serializers.ModelSerializer):
     odometer_amount = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
     reimbursement_notes = serializers.SerializerMethodField()
     odometer_notes = serializers.SerializerMethodField()
+    incentive_notes = serializers.SerializerMethodField()
     leave_notes = serializers.SerializerMethodField()
     total_hours = serializers.SerializerMethodField()
     gross_salary = serializers.SerializerMethodField()
@@ -181,6 +182,7 @@ class PaySlipSerializer(serializers.ModelSerializer):
             'attendance_bonus', 'leave_encashment', 'bonus', 'extra_shift_allowance',
             'reimbursements_amount', 'reimbursement_notes',
             'odometer_amount', 'odometer_notes',
+            'incentive_amount', 'incentive_notes',
             'leave_notes',
             'net_salary', 'leaves_taken', 'working_days',
             'sessions_conducted', 'is_disbursed', 'is_manually_adjusted', 'late_logs',
@@ -226,6 +228,26 @@ class PaySlipSerializer(serializers.ModelSerializer):
         if self.get_employment_type(obj) != 'full_time':
             return obj.working_days
         return 0
+
+    def get_incentive_notes(self, obj):
+        notes = []
+        if hasattr(obj, 'incentive_entries'):
+            for inc in obj.incentive_entries.select_related('student', 'source').all():
+                notes.append({
+                    'id': str(inc.id),
+                    'earned_date': str(inc.earned_date or ''),
+                    'student_name': inc.student.full_name if inc.student else '',
+                    'admission_number': inc.student.admission_number if inc.student else '',
+                    'source_name': inc.source.name if inc.source else '',
+                    'role_type': inc.role_type,
+                    'role_display': inc.role_display,
+                    'percentage': float(inc.percentage),
+                    'amount': float(inc.amount),
+                    'cycle_start_date': str(inc.cycle_start_date) if inc.cycle_start_date else None,
+                    'cycle_end_date': str(inc.cycle_end_date) if inc.cycle_end_date else None,
+                    'status': inc.status,
+                })
+        return notes
 
     def get_reimbursement_notes(self, obj):
         notes = []
@@ -536,6 +558,7 @@ class MyPaySlipSerializer(PaySlipSerializer):
             'attendance_bonus', 'leave_encashment', 'bonus', 'extra_shift_allowance',
             'reimbursements_amount', 'reimbursement_notes',
             'odometer_amount', 'odometer_notes',
+            'incentive_amount', 'incentive_notes',
             'leave_notes',
             'net_salary', 'leaves_taken', 'working_days',
             'sessions_conducted', 'is_disbursed', 'is_manually_adjusted', 'late_logs',

@@ -182,6 +182,16 @@ class StudentService:
                 "fees can be assigned manually."
             )
 
+        # Trigger Incentive Calculation Engine (Stage 4)
+        try:
+            from incentives.services import calculate_incentives_for_student
+            calculate_incentives_for_student(student, acting_user=acting_user)
+        except Exception as exc:
+            logger.error(
+                f"Incentive calculation failed for student {student.admission_number} "
+                f"(admission {admission.id}): {exc}. Student profile created successfully."
+            )
+
         # Notify staff and admins about new admission completed / student created
         try:
             from onboarding.notifications import send_new_admission_completed_notification
