@@ -113,6 +113,9 @@ def _reportlab_payslip_pdf(context):
     odometer_amt = context.get('odometer_amount', 0)
     if odometer_amt and float(odometer_amt) != 0:
         t_data.append([Paragraph('Odometer Travel Allowance', label_style), Paragraph(str(odometer_amt), ParagraphStyle('R', parent=value_style, alignment=TA_RIGHT))])
+    incentive_amt = context.get('incentive_amount', 0)
+    if incentive_amt and float(incentive_amt) > 0:
+        t_data.append([Paragraph('Annual Incentive', label_style), Paragraph(str(incentive_amt), ParagraphStyle('R', parent=value_style, alignment=TA_RIGHT))])
     t_data += [
         [Paragraph('<b>Deductions</b>', label_style), Paragraph('<b>Amount (Rs.)</b>', ParagraphStyle('R', parent=label_style, alignment=TA_RIGHT))],
         [Paragraph('Total Deductions', label_style), Paragraph(str(context.get('total_deductions', 0)), ParagraphStyle('R', parent=value_style, alignment=TA_RIGHT))],
@@ -231,6 +234,7 @@ def generate_payslip_pdf(payslip):
         
         reimb_amount = getattr(payslip, 'reimbursements_amount', 0) or 0
         odometer_amount = getattr(payslip, 'odometer_amount', 0) or 0
+        incentive_amount = getattr(payslip, 'incentive_amount', 0) or 0
         retention_refund_amount = getattr(payslip, 'retention_refund_amount', 0) or 0
         gross_salary = (payslip.basic_salary + payslip.hour_based_amount + payslip.bonus
                         + payslip.attendance_bonus + payslip.leave_encashment + retention_refund_amount)
@@ -259,6 +263,19 @@ def generate_payslip_pdf(payslip):
                     'expense': float(r.total_expense),
                 })
         
+        incentive_notes = []
+        if hasattr(payslip, 'incentive_entries'):
+            for inc in payslip.incentive_entries.select_related('student', 'source').all():
+                incentive_notes.append({
+                    'earned_date': str(inc.earned_date or ''),
+                    'student': inc.student.full_name if inc.student else '',
+                    'admission_number': inc.student.admission_number if inc.student else '',
+                    'source': inc.source.name if inc.source else '',
+                    'role': inc.role_display,
+                    'percentage': float(inc.percentage),
+                    'amount': float(inc.amount),
+                })
+
         raw_sig_url = 'https://insightsinstitutes.blob.core.windows.net/media/WhatsApp%20Image%202026-05-28%20at%2010.00.48%20PM.jpeg'
         processed_sig_url = raw_sig_url
         try:
@@ -303,8 +320,10 @@ def generate_payslip_pdf(payslip):
             'reimbursements_amount': reimb_amount,
             'retention_refund_amount': retention_refund_amount,
             'odometer_amount': odometer_amount,
+            'incentive_amount': incentive_amount,
             'reimbursement_notes': reimb_notes,
             'odometer_notes': odometer_notes,
+            'incentive_notes': incentive_notes,
             'gross_salary': gross_salary,
             
             'late_penalty': payslip.late_penalty,

@@ -139,6 +139,21 @@ class AdmissionSerializer(serializers.Serializer):
     consent       = serializers.BooleanField(required=False, default=False)
     reference_name = serializers.CharField(max_length=100, required=False, allow_blank=True)
 
+    # ── Incentive Source, School & Staff Attribution ──────────────────────────
+    incentive_source   = serializers.UUIDField(required=False, allow_null=True)
+    school             = serializers.UUIDField(required=False, allow_null=True)
+    school_name_manual = serializers.CharField(max_length=255, required=False, allow_blank=True, default='')
+    tele_caller        = serializers.UUIDField(required=False, allow_null=True)
+    counsellor         = serializers.UUIDField(required=False, allow_null=True)
+    sales_person       = serializers.UUIDField(required=False, allow_null=True)
+    front_desk         = serializers.UUIDField(required=False, allow_null=True)
+    role_attributions  = serializers.DictField(
+        child=serializers.UUIDField(),
+        required=False,
+        default=dict,
+        help_text="Optional dynamic mapping of {role_code: user_uuid} for any staff role.",
+    )
+
     # ── 10th Education ────────────────────────────────────────────────────────
     tenth_medium     = serializers.ChoiceField(choices=MEDIUM_TYPE_CHOICES, required=False, allow_blank=True, allow_null=True)
     tenth_board      = serializers.ChoiceField(choices=BOARD_TYPE_CHOICES, required=False, allow_blank=True, allow_null=True)
@@ -302,6 +317,47 @@ class AdmissionSerializer(serializers.Serializer):
                     'assigned_counsellor': 'No counsellor found with this ID.'
                 })
 
+        # Resolve incentive source, school & optional staff role UUIDs
+        if data.get('incentive_source'):
+            from incentives.models import IncentiveSource
+            try:
+                data['incentive_source'] = IncentiveSource.objects.get(id=data['incentive_source'], is_active=True)
+            except IncentiveSource.DoesNotExist:
+                raise serializers.ValidationError({'incentive_source': 'Active incentive source not found.'})
+
+        if data.get('school'):
+            from incentives.models import School
+            try:
+                data['school'] = School.objects.get(id=data['school'], is_active=True)
+            except School.DoesNotExist:
+                raise serializers.ValidationError({'school': 'Active school not found.'})
+
+        source = data.get('incentive_source')
+        school_name_manual = (data.get('school_name_manual') or '').strip()
+        if source and source.requires_school and not data.get('school') and not school_name_manual:
+            if source.school:
+                data['school'] = source.school
+            else:
+                raise serializers.ValidationError({
+                    'school': 'This source requires a school. Select a school or enter school_name_manual.'
+                })
+        data['school_name_manual'] = school_name_manual
+
+        from auth_user.models import User as AuthUserModel
+        for role_field in ('tele_caller', 'counsellor', 'sales_person', 'front_desk'):
+            uid = data.get(role_field)
+            if uid and not isinstance(uid, AuthUserModel):
+                try:
+                    data[role_field] = AuthUserModel.objects.get(id=uid)
+                except AuthUserModel.DoesNotExist:
+                    raise serializers.ValidationError({role_field: f'User not found for {role_field}.'})
+
+        if data.get('role_attributions'):
+            data['role_attributions'] = {
+                str(k).strip().lower(): str(v)
+                for k, v in data['role_attributions'].items() if v
+            }
+
         return data
 
 
@@ -367,6 +423,13 @@ class AdmissionListSerializer(serializers.ModelSerializer):
     razorpay_payment_status = serializers.CharField(read_only=True)
     payment_history = serializers.SerializerMethodField()
     token_payment_terms_note = serializers.CharField(read_only=True)
+    incentive_source_name = serializers.CharField(source='incentive_source.name', read_only=True, allow_null=True)
+    school_name = serializers.SerializerMethodField()
+
+    def get_school_name(self, obj):
+        if obj.school_id and obj.school:
+            return obj.school.name
+        return obj.school_name_manual or None
 
     def get_payment_history(self, obj):
         request = self.context.get('request')
@@ -383,7 +446,8 @@ class AdmissionListSerializer(serializers.ModelSerializer):
             'icsi_registration_fees', 'icsi_exam_fees', 'icsi_discount_percent',
             'icsi_fees_total', 'icsi_fees_paid', 'icsi_fees_remaining', 'icsi_fees_status',
             'is_paid', 'is_razorpay_paid', 'razorpay_payment_status', 'payment_history', 'token_payment_terms_note',
-            'category', 'category_display', 'course_display', 'group_module_display', 'batch_attempt_display', 'qualification_display', 'reference_display', 'tenth_medium_display', 'tenth_board_display', 'twelfth_medium_display', 'twelfth_board_display', 'fee_structure_display', 'payment_type_display', 'icsi_fees_payment_display'
+            'category', 'category_display', 'course_display', 'group_module_display', 'batch_attempt_display', 'qualification_display', 'reference_display', 'tenth_medium_display', 'tenth_board_display', 'twelfth_medium_display', 'twelfth_board_display', 'fee_structure_display', 'payment_type_display', 'icsi_fees_payment_display',
+            'incentive_source', 'incentive_source_name', 'school', 'school_name', 'school_name_manual',
         ]
 
 
@@ -424,6 +488,13 @@ class AdmissionDetailSerializer(serializers.ModelSerializer):
     razorpay_payment_status = serializers.CharField(read_only=True)
     payment_history = serializers.SerializerMethodField()
     token_payment_terms_note = serializers.CharField(read_only=True)
+    incentive_source_name = serializers.CharField(source='incentive_source.name', read_only=True, allow_null=True)
+    school_name = serializers.SerializerMethodField()
+
+    def get_school_name(self, obj):
+        if obj.school_id and obj.school:
+            return obj.school.name
+        return obj.school_name_manual or None
     combo_future_batch_attempt = serializers.SerializerMethodField()
     combo_future_attempt_year = serializers.SerializerMethodField()
 
@@ -506,6 +577,12 @@ class AdmissionUpdateSerializer(serializers.ModelSerializer):
             if not data.get('phone_father_2'):
                 data['phone_father_2'] = data['phone_mother']
             data.pop('phone_mother', None)
+
+        if data.get('role_attributions'):
+            data['role_attributions'] = {
+                str(k).strip().lower(): str(v)
+                for k, v in data['role_attributions'].items() if v
+            }
 
         return data
 

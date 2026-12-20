@@ -828,6 +828,88 @@ class ContactSerializer(serializers.Serializer):
         help_text="UUID of the User (Counsellor/Sales Executive) to assign this lead to."
     )
 
+    # ── Incentive Source, School & Staff Attribution ──────────────────────────
+    incentive_source = serializers.UUIDField(
+        required=False, allow_null=True,
+        help_text="UUID of the configured IncentiveSource selected from dropdown."
+    )
+    school = serializers.UUIDField(
+        required=False, allow_null=True,
+        help_text="UUID of the School selected from dropdown (when source requires school)."
+    )
+    school_name_manual = serializers.CharField(
+        max_length=255, required=False, allow_blank=True, default='',
+        help_text="Manual school name when the school is not in the dropdown list."
+    )
+    tele_caller  = serializers.UUIDField(required=False, allow_null=True)
+    counsellor   = serializers.UUIDField(required=False, allow_null=True)
+    sales_person = serializers.UUIDField(required=False, allow_null=True)
+    front_desk   = serializers.UUIDField(required=False, allow_null=True)
+    role_attributions = serializers.DictField(
+        child=serializers.UUIDField(),
+        required=False,
+        default=dict,
+        help_text="Optional dynamic mapping of {role_code: user_uuid} for any staff role.",
+    )
+
+    def validate_role_attributions(self, value):
+        if not value:
+            return {}
+        return {str(k).strip().lower(): str(v) for k, v in value.items() if v}
+
+    def _resolve_user_uuid(self, value, field_name):
+        if value is None:
+            return None
+        try:
+            return User.objects.get(id=value)
+        except User.DoesNotExist:
+            raise serializers.ValidationError(f"User not found for {field_name}.")
+
+    def validate_incentive_source(self, value):
+        if value is None:
+            return None
+        from incentives.models import IncentiveSource
+        try:
+            return IncentiveSource.objects.get(id=value, is_active=True)
+        except IncentiveSource.DoesNotExist:
+            raise serializers.ValidationError("Active incentive source not found.")
+
+    def validate_school(self, value):
+        if value is None:
+            return None
+        from incentives.models import School
+        try:
+            return School.objects.get(id=value, is_active=True)
+        except School.DoesNotExist:
+            raise serializers.ValidationError("Active school not found.")
+
+    def validate_tele_caller(self, value):
+        return self._resolve_user_uuid(value, 'tele_caller')
+
+    def validate_counsellor(self, value):
+        return self._resolve_user_uuid(value, 'counsellor')
+
+    def validate_sales_person(self, value):
+        return self._resolve_user_uuid(value, 'sales_person')
+
+    def validate_front_desk(self, value):
+        return self._resolve_user_uuid(value, 'front_desk')
+
+    def validate(self, data):
+        source = data.get('incentive_source')
+        school = data.get('school')
+        school_name_manual = (data.get('school_name_manual') or '').strip()
+        if source and source.requires_school:
+            if not school and not school_name_manual:
+                if source.school:
+                    data['school'] = source.school
+                else:
+                    raise serializers.ValidationError({
+                        'school': 'This source requires a school. Select a school from the dropdown or enter school_name_manual.'
+                    })
+        data['school_name_manual'] = school_name_manual
+        return data
+
     def validate_branch(self, value):
         if value:
             from branch.models import Branch
@@ -909,6 +991,7 @@ class InquirySerializer(ContactSerializer):
         return validate_percentage(value)
 
     def validate(self, data):
+        data = super().validate(data)
         course        = data.get('course')
         group_module  = data.get('group_module')
         batch_attempt = data.get('batch_attempt')
@@ -1045,7 +1128,14 @@ class LeadListSerializer(serializers.ModelSerializer):
     # ── Assignment display ───────────────────────────────────────────────
     assigned_to_id   = serializers.UUIDField(source='assigned_to.id',   read_only=True, allow_null=True)
     assigned_to_name = serializers.CharField(source='assigned_to.name', read_only=True, allow_null=True)
+    incentive_source_name = serializers.CharField(source='incentive_source.name', read_only=True, allow_null=True)
+    school_name = serializers.SerializerMethodField()
     can_edit         = serializers.SerializerMethodField()
+
+    def get_school_name(self, obj):
+        if obj.school_id and obj.school:
+            return obj.school.name
+        return obj.school_name_manual or None
 
     def get_can_edit(self, obj):
         request = self.context.get('request')
@@ -1066,6 +1156,7 @@ class LeadListSerializer(serializers.ModelSerializer):
             'contacted_at', 'interested_at', 'followup_set_at', 'converted_at', 'lost_at', 'followup_date', 'visit_date', 'is_visited', 'visit_set_at',
             'course_display', 'group_module_display', 'batch_attempt_display', 'qualification_display', 'reference_display', 'tenth_medium_display', 'tenth_board_display', 'twelfth_medium_display', 'twelfth_board_display', 'stage_display',
             'assigned_to_id', 'assigned_to_name', 'can_edit',
+            'incentive_source', 'incentive_source_name', 'school', 'school_name', 'school_name_manual',
         ]
 
 
@@ -1177,10 +1268,17 @@ class LeadDetailSerializer(serializers.ModelSerializer):
     # ── Assignment display ───────────────────────────────────────────────
     assigned_to_id   = serializers.UUIDField(source='assigned_to.id',   read_only=True, allow_null=True)
     assigned_to_name = serializers.CharField(source='assigned_to.name', read_only=True, allow_null=True)
+    incentive_source_name = serializers.CharField(source='incentive_source.name', read_only=True, allow_null=True)
+    school_name = serializers.SerializerMethodField()
     assigned_counsellor = serializers.SerializerMethodField()
     assigned_telecaller = serializers.SerializerMethodField()
     assignment_history = LeadAssignmentLogSerializer(source='assignment_logs', many=True, read_only=True)
     can_edit         = serializers.SerializerMethodField()
+
+    def get_school_name(self, obj):
+        if obj.school_id and obj.school:
+            return obj.school.name
+        return obj.school_name_manual or None
 
     @staticmethod
     def _assignment_user_details(user, expected_role):
