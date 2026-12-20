@@ -141,13 +141,18 @@ def fix_attendance_on_holiday_save(sender, instance, created, **kwargs):
 @receiver(post_delete, sender='leave.PublicHoliday')
 def sync_payslips_on_holiday_delete(sender, instance, **kwargs):
     """Re-evaluate sandwich leaves and update payslips when a public holiday is removed."""
+    from payroll.utils import (
+        is_cascade_deletion_of_payroll_owner,
+        sync_payslips_for_attendance_change,
+    )
+    if is_cascade_deletion_of_payroll_owner(kwargs.get('origin')):
+        return
     try:
         from .utils import sync_sandwich_leaves_for_holiday
         sync_sandwich_leaves_for_holiday(instance)
     except Exception as sw_err:
         logger.error(f"[LEAVE SIGNAL] Error syncing sandwich leaves on holiday delete: {sw_err}")
     try:
-        from payroll.utils import sync_payslips_for_attendance_change
         sync_payslips_for_attendance_change(
             target_date=instance.date,
             branch=getattr(instance, 'branch', None),
@@ -165,7 +170,12 @@ def sync_payslip_on_leave_application_change(sender, instance, **kwargs):
     try:
         from datetime import date as dt_date
         from .utils import sync_user_sandwich_leaves, _refund_leave_balance_for_app
-        from payroll.utils import sync_payslips_for_attendance_change
+        from payroll.utils import (
+            is_cascade_deletion_of_payroll_owner,
+            sync_payslips_for_attendance_change,
+        )
+        if kwargs.get('signal') is post_delete and is_cascade_deletion_of_payroll_owner(kwargs.get('origin')):
+            return
         user = getattr(instance, 'applied_by', None)
         branch = getattr(instance, 'branch', None) or getattr(user, 'branch', None)
 
@@ -197,7 +207,12 @@ def sync_payslip_on_leave_application_change(sender, instance, **kwargs):
 def sync_payslip_on_late_entry_change(sender, instance, **kwargs):
     """Update payslip when late entry record is added or removed."""
     try:
-        from payroll.utils import sync_payslips_for_attendance_change
+        from payroll.utils import (
+            is_cascade_deletion_of_payroll_owner,
+            sync_payslips_for_attendance_change,
+        )
+        if kwargs.get('signal') is post_delete and is_cascade_deletion_of_payroll_owner(kwargs.get('origin')):
+            return
         user = getattr(instance, 'user', None)
         sync_payslips_for_attendance_change(
             user=user,

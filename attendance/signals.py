@@ -44,7 +44,12 @@ def sync_payslip_on_employee_attendance_change(sender, instance, **kwargs):
     attendance record is created, updated, or deleted.
     """
     try:
-        from payroll.utils import sync_payslips_for_attendance_change
+        from payroll.utils import (
+            is_cascade_deletion_of_payroll_owner,
+            sync_payslips_for_attendance_change,
+        )
+        if kwargs.get('signal') is post_delete and is_cascade_deletion_of_payroll_owner(kwargs.get('origin')):
+            return
         sync_payslips_for_attendance_change(
             user=instance.user,
             target_date=instance.date,

@@ -170,6 +170,14 @@ from django.db.models import Sum
 @receiver(post_save, sender=PaySlip)
 @receiver(post_delete, sender=PaySlip)
 def update_payroll_total(sender, instance, **kwargs):
+    if kwargs.get('signal') is post_delete:
+        origin = kwargs.get('origin')
+        origin_model = getattr(origin, 'model', None) or (origin.__class__ if origin is not None else None)
+        origin_meta = getattr(origin_model, '_meta', None)
+        if origin_meta is not None:
+            concrete_meta = getattr(getattr(origin_meta, 'concrete_model', None) or origin_model, '_meta', origin_meta)
+            if concrete_meta.label_lower in {'payroll.payrollrun', 'branch.branch', 'auth_user.organization'}:
+                return
     if instance.payroll_run_id:
         try:
             pr = instance.payroll_run
