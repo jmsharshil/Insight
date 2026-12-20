@@ -45,7 +45,12 @@ def sync_faculty_profile_to_user(sender, instance, **kwargs):
 def sync_payslip_on_faculty_scan(sender, instance, **kwargs):
     """Update faculty payslip when QR scan check-in/out changes."""
     try:
-        from payroll.utils import sync_payslips_for_attendance_change
+        from payroll.utils import (
+            is_cascade_deletion_of_payroll_owner,
+            sync_payslips_for_attendance_change,
+        )
+        if kwargs.get('signal') is post_delete and is_cascade_deletion_of_payroll_owner(kwargs.get('origin')):
+            return
         scan_date = instance.scanned_at.date() if instance.scanned_at else None
         user = getattr(instance.faculty, 'user', None)
         sync_payslips_for_attendance_change(
@@ -62,7 +67,12 @@ def sync_payslip_on_faculty_scan(sender, instance, **kwargs):
 def sync_payslip_on_session_report_change(sender, instance, **kwargs):
     """Update faculty payslip when session report hours or duration changes."""
     try:
-        from payroll.utils import sync_payslips_for_attendance_change
+        from payroll.utils import (
+            is_cascade_deletion_of_payroll_owner,
+            sync_payslips_for_attendance_change,
+        )
+        if kwargs.get('signal') is post_delete and is_cascade_deletion_of_payroll_owner(kwargs.get('origin')):
+            return
         user = getattr(instance.faculty, 'user', None)
         sync_payslips_for_attendance_change(
             user=user,

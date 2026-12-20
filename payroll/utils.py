@@ -3466,6 +3466,39 @@ def compute_payslip_for_user(user, month, year, payroll_run):
     return payslip
 
 
+_PAYROLL_CASCADE_ORIGIN_MODELS = frozenset({
+    'auth_user.user',
+    'auth_user.organization',
+    'branch.branch',
+    'faculty.facultyprofile',
+    'payroll.payrollrun',
+})
+
+
+def is_cascade_deletion_of_payroll_owner(origin):
+    """
+    Return True when a Django ``post_delete`` signal's ``origin`` is a User,
+    FacultyProfile, Branch, Organization, or PayrollRun (instance or QuerySet).
+
+    During cascading deletes of these parent objects, Django's Collector can
+    delete child records (EmployeeAttendanceRecord, LeaveApplication,
+    LateEntryRecord, FacultyQRScanLog, SessionReport, PublicHoliday) and emit
+    their ``post_delete`` signals BEFORE deleting ``PaySlip`` rows. Recomputing
+    payslips inside that cascade replaces the Collector-tracked ``PaySlip`` with
+    a newly created ``PaySlip`` UUID that the Collector never deletes, causing a
+    deferred foreign-key ``IntegrityError`` on transaction commit.
+    """
+    if origin is None:
+        return False
+    origin_model = getattr(origin, 'model', None) or origin.__class__
+    meta = getattr(origin_model, '_meta', None)
+    if meta is None:
+        return False
+    concrete_model = getattr(meta, 'concrete_model', None) or origin_model
+    concrete_meta = getattr(concrete_model, '_meta', meta)
+    return concrete_meta.label_lower in _PAYROLL_CASCADE_ORIGIN_MODELS
+
+
 def sync_payslips_for_attendance_change(
     user=None,
     target_date=None,
