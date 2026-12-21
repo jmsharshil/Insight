@@ -239,12 +239,12 @@ EMAIL_HOST = 'smtp.gmail.com'
 # EMAIL_HOST = 'smtp.office365.com'
 EMAIL_PORT = 587
 EMAIL_USE_TLS = True
-EMAIL_HOST_USER = "testing251299@gmail.com"
-# EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER','')
+# EMAIL_HOST_USER = "testing251299@gmail.com"
+EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER','')
 
 
-EMAIL_HOST_PASSWORD = "hbcs dutl sitq hgta"
-# EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD','')
+# EMAIL_HOST_PASSWORD = "hbcs dutl sitq hgta"
+EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD','')
 
 
 DEFAULT_FROM_EMAIL = EMAIL_HOST_USER
