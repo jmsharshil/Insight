@@ -186,9 +186,9 @@ class StudentDetailAdmissionAndFeesTest(TestCase):
                 'admission': {
                     'twelfth_percentage': '89.50',
                     'twelfth_percentile': '93.25',
-                    'cseet_percentage': '76.00',
-                    'cs_executive_percentage': '82.50',
-                    'cs_professional_percentage': '91.00',
+                    'cseet_percentage': '150.00',
+                    'cs_executive_percentage': '425.50',
+                    'cs_professional_percentage': '510.00',
                 },
             },
             format='json',
@@ -198,18 +198,27 @@ class StudentDetailAdmissionAndFeesTest(TestCase):
         self.admission.refresh_from_db()
         self.assertEqual(str(self.admission.twelfth_percentage), '89.50')
         self.assertEqual(str(self.admission.twelfth_percentile), '93.25')
-        self.assertEqual(str(self.admission.cseet_percentage), '76.00')
-        self.assertEqual(str(self.admission.cs_executive_percentage), '82.50')
-        self.assertEqual(str(self.admission.cs_professional_percentage), '91.00')
+        self.assertEqual(str(self.admission.cseet_percentage), '150.00')
+        self.assertEqual(str(self.admission.cs_executive_percentage), '425.50')
+        self.assertEqual(str(self.admission.cs_professional_percentage), '510.00')
 
         invalid_response = self.client.patch(
             self.url,
-            {'admission': {'cseet_percentage': '100.01'}},
+            {'admission': {'cseet_percentage': '-1.00'}},
             format='json',
         )
         self.assertEqual(invalid_response.status_code, 400)
         self.admission.refresh_from_db()
-        self.assertEqual(str(self.admission.cseet_percentage), '76.00')
+        self.assertEqual(str(self.admission.cseet_percentage), '150.00')
+
+        invalid_twelfth_response = self.client.patch(
+            self.url,
+            {'admission': {'twelfth_percentage': '100.01'}},
+            format='json',
+        )
+        self.assertEqual(invalid_twelfth_response.status_code, 400)
+        self.admission.refresh_from_db()
+        self.assertEqual(str(self.admission.twelfth_percentage), '89.50')
 
 
 class CourseUpgradeProgressionTest(TestCase):

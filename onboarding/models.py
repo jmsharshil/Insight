@@ -237,15 +237,15 @@ class Admission(models.Model):
     )
     cseet_percentage = models.DecimalField(
         max_digits=5, decimal_places=2, blank=True, null=True,
-        validators=[MinValueValidator(0), MaxValueValidator(100)],
+        validators=[MinValueValidator(0)],
     )
     cs_executive_percentage = models.DecimalField(
         max_digits=5, decimal_places=2, blank=True, null=True,
-        validators=[MinValueValidator(0), MaxValueValidator(100)],
+        validators=[MinValueValidator(0)],
     )
     cs_professional_percentage = models.DecimalField(
         max_digits=5, decimal_places=2, blank=True, null=True,
-        validators=[MinValueValidator(0), MaxValueValidator(100)],
+        validators=[MinValueValidator(0)],
     )
 
     # ── Graduation ────────────────────────────────────────────────────────────
