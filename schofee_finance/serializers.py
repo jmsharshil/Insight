@@ -204,24 +204,23 @@ class CreateFinanceApplicationSerializer(serializers.Serializer):
     file_co_applicant_aadhaar = serializers.FileField(required=False, allow_null=True)
 
     def validate(self, attrs):
-        photo_exts = [".jpg", ".jpeg", ".png"]
-        doc_exts = [".jpg", ".jpeg", ".png", ".pdf"]
+        allowed_exts = [".jpg", ".jpeg", ".png", ".pdf"]
 
         # Validate file formats & sizes if provided
-        for field, exts in [
-            ("file_student_photo", photo_exts),
-            ("file_student_pan", doc_exts),
-            ("file_student_aadhaar", doc_exts),
-            ("file_applicant_photo", photo_exts),
-            ("file_applicant_pan", doc_exts),
-            ("file_applicant_aadhaar", doc_exts),
-            ("file_co_applicant_photo", photo_exts),
-            ("file_co_applicant_pan", doc_exts),
-            ("file_co_applicant_aadhaar", doc_exts),
+        for field in [
+            "file_student_photo",
+            "file_student_pan",
+            "file_student_aadhaar",
+            "file_applicant_photo",
+            "file_applicant_pan",
+            "file_applicant_aadhaar",
+            "file_co_applicant_photo",
+            "file_co_applicant_pan",
+            "file_co_applicant_aadhaar",
         ]:
             f = attrs.get(field)
             if f:
-                validate_file(f, exts)
+                validate_file(f, allowed_exts)
 
         return attrs
 
@@ -247,22 +246,21 @@ class CreateFinanceStudentSerializer(serializers.Serializer):
     file_co_applicant_aadhaar = serializers.FileField(required=False, allow_null=True)
 
     def validate(self, attrs):
-        photo_exts = [".jpg", ".jpeg", ".png"]
-        doc_exts = [".jpg", ".jpeg", ".png", ".pdf"]
-        for field, exts in [
-            ("file_student_photo", photo_exts),
-            ("file_student_pan", doc_exts),
-            ("file_student_aadhaar", doc_exts),
-            ("file_applicant_photo", photo_exts),
-            ("file_applicant_pan", doc_exts),
-            ("file_applicant_aadhaar", doc_exts),
-            ("file_co_applicant_photo", photo_exts),
-            ("file_co_applicant_pan", doc_exts),
-            ("file_co_applicant_aadhaar", doc_exts),
+        allowed_exts = [".jpg", ".jpeg", ".png", ".pdf"]
+        for field in [
+            "file_student_photo",
+            "file_student_pan",
+            "file_student_aadhaar",
+            "file_applicant_photo",
+            "file_applicant_pan",
+            "file_applicant_aadhaar",
+            "file_co_applicant_photo",
+            "file_co_applicant_pan",
+            "file_co_applicant_aadhaar",
         ]:
             f = attrs.get(field)
             if f:
-                validate_file(f, exts)
+                validate_file(f, allowed_exts)
         return attrs
 
 
