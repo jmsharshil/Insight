@@ -261,3 +261,54 @@ class ContactFormBrochureWhatsAppTests(TestCase):
 
         self.assertEqual(response.status_code, 201, response.data)
         mock_wa.assert_not_called()
+
+    def test_inquiry_form_queues_admission_then_brochure_and_video_whatsapp_templates(self):
+        from unittest.mock import patch
+
+        brochure_url = "https://insightsinstitutes.blob.core.windows.net/media/IIPS_Brochure.pdf"
+        thumbnail_url = "https://img.youtube.com/vi/U0RfAivlOuE/maxresdefault.jpg"
+        with patch('leads.utils.CONTACT_FORM_BROCHURE_URL', brochure_url), \
+             patch('leads.utils.CONTACT_FORM_VIDEO_THUMBNAIL_URL', thumbnail_url), \
+             patch('chat.notifications.send_whatsapp_with_fallback', return_value='task-123') as mock_wa, \
+             patch('core.sender.send_email'), \
+             patch('core.utils.notify_users_by_role'), \
+             patch('chat.notifications.send_system_notification'):
+            request = APIRequestFactory().post(
+                '/api/v1/leads/',
+                {
+                    'form_type': 'inquiry',
+                    'first_name': 'Amit',
+                    'surname': 'Patel',
+                    'father_name': 'Suresh Patel',
+                    'phone_student': '9876543215',
+                    'phone_father': '9876543216',
+                    'course': 'cseet',
+                    'group_module': 'full',
+                    'batch_attempt': 'june',
+                    'street': '123 Main Street',
+                    'city': 'Ahmedabad',
+                    'state': 'Gujarat',
+                    'reference': 'google',
+                    'consent': True,
+                    'inquiry_date': '2026-06-01',
+                    'tenth_school': 'Example School',
+                    'tenth_percentage': '80.00',
+                    'tenth_percentile': '85.00',
+                },
+                format='json',
+            )
+            response = LeadListView.as_view()(request)
+
+        self.assertEqual(response.status_code, 201, response.data)
+        student_calls = [
+            call.kwargs for call in mock_wa.call_args_list
+            if call.kwargs.get('to') == '9876543215'
+        ]
+        self.assertEqual(len(student_calls), 3)
+        self.assertEqual(
+            [c['template_name'] for c in student_calls],
+            ['admission_process', 'contact_form_brochure__', 'contact_form_video_'],
+        )
+        self.assertEqual(student_calls[0].get('delay_seconds', 0), 0)
+        self.assertEqual(student_calls[1]['delay_seconds'], 3)
+        self.assertEqual(student_calls[2]['delay_seconds'], 6)

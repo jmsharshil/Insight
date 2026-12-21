@@ -114,6 +114,20 @@ class LeadService:
                         f"auto_create_admission_for_lead failed for lead {lead.id}: {_exc}"
                     )
                     # Non-fatal — the lead was created successfully.
+                try:
+                    LeadService.send_contact_form_brochure_whatsapp(lead, delay_seconds=3)
+                except Exception as _exc:
+                    logger.error(
+                        f"send_contact_form_brochure_whatsapp failed for inquiry lead {lead.id}: {_exc}"
+                    )
+                    # Non-fatal — the lead was created successfully.
+                try:
+                    LeadService.send_contact_form_video_whatsapp(lead, delay_seconds=6)
+                except Exception as _exc:
+                    logger.error(
+                        f"send_contact_form_video_whatsapp failed for inquiry lead {lead.id}: {_exc}"
+                    )
+                    # Non-fatal — the lead was created successfully.
             elif form_type == 'contact':
                 try:
                     LeadService.send_contact_form_brochure_whatsapp(lead)
@@ -142,11 +156,11 @@ class LeadService:
     # ─────────────────────────────────────────────────────────────────────────
 
     @staticmethod
-    def send_contact_form_brochure_whatsapp(lead):
+    def send_contact_form_brochure_whatsapp(lead, delay_seconds: int = 0):
         """
         Send the Meta WhatsApp brochure template (`contact_form_brochure__`)
-        to the person who submitted a contact form, attaching the PDF brochure
-        configured in `CONTACT_FORM_BROCHURE_URL`.
+        to the person who submitted a contact or inquiry form, attaching the
+        PDF brochure configured in `CONTACT_FORM_BROCHURE_URL`.
         """
         phone = (getattr(lead, 'phone_student', None) or '').strip()
         if not phone:
@@ -160,7 +174,7 @@ class LeadService:
         if not brochure_url:
             logger.warning(
                 f"CONTACT_FORM_BROCHURE_URL is not set; "
-                f"skipping 'contact_form_brochure__' WhatsApp for contact lead {lead.id}."
+                f"skipping 'contact_form_brochure__' WhatsApp for lead {lead.id}."
             )
             return None
 
@@ -188,6 +202,7 @@ class LeadService:
             template_name="contact_form_brochure__",
             language_code="en_US",
             components=components,
+            delay_seconds=delay_seconds,
             fallback_body=fallback_body,
             notification_type='leads',
             metadata={
@@ -198,7 +213,7 @@ class LeadService:
         )
         logger.info(
             f"Queued contact brochure WhatsApp template 'contact_form_brochure__' "
-            f"for lead {lead.id} ({phone}), task={task_id}"
+            f"for lead {lead.id} ({phone}) with {delay_seconds}s delay, task={task_id}"
         )
         return task_id
 
