@@ -45,7 +45,7 @@ flowchart TD
   - `school_percentage` is a **static field** on `IncentiveSource` (allowed only when `requires_school = true`).
   - Staff role splits are configured dynamically via **`role_distributions`** (array of `{ "role": "<role_code>", "percentage": "<decimal>" }`), where Super Admin picks **any staff role** from your existing roles API (`GET /api/v1/dropdowns/auth/` or `GET /api/v1/dropdowns/public/` → `data.roles`, excluding `student` and `parents`).
   - Sum of `school_percentage + sum(role_distributions[].percentage)` **must not exceed `100.00`**.
-- **Commission Deduction:** Each source has `total_incentive_amount` and `commission_amount` (default `0.00`, validated `commission_amount <= total_incentive_amount`). Both `school_percentage` and every dynamic role in `role_distributions` are calculated on **`distributable_incentive_amount = total_incentive_amount - commission_amount`** (e.g., `10000 - 4000 = 6000`).
+- **Commission Deduction:** Each source can define a fixed `commission_amount` (or tiered school slabs + priority bonus `%`). Staff role percentages are calculated on **`distributable_incentive_amount = max(0, total_incentive_amount - commission_amount)`** (e.g., `10000 - 4000 = 6000`). If `commission_amount >= total_incentive_amount` (remainder ≤ `0`), the **full commission is still paid out to the School / Agent**, and all staff roles receive **`0.00` (0% distribution — no staff entries created)**.
 - When a form or Excel row uses a source with `requires_school = true`, the user must either select a `school` from the dropdown or provide `school_name_manual` (if the source itself has a default `school`, it is used as fallback).
 
 ### 2.2 Staff Recipient Auto-Detection (Priority Order)
@@ -149,7 +149,7 @@ Fetch active incentive sources for Contact / Inquiry / Admission forms.
 #### `GET /api/v1/incentives/public/schools/`
 Fetch active schools list for dropdown selection on forms.
 
-**Query Params (optional):** `branch_id`, `organization_id`, `search`
+**Query Params (optional):** `source_id` *(when a Seminar source is chosen, returns the schools linked to that seminar)*, `branch_id`, `organization_id`, `search`
 
 **Response (`200 OK`):**
 ```json
@@ -160,7 +160,10 @@ Fetch active schools list for dropdown selection on forms.
       "id": "b1b2c3d4-2222-4000-8000-000000000001",
       "name": "Delhi Public School",
       "city": "Ahmedabad",
-      "branch": "c1c2c3d4-3333-4000-8000-000000000001"
+      "branch": "c1c2c3d4-3333-4000-8000-000000000001",
+      "payout_to": "agent",
+      "payout_to_display": "Agent",
+      "agent_name": "Ramesh Agent"
     }
   ]
 }
@@ -208,7 +211,7 @@ List all schools (paginated).
 ---
 
 #### `POST /api/v1/incentives/schools/` *(Super Admin Only)*
-Create a new school.
+Create a new school with agent details, payout destination (`school` or `agent`), tiered base commission slabs (`1–5`, `6–10`, `>10` enrolled students in the year), and strict priority bonus percentages (`1: 12th >= 90%` → `2: CBSE` → `3: English medium`, first match wins).
 
 **Request Body:**
 ```json
@@ -217,12 +220,31 @@ Create a new school.
   "city": "Ahmedabad",
   "address": "Bopal, Ahmedabad",
   "branch": "c1c2c3d4-3333-4000-8000-000000000001",
-  "contact_person": "Principal Verma",
-  "contact_phone": "9876543200",
-  "contact_email": "principal@dps.edu",
+  "contact_persons": [
+    {
+      "name": "Principal Verma",
+      "phone": "9876543200",
+      "email": "principal@dps.edu"
+    },
+    {
+      "name": "Coordinator Joshi",
+      "phone": "9876543205",
+      "email": "coordinator@dps.edu"
+    }
+  ],
+  "agent_name": "Ramesh Agent",
+  "agent_contact": "9898001122",
+  "payout_to": "agent",
+  "commission_slab_1_to_5": "3000.00",
+  "commission_slab_6_to_10": "4000.00",
+  "commission_slab_above_10": "5000.00",
+  "bonus_pct_twelfth_90_plus": "10.00",
+  "bonus_pct_cbse": "15.00",
+  "bonus_pct_english_medium": "5.00",
   "is_active": true
 }
 ```
+*(Unlimited entries are supported in `contact_persons`. The first contact person is also automatically synced to the legacy `contact_person`, `contact_phone`, `contact_email` fields.)*
 
 **Response (`201 Created`):**
 ```json
@@ -240,6 +262,16 @@ Create a new school.
     "contact_person": "Principal Verma",
     "contact_phone": "9876543200",
     "contact_email": "principal@dps.edu",
+    "agent_name": "Ramesh Agent",
+    "agent_contact": "9898001122",
+    "payout_to": "agent",
+    "payout_to_display": "Agent",
+    "commission_slab_1_to_5": "3000.00",
+    "commission_slab_6_to_10": "4000.00",
+    "commission_slab_above_10": "5000.00",
+    "bonus_pct_twelfth_90_plus": "10.00",
+    "bonus_pct_cbse": "15.00",
+    "bonus_pct_english_medium": "5.00",
     "is_active": true,
     "created_by": "u1u2u3u4-0000-4000-8000-000000000001",
     "created_by_name": "Super Admin",
@@ -255,6 +287,123 @@ Create a new school.
 - `GET`: Returns `{ "success": true, "data": { ... } }`
 - `PATCH` *(Super Admin)*: Partial update, returns `{ "success": true, "message": "School updated.", "data": { ... } }`
 - `DELETE` *(Super Admin)*: Deletes school, returns `{ "success": true, "message": "School deleted." }`
+
+---
+
+#### `GET /api/v1/incentives/schools/excel-template/` *(Authenticated)*
+Downloads the fixed-format Excel template (`schools_bulk_upload_template.xlsx`) containing:
+- **Sheet 1 (`Schools`)**: Styled fixed header row + 2 sample rows (`payout_to = school` and `payout_to = agent`)
+- **Sheet 2 (`Instructions`)**: Column-by-column validation guide
+
+**Fixed Excel Columns (`SCHOOL_EXCEL_COLUMNS` — supports up to 3 contact persons):**
+`name` *(required)*, `city`, `address`, `contact_person_1`, `contact_phone_1`, `contact_email_1`, `contact_person_2`, `contact_phone_2`, `contact_email_2`, `contact_person_3`, `contact_phone_3`, `contact_email_3`, `payout_to` (`school`/`agent`), `agent_name` *(required if `payout_to=agent`)*, `agent_contact`, `commission_slab_1_to_5`, `commission_slab_6_to_10`, `commission_slab_above_10`, `bonus_pct_twelfth_90_plus`, `bonus_pct_cbse`, `bonus_pct_english_medium`, `is_active`.
+
+---
+
+#### `POST /api/v1/incentives/schools/excel-upload/` *(Super Admin Only)*
+Bulk upload schools from `.xlsx` or `.csv` using the fixed template format (`multipart/form-data`).
+
+**Form-Data Fields:**
+| Key | Type | Required | Description |
+| --- | --- | --- | --- |
+| `file` | File | Yes | `.xlsx` or `.csv` matching the fixed columns above |
+| `branch` / `branch_id` | UUID | No | Branch to assign to uploaded schools |
+| `source_id` | UUID | No | Optional Seminar `IncentiveSource` UUID to auto-link all uploaded schools |
+| `update_existing` | Boolean | No | Default `false`. If `true`, updates existing schools matched by `name` |
+
+**Response (`201 Created`):**
+```json
+{
+  "success": true,
+  "message": "Processed 2 row(s): 2 created, 0 updated, 0 failed.",
+  "data": {
+    "total_rows": 2,
+    "created_count": 2,
+    "updated_count": 0,
+    "error_count": 0,
+    "linked_to_source": "a1b2c3d4-1111-4000-8000-000000000001",
+    "expected_columns": [
+      "name", "city", "address",
+      "contact_person_1", "contact_phone_1", "contact_email_1",
+      "contact_person_2", "contact_phone_2", "contact_email_2",
+      "contact_person_3", "contact_phone_3", "contact_email_3",
+      "payout_to", "agent_name", "agent_contact",
+      "commission_slab_1_to_5", "commission_slab_6_to_10", "commission_slab_above_10",
+      "bonus_pct_twelfth_90_plus", "bonus_pct_cbse", "bonus_pct_english_medium", "is_active"
+    ],
+    "created_schools": [ "...School objects..." ],
+    "updated_schools": [],
+    "errors": []
+  }
+}
+```
+
+---
+
+### 3.2.5 Yearly Incentive Breakdown (Applies to ALL Sources)
+
+Super Admin configures one yearly breakdown (`year`, `total_incentive_amount`, and dynamic `role_distributions`). Saving or updating it automatically syncs `total_incentive_amount` and `role_distributions` to **all existing sources** (preserving each source's own `commission_amount`), auto-applies to **newly created sources**, and is used as the single source of truth when calculating student incentives for that year.
+
+#### `GET /api/v1/incentives/breakdowns/`
+List all yearly breakdowns (paginated).
+
+**Query Params (optional):** `year`, `is_active`, `branch_id`, `page`, `page_size`
+
+#### `POST /api/v1/incentives/breakdowns/` *(Super Admin Only)*
+Create a yearly breakdown and automatically apply it to all sources.
+
+**Request Body:**
+```json
+{
+  "year": 2026,
+  "total_incentive_amount": "10000.00",
+  "role_distributions": [
+    { "role": "tele_caller", "percentage": "15.00" },
+    { "role": "counsellor", "percentage": "35.00" },
+    { "role": "sales_executive", "percentage": "30.00" },
+    { "role": "front_desk", "percentage": "20.00" }
+  ],
+  "description": "2026 standard incentive breakdown for all sources"
+}
+```
+
+**Response (`201 Created`):**
+```json
+{
+  "success": true,
+  "message": "Incentive breakdown for 2026 saved and applied to 4 source(s).",
+  "applied_sources_count": 4,
+  "data": {
+    "id": "bd1bd2bd-1111-4000-8000-000000000001",
+    "organization": "o1o2o3o4-0000-4000-8000-000000000001",
+    "branch": null,
+    "branch_name": null,
+    "year": 2026,
+    "total_incentive_amount": "10000.00",
+    "role_distributions": [
+      { "id": "...", "role": "tele_caller", "role_label": "Tele Caller", "percentage": "15.00" },
+      { "id": "...", "role": "counsellor", "role_label": "Counsellor", "percentage": "35.00" },
+      { "id": "...", "role": "sales_executive", "role_label": "Sales Executive", "percentage": "30.00" },
+      { "id": "...", "role": "front_desk", "role_label": "Front Desk", "percentage": "20.00" }
+    ],
+    "total_percentage": "100.00",
+    "description": "2026 standard incentive breakdown for all sources",
+    "is_active": true,
+    "created_by": "u1u2u3u4-0000-4000-8000-000000000001",
+    "created_by_name": "Super Admin",
+    "created_at": "2026-12-22 15:35:00",
+    "updated_at": "2026-12-22 15:35:00"
+  }
+}
+```
+
+#### `GET / PATCH / DELETE /api/v1/incentives/breakdowns/<uuid:pk>/`
+- `GET`: Fetch breakdown details.
+- `PATCH` *(Super Admin)*: Update breakdown and automatically re-apply to all sources.
+- `DELETE` *(Super Admin)*: Delete breakdown.
+
+#### `POST /api/v1/incentives/breakdowns/<uuid:pk>/apply/` *(Super Admin Only)*
+Manually re-apply a yearly breakdown to all matching sources on demand.
 
 ---
 
@@ -311,25 +460,16 @@ List configured sources & incentive split rules (paginated).
 ---
 
 #### `POST /api/v1/incentives/sources/` *(Super Admin Only)*
-Create a new incentive source with total amount and 5-role percentage distribution.
+Create a new incentive source. When an active yearly `IncentiveBreakdown` exists, you only need to pass `name`, `source_type`, optional `school`, and the source's **`commission_amount`** — `total_incentive_amount` and `role_distributions` are auto-applied from the yearly breakdown, and `distributable_incentive_amount` (`total_incentive_amount - commission_amount`) + per-role `calculated_amount` are computed immediately.
 
-**Request Body:**
+**Request Body (with Active Yearly Breakdown of ₹10,000):**
 ```json
 {
   "name": "DPS Career Seminar 2026",
   "source_type": "seminar_workshop",
   "school": "b1b2c3d4-2222-4000-8000-000000000001",
   "branch": "c1c2c3d4-3333-4000-8000-000000000001",
-  "total_incentive_amount": "10000.00",
   "commission_amount": "4000.00",
-  "school_percentage": "20.00",
-  "role_distributions": [
-    { "role": "tele_caller", "percentage": "15.00" },
-    { "role": "counsellor", "percentage": "30.00" },
-    { "role": "sales_executive", "percentage": "20.00" },
-    { "role": "branch_manager", "percentage": "5.00" },
-    { "role": "front_desk", "percentage": "10.00" }
-  ],
   "description": "Annual 12th standard CS career seminar"
 }
 ```
@@ -353,13 +493,11 @@ Create a new incentive source with total amount and 5-role percentage distributi
     "total_incentive_amount": "10000.00",
     "commission_amount": "4000.00",
     "distributable_incentive_amount": "6000.00",
-    "school_percentage": "20.00",
     "role_distributions": [
-      { "id": "r1r2r3r4-0001-4000-8000-000000000001", "role": "tele_caller", "role_label": "Tele Caller", "percentage": "15.00" },
-      { "id": "r1r2r3r4-0002-4000-8000-000000000002", "role": "counsellor", "role_label": "Counsellor", "percentage": "30.00" },
-      { "id": "r1r2r3r4-0003-4000-8000-000000000003", "role": "sales_executive", "role_label": "Sales Executive", "percentage": "20.00" },
-      { "id": "r1r2r3r4-0004-4000-8000-000000000004", "role": "branch_manager", "role_label": "Branch Manager", "percentage": "5.00" },
-      { "id": "r1r2r3r4-0005-4000-8000-000000000005", "role": "front_desk", "role_label": "Front Desk", "percentage": "10.00" }
+      { "id": "r1r2r3r4-0001-4000-8000-000000000001", "role": "tele_caller", "role_label": "Tele Caller", "percentage": "15.00", "calculated_amount": "900.00" },
+      { "id": "r1r2r3r4-0002-4000-8000-000000000002", "role": "counsellor", "role_label": "Counsellor", "percentage": "35.00", "calculated_amount": "2100.00" },
+      { "id": "r1r2r3r4-0003-4000-8000-000000000003", "role": "sales_executive", "role_label": "Sales Executive", "percentage": "30.00", "calculated_amount": "1800.00" },
+      { "id": "r1r2r3r4-0004-4000-8000-000000000004", "role": "front_desk", "role_label": "Front Desk", "percentage": "20.00", "calculated_amount": "1200.00" }
     ],
     "total_percentage": "100.00",
     "description": "Annual 12th standard CS career seminar",

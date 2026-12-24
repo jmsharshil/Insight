@@ -1,8 +1,8 @@
-# Institute Installment Plan — Full API Flow (Independent of SchoFee)
+# Institute Installment Plan — Full API Flow (Month-Based, Independent of SchoFee)
 
 > **Base URL:** `/api/v1/`  
 > **Authentication:** Bearer Token (`Authorization: Bearer <access_token>`)  
-> **Scope:** Independent institute installment plan lifecycle using `FeeStructure.installment_1_amount`–`installment_4_amount` (or custom installment items), without requiring a SchoFee loan application.
+> **Scope:** Independent institute-level installment plan lifecycle driven by `FeeStructure.installment_months` (e.g. `[2, 4, 6]`) and `FeeStructure.installment_charge_percent` (default `1.00%` per installment), with automatic rounding, admission token deduction (with overflow carryover), Super Admin approval, and storage of `total_fees_after_installment`.
 
 ---
 
@@ -10,12 +10,11 @@
 
 ```mermaid
 flowchart TD
-    S1["1. Configure FeeStructure<br/>POST /api/v1/fee-structures/<br/>(installment_1..4_amount)"] --> S2["2. Get or Assign StudentFee<br/>GET or POST /api/v1/student-fees/"]
-    S2 --> S3["3. Create Installment Plan<br/>POST /api/v1/installments/create/<br/>(omit items to use FeeStructure defaults)"]
-    S3 --> S4{"Approval Needed?<br/>CSEET > 2 or Others > 4"}
-    S4 -->|Yes: pending_approval| S5["4. Approve / Reject Plan<br/>POST /api/v1/installments/{plan_id}/approve/"]
-    S4 -->|No: auto-approved| S6["5. View Plan & Items<br/>GET /api/v1/installments/"]
-    S5 --> S6
+    S1["1. Configure FeeStructure<br/>POST /api/v1/fee-structures/<br/>(installment_months: [2, 4, 6], charge: 1%)"] --> S2["2. Get or Assign StudentFee<br/>GET or POST /api/v1/student-fees/"]
+    S2 --> S3["3. Create Installment Plan<br/>POST /api/v1/installments/create/<br/>(Accountant / Counsellor / Admin)"]
+    S3 --> S4["Always starts in pending_approval<br/>(Super Admin notified)"]
+    S4 --> S5["4. Super Admin Approves / Rejects<br/>POST /api/v1/installments/{plan_id}/approve/<br/>Stores total_fees_after_installment on StudentFee"]
+    S5 -->|Approved| S6["5. View Plan & Items<br/>GET /api/v1/installments/"]
     S6 --> S6P["5B. Student Portal View<br/>GET /api/v1/fees/my-fees/<br/>(installments_enabled: true)"]
     S6P --> S7P["6. Pay Installment (Online / Cash / Cheque)<br/>POST /api/v1/fees/my-fees/<br/>(payment_type: installment + installment_item_id)"]
     S6 --> S7A["6A. Admin Razorpay Link<br/>POST /api/v1/razorpay/generate-link/"]
@@ -25,45 +24,50 @@ flowchart TD
     S7B --> S8
 ```
 
-### Flow Summary
-1. **Fee Structure Setup** → Configure `installment_1_amount` through `installment_4_amount` on `FeeStructure`.
-2. **Student Fee** → Use the student's existing `StudentFee` (auto-created on enrollment) or assign one via `POST /api/v1/student-fees/`.
-3. **Create Installment Plan** → Call `POST /api/v1/installments/create/` with `student_fee_id` (and omit `items`) to auto-build the schedule from `FeeStructure` (+30, +60, +90, +120 days from `start_date`), or pass custom `items`.
-4. **Approval (if required)** → Plans exceeding the auto-approval threshold (`CSEET > 2` items; `CS Executive / CS Professional > 4` items) start in `pending_approval` and are approved via `POST /api/v1/installments/<plan_id>/approve/`.
-5. **View Plans** → List or inspect plans and item UUIDs via `GET /api/v1/installments/` or `GET /api/v1/student-fees/<student_fee_id>/`.
-6. **Collect Installment Payments** → Pay each `installment_item` via Razorpay link or manual payment + verification; verified payments automatically mark items paid and complete the plan.
+### Calculation Formula
+Given net institute fee $B = \text{total\_amount} - \text{discount}$, chosen month option $N \in \text{FeeStructure.installment\_months}$, per-installment charge percentage $P$ (default `1.00%`), and verified admission token already paid $T$:
+
+1. **Per-installment gross amount (1% of total fee added per installment, rounded to nearest whole rupee):**
+   $$\text{per\_installment\_amount} = \operatorname{round}\!\left(\frac{B}{N} + B \times \frac{P}{100}\right)$$
+2. **Total fees after installment:**
+   $$\text{total\_amount\_after\_installment} = \text{per\_installment\_amount} \times N$$
+3. **Token deduction from 1st installment (with overflow carryover):**
+   - Token paid $T$ is deducted from Installment 1 first.
+   - If $T > \text{per\_installment\_amount}$, Installment 1 becomes `₹0.00` (`is_paid: true`) and the remaining token balance automatically carries over to Installment 2 (and subsequent installments if needed).
+4. **Due dates:** Spaced every 30 days from `start_date` (`+30`, `+60`, …, `+30*N` days).
+5. **Approval & Persistence:** Every plan starts as `pending_approval`. Once **Super Admin** approves it, `StudentFee.total_fees_after_installment` and `StudentFee.total_amount` are updated (while preserving `StudentFee.original_total_amount`) and the plan becomes visible & payable in the Student Portal.
 
 ---
 
 ## Quick Endpoint Reference
 
-| Step | Method | Endpoint | Purpose |
-| :--- | :--- | :--- | :--- |
-| 1.1 | `POST` | `/api/v1/fee-structures/` | Create a FeeStructure with `installment_1..4_amount` |
-| 1.2 | `PATCH` | `/api/v1/fee-structures/<uuid>/` | Update installment amounts on an existing FeeStructure |
-| 2.1 | `GET` | `/api/v1/student-fees/?student_id=<uuid>` | Fetch an enrolled student's `StudentFee` |
-| 2.2 | `POST` | `/api/v1/student-fees/` | Manually assign a `StudentFee` to a student |
-| 3 | `POST` | `/api/v1/installments/create/` | Create an `InstallmentPlan` + `InstallmentItem`s |
-| 4 | `POST` | `/api/v1/installments/<plan_uuid>/approve/` | Approve or reject a `pending_approval` plan |
-| 5.1 | `GET` | `/api/v1/installments/?student_fee_id=<uuid>` | List installment plans & items for a `StudentFee` (Admin/Accountant) |
-| 5.2 | `GET` | `/api/v1/student-fees/<student_fee_uuid>/` | View full `StudentFee` detail with nested `installment_plans` |
-| 5.3 | `GET` | `/api/v1/fees/my-fees/` | **Student/Parent Portal:** View assigned installment plans, item statuses & payment options |
-| 6.1 | `POST` | `/api/v1/fees/my-fees/` | **Student/Parent Portal:** Pay an installment via `online` (Razorpay), `cash`, or `cheque` |
-| 6.2 | `POST` | `/api/v1/razorpay/generate-link/` | Generate Razorpay payment link for a specific `installment_item_id` (Admin) |
-| 6.3 | `POST` | `/api/v1/payments/` | Record a manual/offline payment linked to an `installment_item` (Admin) |
-| 6.4 | `POST` | `/api/v1/payments/<payment_uuid>/verify/` | Verify/approve a recorded payment (marks installment paid) |
+| Step | Method | Endpoint | Allowed Roles | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| 1.1 | `POST` | `/api/v1/fee-structures/` | Admin / Super Admin | Create `FeeStructure` with `installment_months` & `installment_charge_percent` |
+| 1.2 | `PATCH` | `/api/v1/fee-structures/<uuid>/` | Admin / Super Admin | Update `installment_months` or `installment_charge_percent` |
+| 2.1 | `GET` | `/api/v1/student-fees/?student_id=<uuid>` | Staff | Fetch an enrolled student's `StudentFee` |
+| 2.2 | `POST` | `/api/v1/student-fees/` | Staff | Manually assign a `StudentFee` to a student |
+| 3 | `POST` | `/api/v1/installments/create/` | Accountant, Counsellor, Admin, Super Admin | Create month-based `InstallmentPlan` (`pending_approval`) |
+| 4 | `POST` | `/api/v1/installments/<plan_uuid>/approve/` | **Super Admin only** | Approve or reject a `pending_approval` plan |
+| 5.1 | `GET` | `/api/v1/installments/?student_fee_id=<uuid>` | Staff | List installment plans & items for a `StudentFee` |
+| 5.2 | `GET` | `/api/v1/student-fees/<student_fee_uuid>/` | Staff | View full `StudentFee` detail with `total_fees_after_installment` & `installment_plans` |
+| 5.3 | `GET` | `/api/v1/fees/my-fees/` | Student / Parents | View approved installment plans, item statuses & payment options |
+| 6.1 | `POST` | `/api/v1/fees/my-fees/` | Student / Parents | Pay an installment via `online` (Razorpay), `cash`, or `cheque` |
+| 6.2 | `POST` | `/api/v1/razorpay/generate-link/` | Staff | Generate Razorpay payment link for a specific `installment_item_id` |
+| 6.3 | `POST` | `/api/v1/payments/` | Staff | Record a manual/offline payment linked to an `installment_item` |
+| 6.4 | `POST` | `/api/v1/payments/<payment_uuid>/verify/` | Accountant / Super Admin | Verify/approve a recorded payment (marks installment paid) |
 
 ---
 
 ## Detailed APIs & Responses
 
-### Step 1: Configure `FeeStructure` with Installment Amounts
+### Step 1: Configure `FeeStructure` with `installment_months`
 
 #### 1.1 Create Fee Structure
 * **API:** `POST /api/v1/fee-structures/`
 * **Notes:**
-  * `installment_1_amount`–`installment_4_amount` and `after_24_hours_till_15_days_amount` are standalone optional fields (`>= 0`). They do **not** have to sum to `total_amount`.
-  * Creating a `FeeStructure` does **not** auto-assign multi-installment plans to students (enrollment/auto-assign creates a default single lumpsum item; multi-installment plans are opt-in via Step 3).
+  * `installment_months` accepts a list of positive integers (e.g. `[2]` or `[2, 4, 6]`), automatically deduplicated and sorted.
+  * `installment_charge_percent` defaults to `"1.00"` (1% per installment).
 * **Request (`application/json`):**
 ```json
 {
@@ -73,10 +77,8 @@ flowchart TD
   "total_amount": "30000.00",
   "token_amount": "5000.00",
   "after_24_hours_till_15_days_amount": "32000.00",
-  "installment_1_amount": "10000.00",
-  "installment_2_amount": "9000.00",
-  "installment_3_amount": "8000.00",
-  "installment_4_amount": "7000.00",
+  "installment_months": [2, 4, 6],
+  "installment_charge_percent": "1.00",
   "is_active": true
 }
 ```
@@ -88,179 +90,71 @@ flowchart TD
   "data": {
     "id": "f1a2b3c4-3333-4000-8000-000000000003",
     "name": "CS_EXECUTIVE_JUNE_27",
-    "course": "c1a2b3c4-1111-4000-8000-000000000001",
-    "course_name": "CS",
-    "batch": null,
-    "batch_name": null,
-    "level": "d2a2b3c4-2222-4000-8000-000000000002",
-    "level_name": "CS Executive",
-    "syllabus": null,
-    "syllabus_name": null,
-    "modules_count": 0,
-    "modules": [],
     "total_amount": "30000.00",
     "token_amount": "5000.00",
     "after_24_hours_till_15_days_amount": "32000.00",
-    "installment_1_amount": "10000.00",
-    "installment_2_amount": "9000.00",
-    "installment_3_amount": "8000.00",
-    "installment_4_amount": "7000.00",
-    "is_active": true,
-    "is_combo": false,
-    "created_at": "2026-12-16T14:00:00+05:30",
-    "updated_at": "2026-12-16T14:00:00+05:30"
+    "installment_months": [2, 4, 6],
+    "installment_charge_percent": "1.00",
+    "is_active": true
   }
 }
 ```
 
-#### 1.2 Update Existing Fee Structure (Optional)
-* **API:** `PATCH /api/v1/fee-structures/<fee_structure_uuid>/`
-* **Request (`application/json`):**
-```json
-{
-  "installment_1_amount": "10000.00",
-  "installment_2_amount": "9000.00",
-  "installment_3_amount": "8000.00",
-  "installment_4_amount": "7000.00"
-}
-```
-* **Response (`200 OK`):** Returns updated `FeeStructureDetailSerializer` under `data`.
-
 ---
 
-### Step 2: Get or Assign `StudentFee`
+### Step 2: Create Installment Plan *(Accountant / Counsellor / Admin)*
 
-> Each student can have only **one** `StudentFee` record (`StudentFeeCreateUpdateSerializer` enforces uniqueness per student). If the student was already enrolled via admission approval, use `GET` to retrieve their `student_fee_id`.
+* **API:** `POST /api/v1/installments/create/`
+* **Allowed Roles:** `accountant`, `counsellor`, `admin`, `branch_manager`, `admin_senior_executive`, `admin_executive`, `super_admin` *(students/parents receive `403 Forbidden`)*
+* **Behavior:**
+  * Pass `student_fee_id` and `installment_months` (must be one of the values configured on `FeeStructure.installment_months`; optional only if `FeeStructure.installment_months` has a single option).
+  * Always created with `status: "pending_approval"` and notifies Super Admin.
 
-#### 2.1 Fetch Existing Student Fee
-* **API:** `GET /api/v1/student-fees/?student_id=<student_uuid>`
-* **Response (`200 OK`):**
+* **Request (`application/json` — Example: ₹30,000 fee, ₹5,000 token paid, 2 months):**
 ```json
 {
-  "success": true,
-  "count": 1,
-  "next": null,
-  "previous": null,
-  "data": [
-    {
-      "id": "a1b2c3d4-4444-4000-8000-000000000004",
-      "student": "s1b2c3d4-5555-4000-8000-000000000005",
-      "student_name": "Ayushi Kerai",
-      "fee_structure": "f1a2b3c4-3333-4000-8000-000000000003",
-      "fee_name": "CS_EXECUTIVE_JUNE_27",
-      "total_amount": "30000.00",
-      "discount": "0.00",
-      "amount_paid": "0.00",
-      "amount_due": "30000.00",
-      "status": "approval_pending",
-      "status_display": "Approval Pending",
-      "due_date": "2027-01-15",
-      "created_at": "2026-12-16T14:05:00+05:30",
-      "course_name": "CS",
-      "batch_name": null
-    }
-  ]
-}
-```
-
-#### 2.2 Assign New Student Fee (If Not Yet Created)
-* **API:** `POST /api/v1/student-fees/`
-* **Request (`application/json`):**
-```json
-{
-  "student": "s1b2c3d4-5555-4000-8000-000000000005",
-  "fee_structure": "f1a2b3c4-3333-4000-8000-000000000003",
-  "total_amount": "30000.00",
-  "discount": "0.00",
-  "due_date": "2027-01-15"
+  "student_fee_id": "a1b2c3d4-4444-4000-8000-000000000004",
+  "installment_months": 2,
+  "start_date": "2026-12-16"
 }
 ```
 * **Response (`201 Created`):**
 ```json
 {
   "success": true,
-  "message": "Student fee assigned.",
-  "data": {
-    "id": "a1b2c3d4-4444-4000-8000-000000000004",
-    "student": "s1b2c3d4-5555-4000-8000-000000000005",
-    "student_name": "Ayushi Kerai",
-    "student_email": "ayushi@example.com",
-    "fee_structure": "f1a2b3c4-3333-4000-8000-000000000003",
-    "fee_name": "CS_EXECUTIVE_JUNE_27",
-    "total_amount": "30000.00",
-    "discount": "0.00",
-    "discount_reason": "",
-    "amount_paid": "0.00",
-    "amount_due": "30000.00",
-    "status": "approval_pending",
-    "status_display": "Approval Pending",
-    "due_date": "2027-01-15",
-    "payments": [],
-    "installment_plans": [],
-    "created_at": "2026-12-16T14:05:00+05:30",
-    "updated_at": "2026-12-16T14:05:00+05:30"
-  }
-}
-```
-
----
-
-### Step 3: Create Installment Plan *(Admin / Accountant Only)*
-
-* **API:** `POST /api/v1/installments/create/`
-* **Allowed Roles:** `super_admin`, `admin`, `accountant`, `branch_manager`, `admin_senior_executive`, `admin_executive` *(students/parents receive `403 Forbidden`)*
-
-#### Option A — Use `FeeStructure` Installment Amounts (Recommended)
-Omit `items` (or pass `null` / `[]`). The backend reads all positive `installment_1_amount`..`installment_4_amount` from `student_fee.fee_structure` and schedules due dates **+30, +60, +90, +120 days** from `start_date` (defaults to today). Sum validation against `amount_due` is skipped so installment fees can include installment surcharges.
-
-* **Request (`application/json`):**
-```json
-{
-  "student_fee_id": "a1b2c3d4-4444-4000-8000-000000000004",
-  "start_date": "2026-12-16"
-}
-```
-* **Response (`201 Created` — Auto-Approved):**
-```json
-{
-  "success": true,
-  "message": "Installment plan created and approved automatically.",
+  "message": "Installment plan created and pending Super Admin approval.",
   "data": {
     "id": "p1b2c3d4-6666-4000-8000-000000000006",
     "student_fee": "a1b2c3d4-4444-4000-8000-000000000004",
     "student_name": "Ayushi Kerai",
-    "status": "approved",
-    "status_display": "Approved",
+    "installment_months": 2,
+    "charge_percentage": "1.00",
+    "base_amount": "30000.00",
+    "per_installment_amount": "15300.00",
+    "token_deducted": "5000.00",
+    "total_amount_after_installment": "30600.00",
+    "status": "pending_approval",
+    "status_display": "Pending Approval",
     "approved_by": null,
-    "approved_at": "2026-12-16T14:10:00+05:30",
+    "approved_at": null,
     "rejection_reason": "",
     "created_at": "2026-12-16T14:10:00+05:30",
     "items": [
       {
         "id": "i1000001-7777-4000-8000-000000000001",
-        "amount": "10000.00",
+        "original_amount": "15300.00",
+        "token_deducted": "5000.00",
+        "amount": "10300.00",
         "due_date": "2027-01-15",
         "is_paid": false,
         "paid_at": null
       },
       {
         "id": "i1000002-7777-4000-8000-000000000002",
-        "amount": "9000.00",
+        "original_amount": "15300.00",
+        "token_deducted": "0.00",
+        "amount": "15300.00",
         "due_date": "2027-02-14",
-        "is_paid": false,
-        "paid_at": null
-      },
-      {
-        "id": "i1000003-7777-4000-8000-000000000003",
-        "amount": "8000.00",
-        "due_date": "2027-03-16",
-        "is_paid": false,
-        "paid_at": null
-      },
-      {
-        "id": "i1000004-7777-4000-8000-000000000004",
-        "amount": "7000.00",
-        "due_date": "2027-04-15",
         "is_paid": false,
         "paid_at": null
       }
@@ -268,393 +162,31 @@ Omit `items` (or pass `null` / `[]`). The backend reads all positive `installmen
   }
 }
 ```
-* **Error Response (`400 Bad Request` — FeeStructure has no installment amounts configured):**
-```json
-{
-  "success": false,
-  "message": "No installment items provided and the linked fee structure does not have installment amounts configured."
-}
-```
-
-#### Option B — Custom Installment Schedule
-Pass `items` explicitly. When custom `items` are supplied, the sum of all item amounts **must equal** `student_fee.amount_due` (within `±0.01`).
-
-* **Request (`application/json`):**
-```json
-{
-  "student_fee_id": "a1b2c3d4-4444-4000-8000-000000000004",
-  "items": [
-    { "amount": "15000.00", "due_date": "2027-01-15" },
-    { "amount": "15000.00", "due_date": "2027-02-15" }
-  ]
-}
-```
-* **Error Response (`400 Bad Request` — Sum mismatch):**
-```json
-{
-  "success": false,
-  "message": "Sum of installment items (₹20000.0) must equal amount due (₹30000.00)."
-}
-```
-
-#### Auto-Approval Rules (`get_installment_plan_status`)
-| Course / Level | Auto-Approved (`approved`) | Requires Approval (`pending_approval`) |
-| :--- | :--- | :--- |
-| **CSEET** | `<= 2` installments | `> 2` installments |
-| **CS Executive / CS Professional / Others** | `<= 4` installments | `> 4` installments |
-
-When approval is required, Step 3 returns `201 Created` with `"message": "Installment plan created (pending approval)."` and `"status": "pending_approval"`.
 
 ---
 
-### Step 4: Approve or Reject Installment Plan *(Only if `pending_approval`)*
+### Step 3: Approve or Reject Installment Plan *(Super Admin Only)*
 
 * **API:** `POST /api/v1/installments/<plan_uuid>/approve/`
-* **Request (`application/json` — Approve):**
+* **Allowed Roles:** `super_admin` *(all other roles receive `403 Forbidden`)*
+* **Side Effects on Approval:**
+  * Marks `plan.status = "approved"`, sets `approved_by` and `approved_at`.
+  * Saves `StudentFee.original_total_amount` (if unset), stores `StudentFee.total_fees_after_installment = 30600.00`, and updates `StudentFee.total_amount = 30600.00` so `amount_due` (`25600.00`) equals the sum of remaining installment items (`10300.00 + 15300.00`).
+  * Enables the plan in the Student/Parent Portal (`GET /api/v1/fees/my-fees/` → `installments_enabled: true`).
+* **Request (`application/json`):**
 ```json
 {
   "status": "approved"
 }
 ```
-* **Request (`application/json` — Reject):**
-```json
-{
-  "status": "rejected",
-  "rejection_reason": "Too many installments requested."
-}
-```
-* **Response (`200 OK`):**
-```json
-{
-  "success": true,
-  "message": "Installment plan approved.",
-  "data": {
-    "id": "p1b2c3d4-6666-4000-8000-000000000006",
-    "student_fee": "a1b2c3d4-4444-4000-8000-000000000004",
-    "student_name": "Ayushi Kerai",
-    "status": "approved",
-    "status_display": "Approved",
-    "approved_by": 1,
-    "approved_at": "2026-12-16T14:15:00+05:30",
-    "rejection_reason": "",
-    "created_at": "2026-12-16T14:10:00+05:30",
-    "items": [
-      {
-        "id": "i1000001-7777-4000-8000-000000000001",
-        "amount": "10000.00",
-        "due_date": "2027-01-15",
-        "is_paid": false,
-        "paid_at": null
-      }
-    ]
-  }
-}
-```
-> **Note:** Payments linked to a `pending_approval` installment plan cannot be verified/approved until the plan itself is approved.
+* **Response (`200 OK`):** Returns updated `InstallmentPlanListSerializer` with `"status": "approved"`.
 
 ---
 
-### Step 5: View Installment Plans
+### Step 4: Student / Parent Portal & Payment Collection
 
-#### 5.1 List Installment Plans
-* **API:** `GET /api/v1/installments/?student_fee_id=<student_fee_uuid>&status=approved`
-* **Response (`200 OK`):**
-```json
-{
-  "success": true,
-  "count": 1,
-  "next": null,
-  "previous": null,
-  "data": [
-    {
-      "id": "p1b2c3d4-6666-4000-8000-000000000006",
-      "student_fee": "a1b2c3d4-4444-4000-8000-000000000004",
-      "student_name": "Ayushi Kerai",
-      "status": "approved",
-      "status_display": "Approved",
-      "approved_by": null,
-      "approved_at": "2026-12-16T14:10:00+05:30",
-      "rejection_reason": "",
-      "created_at": "2026-12-16T14:10:00+05:30",
-      "items": [
-        { "id": "i1000001-7777-4000-8000-000000000001", "amount": "10000.00", "due_date": "2027-01-15", "is_paid": false, "paid_at": null },
-        { "id": "i1000002-7777-4000-8000-000000000002", "amount": "9000.00",  "due_date": "2027-02-14", "is_paid": false, "paid_at": null },
-        { "id": "i1000003-7777-4000-8000-000000000003", "amount": "8000.00",  "due_date": "2027-03-16", "is_paid": false, "paid_at": null },
-        { "id": "i1000004-7777-4000-8000-000000000004", "amount": "7000.00",  "due_date": "2027-04-15", "is_paid": false, "paid_at": null }
-      ]
-    }
-  ]
-}
-```
-
-#### 5.2 View Single Student Fee (Includes `installment_plans` & `payments`)
-* **API:** `GET /api/v1/student-fees/<student_fee_uuid>/`
-
-#### 5.3 Student / Parent Portal (`My Fees`)
-* **API:** `GET /api/v1/fees/my-fees/` *(Authenticated as `student` or `parents`)*
-* **Behavior:**
-  * Shows only installment plans explicitly created by Admin/Accountant (auto-created single lumpsum enrollment placeholders are hidden).
-  * Sets `installments_enabled: true` and returns `installments[]` + `installment_payment_options` (`online`, `cash`, `cheque`) once a plan exists for the student.
-* **Response (`200 OK` — excerpt):**
-```json
-{
-  "success": true,
-  "role": "student",
-  "student_id": "s1b2c3d4-5555-4000-8000-000000000005",
-  "data": {
-    "is_fully_paid": false,
-    "installments_enabled": true,
-    "installment_payment_options": {
-      "next_installment": {
-        "id": "i1000001-7777-4000-8000-000000000001",
-        "installment_number": 1,
-        "label": "1st Installment",
-        "amount": 10000.0,
-        "amount_remaining": 10000.0,
-        "due_date": "2027-01-15",
-        "payment_status": "pending",
-        "can_pay": true,
-        "payment_choices": ["online", "cash", "cheque"]
-      },
-      "total_installments_remaining": 34000.0,
-      "payment_type": "installment",
-      "payment_choices": [
-        { "key": "online", "label": "Online Transfer (Razorpay)" },
-        { "key": "cash", "label": "Cash" },
-        { "key": "cheque", "label": "Cheque" }
-      ]
-    },
-    "installments": [
-      {
-        "id": "p1b2c3d4-6666-4000-8000-000000000006",
-        "student_fee": "a1b2c3d4-4444-4000-8000-000000000004",
-        "student_name": "Ayushi Kerai",
-        "fee_name": "CS_EXECUTIVE_JUNE_27",
-        "status": "approved",
-        "status_display": "Approved",
-        "total_installment_amount": 34000.0,
-        "total_paid_amount": 0.0,
-        "total_remaining_amount": 34000.0,
-        "paid_installments_count": 0,
-        "total_installments_count": 4,
-        "items": [
-          {
-            "id": "i1000001-7777-4000-8000-000000000001",
-            "installment_number": 1,
-            "label": "1st Installment",
-            "amount": 10000.0,
-            "due_date": "2027-01-15",
-            "is_paid": false,
-            "paid_at": null,
-            "amount_paid": 0.0,
-            "amount_remaining": 10000.0,
-            "pending_payment_amount": 0.0,
-            "payment_status": "pending",
-            "is_overdue": false,
-            "can_pay": true,
-            "payment_choices": ["online", "cash", "cheque"]
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
----
-
-### Step 6: Collect Payment Against an Installment Item
-
-#### Option A — Student / Parent Portal (`POST /api/v1/fees/my-fees/`)
-Works identically to the remaining-fees payment flow, with `payment_type: "installment"` and `installment_item_id`. *(If `installment_item_id` is omitted with `payment_type: "installment"`, the earliest unpaid approved installment item is selected automatically.)*
-
-##### 6A.1 Pay Installment Online (Razorpay Link)
-* **Request (`application/json`):**
-```json
-{
-  "payment_type": "installment",
-  "installment_item_id": "i1000001-7777-4000-8000-000000000001",
-  "payment_choice": "online"
-}
-```
-* **Response (`200 OK`):**
-```json
-{
-  "success": true,
-  "payment_type": "installment",
-  "payment_choice": "online",
-  "message": "Razorpay payment link generated successfully for 1st Installment.",
-  "data": {
-    "student_id": "s1b2c3d4-5555-4000-8000-000000000005",
-    "admission_id": 14,
-    "student_fee_id": "a1b2c3d4-4444-4000-8000-000000000004",
-    "installment_item_id": "i1000001-7777-4000-8000-000000000001",
-    "installment_label": "1st Installment",
-    "amount": 10000.0,
-    "payment_link_url": "https://rzp.io/i/example123",
-    "payment_link_id": "plink_Q1234567890",
-    "payment_mode": "online",
-    "status": "link_generated"
-  }
-}
-```
-
-##### 6A.2 Pay Installment via Cash or Cheque (Student Submission → Pending Verification)
-* **Request (`multipart/form-data` or `application/json`):**
-```json
-{
-  "payment_type": "installment",
-  "installment_item_id": "i1000001-7777-4000-8000-000000000001",
-  "payment_choice": "cheque",
-  "transaction_ref": "CHQ-889900",
-  "payer_bank_name": "HDFC Bank",
-  "name_on_cheque": "Ramesh Kerai",
-  "cheque_date": "2026-12-16",
-  "payment_note": "1st installment cheque submitted"
-}
-```
-*(For `cash`, `transaction_ref` and `payment_proof` are optional; for `cheque`, provide either `transaction_ref` or `payment_proof`. `amount` defaults to the installment item's remaining amount.)*
-* **Response (`201 Created`):**
-```json
-{
-  "success": true,
-  "payment_type": "installment",
-  "payment_choice": "cheque",
-  "message": "1st Installment payment proof for Cheque submitted successfully! It is pending verification by the accountant and super admin.",
-  "data": {
-    "payment_id": "pay10001-8888-4000-8000-000000000008",
-    "receipt_number": "RCT-202612-0001",
-    "student_id": "s1b2c3d4-5555-4000-8000-000000000005",
-    "admission_id": 14,
-    "student_fee_id": "a1b2c3d4-4444-4000-8000-000000000004",
-    "installment_item_id": "i1000001-7777-4000-8000-000000000001",
-    "installment_label": "1st Installment",
-    "amount": 10000.0,
-    "payment_mode": "cheque",
-    "transaction_ref": "CHQ-889900",
-    "status": "approval_pending",
-    "status_display": "Approval Pending",
-    "payment_date": "2026-12-16",
-    "payment_proof_url": null
-  }
-}
-```
-*(The Accountant/Super Admin verifies this payment in Step 6C.2 below, which automatically marks the `InstallmentItem` as paid and updates `StudentFee`.)*
-
-#### Option B — Admin Online Payment Link (Razorpay)
-* **API:** `POST /api/v1/razorpay/generate-link/`
-* **Behavior:** Passing `installment_item_id` automatically sets the payment amount to `installment_item.amount`, attaches `installment_item_id` to Razorpay webhook notes, and sends the payment link to the student on WhatsApp.
-* **Request (`application/json`):**
-```json
-{
-  "student_fee_id": "a1b2c3d4-4444-4000-8000-000000000004",
-  "installment_item_id": "i1000001-7777-4000-8000-000000000001"
-}
-```
-* **Response (`201 Created`):**
-```json
-{
-  "success": true,
-  "message": "Razorpay payment link created.",
-  "data": {
-    "payment_link_id": "plink_Q1234567890",
-    "short_url": "https://rzp.io/i/example123",
-    "amount": 10000.0,
-    "payment_type": "token_full",
-    "status": "created",
-    "expire_by": 1766563200
-  }
-}
-```
-*(When the student completes payment on `short_url`, the Razorpay webhook creates a verified `Payment` linked to `installment_item_id` and marks the installment item paid.)*
-
-#### Option C — Admin Manual / Offline Payment (Cash, Cheque, UPI, Online Transfer, DD)
-
-##### 6C.1 Record Payment
-* **API:** `POST /api/v1/payments/`
-* **Payment Modes:** `cash`, `online`, `cheque`, `dd`, `upi`
-* **Request (`application/json` or `multipart/form-data` if uploading `payment_proof`):**
-```json
-{
-  "student": "s1b2c3d4-5555-4000-8000-000000000005",
-  "student_fee": "a1b2c3d4-4444-4000-8000-000000000004",
-  "installment_item": "i1000001-7777-4000-8000-000000000001",
-  "amount": "10000.00",
-  "payment_mode": "upi",
-  "transaction_ref": "UPI-435199001122",
-  "payment_date": "2026-12-16",
-  "note": "1st installment received"
-}
-```
-* **Response (`201 Created`):**
-```json
-{
-  "success": true,
-  "message": "Payment recorded.",
-  "data": {
-    "id": "pay10001-8888-4000-8000-000000000008",
-    "student": "s1b2c3d4-5555-4000-8000-000000000005",
-    "student_name": "Ayushi Kerai",
-    "student_fee": "a1b2c3d4-4444-4000-8000-000000000004",
-    "installment_item": "i1000001-7777-4000-8000-000000000001",
-    "amount": "10000.00",
-    "payment_mode": "upi",
-    "payment_mode_display": "UPI",
-    "transaction_ref": "UPI-435199001122",
-    "status": "approval_pending",
-    "status_display": "Approval Pending",
-    "receipt_number": "RCT-202612-0001",
-    "payment_date": "2026-12-16",
-    "note": "1st installment received",
-    "refunds": [],
-    "created_at": "2026-12-16T14:20:00+05:30"
-  }
-}
-```
-
-##### 6C.2 Verify / Approve Payment
-* **API:** `POST /api/v1/payments/<payment_uuid>/verify/`
-* **Roles Allowed:**
-  * **Cash:** Front Desk / Accountant marks `received` → Super Admin marks `approved`.
-  * **Cheque:** Accountant / Super Admin moves `collected` → `deposited` → `credited` (or `bounced`).
-  * **UPI / Online / DD:** Accountant / Super Admin marks `verified` or `approved` (or `rejected`).
-* **Request (`application/json`):**
-```json
-{
-  "status": "verified",
-  "note": "Verified in bank statement"
-}
-```
-* **Response (`200 OK`):**
-```json
-{
-  "success": true,
-  "message": "Payment verified.",
-  "data": {
-    "id": "pay10001-8888-4000-8000-000000000008",
-    "student": "s1b2c3d4-5555-4000-8000-000000000005",
-    "student_fee": "a1b2c3d4-4444-4000-8000-000000000004",
-    "installment_item": "i1000001-7777-4000-8000-000000000001",
-    "amount": "10000.00",
-    "payment_mode": "upi",
-    "status": "verified",
-    "status_display": "Verified",
-    "receipt_number": "RCT-202612-0001",
-    "verified_by": 1,
-    "verified_at": "2026-12-16T14:22:00+05:30"
-  }
-}
-```
-
----
-
-## Automatic Side Effects & Rules
-
-| Trigger | Automatic Behavior |
-| :--- | :--- |
-| Payment reaches final approved status (`verified`, `approved`, `credited`) | `update_student_fee_status()` recalculates `StudentFee.amount_paid` and updates `StudentFee.status` (`partial` → `paid`). |
-| Sum of verified payments for an `InstallmentItem` `>= item.amount` | `mark_installment_paid()` sets `InstallmentItem.is_paid = True` and `paid_at`. |
-| All `InstallmentItem`s in a plan have `is_paid = True` | `InstallmentPlan.status` automatically transitions to `completed`. |
-| Receipt generation | Payment receipt displays the installment chronology (`1st Installment`, `2nd Installment`, `3rd Installment`, `4th Installment`). |
-| Unpaid installment `> 15 days` past `due_date` | `has_overdue_installment()` returns `True` and blocks student attendance QR check-in until cleared. |
-| `GET /api/v1/fees/my-fees/` | Automatically sets `"installments_enabled": true` and exposes admin/accountant-created installment plans (with per-item `payment_status`, `can_pay`, and `online`/`cash`/`cheque` options). Default single-item lumpsum enrollment plans remain hidden. |
+* **View Approved Installments:** `GET /api/v1/fees/my-fees/`
+  * Unapproved (`pending_approval`) plans are hidden (`installments_enabled: false`) until Super Admin approves them.
+  * Once approved, returns `installments_enabled: true`, full plan breakdown (`installment_months`, `charge_percentage`, `per_installment_amount`, `token_deducted`, `total_amount_after_installment`), and per-item `original_amount`, `token_deducted`, and net `amount`.
+* **Pay an Installment:** `POST /api/v1/fees/my-fees/` with `payment_type: "installment"`, `installment_item_id`, and `payment_choice: "online" | "cash" | "cheque"`.
+* **Automatic Completion:** When all installment items are paid & verified, `InstallmentPlan.status` becomes `"completed"` and `StudentFee.status` becomes `"paid"`.

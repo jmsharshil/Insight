@@ -832,7 +832,7 @@ class FeeStructureAPITest(TestCase):
 
         self.assertEqual(self.fee.total_amount, 35000)
 
-    def test_create_fee_structure_with_after_24_hours_and_installment_amounts(self):
+    def test_create_fee_structure_with_after_24_hours_and_installment_months(self):
         response = self.client.post(
             '/api/v1/fee-structures/',
             data=json.dumps({
@@ -840,10 +840,8 @@ class FeeStructureAPITest(TestCase):
                 'course': str(self.course.id),
                 'total_amount': 30000,
                 'after_24_hours_till_15_days_amount': 32000,
-                'installment_1_amount': 10000,
-                'installment_2_amount': 9000,
-                'installment_3_amount': 8000,
-                'installment_4_amount': 7000,
+                'installment_months': [6, 2, 4, 2],
+                'installment_charge_percent': '1.00',
             }),
             content_type='application/json',
         )
@@ -851,18 +849,14 @@ class FeeStructureAPITest(TestCase):
         data = response.json()['data']
         self.assertEqual(float(data['total_amount']), 30000.0)
         self.assertEqual(float(data['after_24_hours_till_15_days_amount']), 32000.0)
-        self.assertEqual(float(data['installment_1_amount']), 10000.0)
-        self.assertEqual(float(data['installment_2_amount']), 9000.0)
-        self.assertEqual(float(data['installment_3_amount']), 8000.0)
-        self.assertEqual(float(data['installment_4_amount']), 7000.0)
+        self.assertEqual(data['installment_months'], [2, 4, 6])
+        self.assertEqual(float(data['installment_charge_percent']), 1.0)
 
         fs = FeeStructure.objects.get(name='CSEET Fee With Slabs')
         self.assertEqual(float(fs.total_amount), 30000.0)
         self.assertEqual(float(fs.after_24_hours_till_15_days_amount), 32000.0)
-        self.assertEqual(float(fs.installment_1_amount), 10000.0)
-        self.assertEqual(float(fs.installment_2_amount), 9000.0)
-        self.assertEqual(float(fs.installment_3_amount), 8000.0)
-        self.assertEqual(float(fs.installment_4_amount), 7000.0)
+        self.assertEqual(fs.installment_months, [2, 4, 6])
+        self.assertEqual(float(fs.installment_charge_percent), 1.0)
 
         # Verify fields are returned in list endpoint as well
         list_response = self.client.get('/api/v1/fee-structures/')
@@ -872,10 +866,8 @@ class FeeStructureAPITest(TestCase):
             if item['id'] == str(fs.id)
         )
         self.assertEqual(float(created_item['after_24_hours_till_15_days_amount']), 32000.0)
-        self.assertEqual(float(created_item['installment_1_amount']), 10000.0)
-        self.assertEqual(float(created_item['installment_2_amount']), 9000.0)
-        self.assertEqual(float(created_item['installment_3_amount']), 8000.0)
-        self.assertEqual(float(created_item['installment_4_amount']), 7000.0)
+        self.assertEqual(created_item['installment_months'], [2, 4, 6])
+        self.assertEqual(float(created_item['installment_charge_percent']), 1.0)
 
     def test_create_fee_structure_optional_amounts_can_be_null_and_do_not_affect_total(self):
         response = self.client.post(
@@ -886,10 +878,7 @@ class FeeStructureAPITest(TestCase):
                 'icsi_registration_fees': 2000,
                 'icsi_exam_fees': 1000,
                 'after_24_hours_till_15_days_amount': None,
-                'installment_1_amount': None,
-                'installment_2_amount': None,
-                'installment_3_amount': None,
-                'installment_4_amount': None,
+                'installment_months': None,
             }),
             content_type='application/json',
         )
@@ -897,36 +886,34 @@ class FeeStructureAPITest(TestCase):
         data = response.json()['data']
         self.assertEqual(float(data['total_amount']), 3000.0)
         self.assertIsNone(data['after_24_hours_till_15_days_amount'])
-        self.assertIsNone(data['installment_1_amount'])
-        self.assertIsNone(data['installment_2_amount'])
-        self.assertIsNone(data['installment_3_amount'])
-        self.assertIsNone(data['installment_4_amount'])
+        self.assertEqual(data['installment_months'], [])
+        self.assertEqual(float(data['installment_charge_percent']), 1.0)
 
-        # Patch to populate and then clear back to null
+        # Patch to populate and then clear back to empty
         patch_set = self.client.patch(
             f"/api/v1/fee-structures/{data['id']}/",
             data=json.dumps({
                 'after_24_hours_till_15_days_amount': 3500,
-                'installment_1_amount': 1500,
+                'installment_months': [2, 4],
             }),
             content_type='application/json',
         )
         self.assertEqual(patch_set.status_code, 200)
         self.assertEqual(float(patch_set.json()['data']['after_24_hours_till_15_days_amount']), 3500.0)
-        self.assertEqual(float(patch_set.json()['data']['installment_1_amount']), 1500.0)
+        self.assertEqual(patch_set.json()['data']['installment_months'], [2, 4])
         self.assertEqual(float(patch_set.json()['data']['total_amount']), 3000.0)
 
         patch_clear = self.client.patch(
             f"/api/v1/fee-structures/{data['id']}/",
             data=json.dumps({
                 'after_24_hours_till_15_days_amount': None,
-                'installment_1_amount': None,
+                'installment_months': [],
             }),
             content_type='application/json',
         )
         self.assertEqual(patch_clear.status_code, 200)
         self.assertIsNone(patch_clear.json()['data']['after_24_hours_till_15_days_amount'])
-        self.assertIsNone(patch_clear.json()['data']['installment_1_amount'])
+        self.assertEqual(patch_clear.json()['data']['installment_months'], [])
 
     def test_create_fee_structure_negative_optional_amounts_rejected(self):
         response = self.client.post(
@@ -936,20 +923,31 @@ class FeeStructureAPITest(TestCase):
                 'course': str(self.course.id),
                 'total_amount': 30000,
                 'after_24_hours_till_15_days_amount': -100,
-                'installment_1_amount': -50,
-                'installment_2_amount': -10,
-                'installment_3_amount': -5,
-                'installment_4_amount': -1,
+                'installment_months': [0, -2],
+                'installment_charge_percent': -1,
             }),
             content_type='application/json',
         )
         self.assertEqual(response.status_code, 400)
         errors = response.json()['errors']
-        self.assertIn('after_24_hours_till_15_days_amount', errors)
-        self.assertIn('installment_1_amount', errors)
-        self.assertIn('installment_2_amount', errors)
-        self.assertIn('installment_3_amount', errors)
-        self.assertIn('installment_4_amount', errors)
+        self.assertIn('installment_months', errors)
+
+        response2 = self.client.post(
+            '/api/v1/fee-structures/',
+            data=json.dumps({
+                'name': 'Negative Charge Percent',
+                'course': str(self.course.id),
+                'total_amount': 30000,
+                'after_24_hours_till_15_days_amount': -100,
+                'installment_months': [2, 4],
+                'installment_charge_percent': -1,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(response2.status_code, 400)
+        errors2 = response2.json()['errors']
+        self.assertIn('after_24_hours_till_15_days_amount', errors2)
+        self.assertIn('installment_charge_percent', errors2)
 
     def test_fee_structure_with_syllabus_and_modules_count(self):
         from batches.models import CourseLevel, Syllabus, SyllabusModule
@@ -1074,10 +1072,12 @@ class StudentFeeAPITest(TestCase):
     def setUp(self):
 
         _adm = User.objects.create_user('_adm', '_adm@test.com', 'pass', role='admin', is_active=True)
+        _sa = User.objects.create_user('_sa_inst', '_sa_inst@test.com', 'pass', role='super_admin', is_active=True)
 
         from rest_framework_simplejwt.tokens import AccessToken
 
         self.client = Client(HTTP_AUTHORIZATION=f'Bearer {str(AccessToken.for_user(_adm))}')
+        self.sa_client = Client(HTTP_AUTHORIZATION=f'Bearer {str(AccessToken.for_user(_sa))}')
 
         self.student = User.objects.create_user(
 
@@ -1252,10 +1252,12 @@ class InstallmentAPITest(TestCase):
     def setUp(self):
 
         _adm = User.objects.create_user('_adm', '_adm@test.com', 'pass', role='admin', is_active=True)
+        _sa = User.objects.create_user('_sa_inst', '_sa_inst@test.com', 'pass', role='super_admin', is_active=True)
 
         from rest_framework_simplejwt.tokens import AccessToken
 
         self.client = Client(HTTP_AUTHORIZATION=f'Bearer {str(AccessToken.for_user(_adm))}')
+        self.sa_client = Client(HTTP_AUTHORIZATION=f'Bearer {str(AccessToken.for_user(_sa))}')
 
         self.student = User.objects.create_user(
 
@@ -1359,7 +1361,15 @@ class InstallmentAPITest(TestCase):
 
         plan = InstallmentPlan.objects.create(student_fee=self.student_fee)
 
-        response = self.client.post(
+        # Non-super-admin cannot approve
+        denied = self.client.post(
+            f'/api/v1/installments/{plan.id}/approve/',
+            data=json.dumps({'status': 'approved'}),
+            content_type='application/json',
+        )
+        self.assertEqual(denied.status_code, 403)
+
+        response = self.sa_client.post(
 
             f'/api/v1/installments/{plan.id}/approve/',
 
@@ -1383,7 +1393,7 @@ class InstallmentAPITest(TestCase):
 
         plan = InstallmentPlan.objects.create(student_fee=self.student_fee)
 
-        response = self.client.post(
+        response = self.sa_client.post(
 
             f'/api/v1/installments/{plan.id}/approve/',
 
@@ -1407,7 +1417,7 @@ class InstallmentAPITest(TestCase):
 
         plan = InstallmentPlan.objects.create(student_fee=self.student_fee, status='approved')
 
-        response = self.client.post(
+        response = self.sa_client.post(
 
             f'/api/v1/installments/{plan.id}/approve/',
 
@@ -1446,10 +1456,12 @@ class PaymentAPITest(TestCase):
     def setUp(self):
 
         _adm = User.objects.create_user('_adm', '_adm@test.com', 'pass', role='admin', is_active=True)
+        _sa = User.objects.create_user('_sa_inst', '_sa_inst@test.com', 'pass', role='super_admin', is_active=True)
 
         from rest_framework_simplejwt.tokens import AccessToken
 
         self.client = Client(HTTP_AUTHORIZATION=f'Bearer {str(AccessToken.for_user(_adm))}')
+        self.sa_client = Client(HTTP_AUTHORIZATION=f'Bearer {str(AccessToken.for_user(_sa))}')
 
         self.student = User.objects.create_user(
 
@@ -1736,10 +1748,12 @@ class RefundAPITest(TestCase):
     def setUp(self):
 
         _adm = User.objects.create_user('_adm', '_adm@test.com', 'pass', role='admin', is_active=True)
+        _sa = User.objects.create_user('_sa_inst', '_sa_inst@test.com', 'pass', role='super_admin', is_active=True)
 
         from rest_framework_simplejwt.tokens import AccessToken
 
         self.client = Client(HTTP_AUTHORIZATION=f'Bearer {str(AccessToken.for_user(_adm))}')
+        self.sa_client = Client(HTTP_AUTHORIZATION=f'Bearer {str(AccessToken.for_user(_sa))}')
 
         self.student = User.objects.create_user(
 
@@ -2098,10 +2112,12 @@ class FeeReportAPITest(TestCase):
     def setUp(self):
 
         _adm = User.objects.create_user('_adm', '_adm@test.com', 'pass', role='admin', is_active=True)
+        _sa = User.objects.create_user('_sa_inst', '_sa_inst@test.com', 'pass', role='super_admin', is_active=True)
 
         from rest_framework_simplejwt.tokens import AccessToken
 
         self.client = Client(HTTP_AUTHORIZATION=f'Bearer {str(AccessToken.for_user(_adm))}')
+        self.sa_client = Client(HTTP_AUTHORIZATION=f'Bearer {str(AccessToken.for_user(_sa))}')
 
         self.student = User.objects.create_user(
 
@@ -2918,7 +2934,7 @@ class ReceiptBatchNameTest(TestCase):
 
 
 class FeeStructureInstallmentLinkTest(TestCase):
-    """Test linking FeeStructure.installment_1..4_amount to InstallmentPlan/InstallmentItem."""
+    """Test month-based institute installment plans, 1% charge, rounding, token deduction, and Super Admin approval."""
 
     def setUp(self):
         from rest_framework_simplejwt.tokens import AccessToken
@@ -2928,8 +2944,26 @@ class FeeStructureInstallmentLinkTest(TestCase):
         self.admin = User.objects.create_user(
             '_inst_adm', '_inst_adm@test.com', 'pass1234', role='admin', is_active=True
         )
+        self.accountant = User.objects.create_user(
+            '_inst_acc', '_inst_acc@test.com', 'pass1234', role='accountant', is_active=True
+        )
+        self.counsellor = User.objects.create_user(
+            '_inst_coun', '_inst_coun@test.com', 'pass1234', role='counsellor', is_active=True
+        )
+        self.super_admin = User.objects.create_user(
+            '_inst_sa', '_inst_sa@test.com', 'pass1234', role='super_admin', is_active=True
+        )
         self.client = Client(
             HTTP_AUTHORIZATION=f'Bearer {str(AccessToken.for_user(self.admin))}'
+        )
+        self.acc_client = Client(
+            HTTP_AUTHORIZATION=f'Bearer {str(AccessToken.for_user(self.accountant))}'
+        )
+        self.coun_client = Client(
+            HTTP_AUTHORIZATION=f'Bearer {str(AccessToken.for_user(self.counsellor))}'
+        )
+        self.sa_client = Client(
+            HTTP_AUTHORIZATION=f'Bearer {str(AccessToken.for_user(self.super_admin))}'
         )
         self.course = Course.objects.create(name='CS Executive', code='CSEXEC_INST')
         self.level = CourseLevel.objects.create(
@@ -3004,52 +3038,224 @@ class FeeStructureInstallmentLinkTest(TestCase):
             location='Ahmedabad',
         )
 
-    def test_create_installment_plan_from_fee_structure_when_items_omitted(self):
+    def test_create_installment_plan_from_fee_structure_months_with_1pct_and_token_deduction(self):
+        """
+        FeeStructure has installment_months=[2, 4, 6], 1% of total_amount per installment.
+        Institute fee = 30,000; Token paid = 5,000; chosen months = 2.
+        Per installment = round((30,000 / 2) + 1% of 30,000 (300)) = 15,300.
+        Total after installment = 30,600.
+        1st installment after deducting 5,000 token = 10,300; 2nd = 15,300.
+        Starts pending_approval; only Super Admin can approve; approval stores total_fees_after_installment.
+        """
         fs = FeeStructure.objects.create(
-            name='Exec With 4 Installments',
+            name='Exec Multi Months',
             course=self.course,
             level=self.level,
             total_amount=Decimal('30000.00'),
-            installment_1_amount=Decimal('10000.00'),
-            installment_2_amount=Decimal('9000.00'),
-            installment_3_amount=Decimal('8000.00'),
-            installment_4_amount=Decimal('7000.00'),  # sum=34000 != total_amount=30000
+            token_amount=Decimal('5000.00'),
+            installment_months=[2, 4, 6],
+            installment_charge_percent=Decimal('1.00'),
         )
         sf = StudentFee.objects.create(
             student=self.student,
             fee_structure=fs,
             total_amount=Decimal('30000.00'),
         )
+        # Record verified token payment of 5000
+        Payment.objects.create(
+            student=self.student,
+            student_fee=sf,
+            amount=Decimal('5000.00'),
+            payment_mode='online',
+            transaction_ref='TOKEN-5000',
+            status='verified',
+            payment_date=date(2026, 12, 1),
+        )
+        sf.refresh_from_db()
+        self.assertEqual(sf.amount_paid, Decimal('5000.00'))
 
+        # Omitting installment_months when multiple options exist -> 400
+        missing_m = self.coun_client.post(
+            '/api/v1/installments/create/',
+            data=json.dumps({'student_fee_id': str(sf.id)}),
+            content_type='application/json',
+        )
+        self.assertEqual(missing_m.status_code, 400)
+        self.assertIn('[2, 4, 6]', missing_m.json()['message'])
+
+        # Invalid month not in [2, 4, 6] -> 400
+        bad_m = self.coun_client.post(
+            '/api/v1/installments/create/',
+            data=json.dumps({'student_fee_id': str(sf.id), 'installment_months': 3}),
+            content_type='application/json',
+        )
+        self.assertEqual(bad_m.status_code, 400)
+
+        # Counsellor creates 2-month plan -> 201 pending_approval
         start = date(2026, 12, 1)
-        response = self.client.post(
+        response = self.coun_client.post(
             '/api/v1/installments/create/',
             data=json.dumps({
                 'student_fee_id': str(sf.id),
+                'installment_months': 2,
                 'start_date': start.isoformat(),
             }),
             content_type='application/json',
         )
         self.assertEqual(response.status_code, 201, response.json())
         plan_data = response.json()['data']
-        self.assertEqual(plan_data['status'], 'approved')  # CS Executive <= 4 installments
+        self.assertEqual(plan_data['status'], 'pending_approval')
+        self.assertEqual(plan_data['installment_months'], 2)
+        self.assertEqual(Decimal(str(plan_data['charge_percentage'])), Decimal('1.00'))
+        self.assertEqual(Decimal(str(plan_data['base_amount'])), Decimal('30000.00'))
+        self.assertEqual(Decimal(str(plan_data['per_installment_amount'])), Decimal('15300.00'))
+        self.assertEqual(Decimal(str(plan_data['token_deducted'])), Decimal('5000.00'))
+        self.assertEqual(Decimal(str(plan_data['total_amount_after_installment'])), Decimal('30600.00'))
+
         items = plan_data['items']
-        self.assertEqual(len(items), 4)
-        self.assertEqual(
-            [Decimal(str(i['amount'])) for i in items],
-            [Decimal('10000.00'), Decimal('9000.00'), Decimal('8000.00'), Decimal('7000.00')],
-        )
+        self.assertEqual(len(items), 2)
+        self.assertEqual(Decimal(str(items[0]['original_amount'])), Decimal('15300.00'))
+        self.assertEqual(Decimal(str(items[0]['token_deducted'])), Decimal('5000.00'))
+        self.assertEqual(Decimal(str(items[0]['amount'])), Decimal('10300.00'))
+        self.assertFalse(items[0]['is_paid'])
+        self.assertEqual(Decimal(str(items[1]['original_amount'])), Decimal('15300.00'))
+        self.assertEqual(Decimal(str(items[1]['token_deducted'])), Decimal('0.00'))
+        self.assertEqual(Decimal(str(items[1]['amount'])), Decimal('15300.00'))
         self.assertEqual(
             [i['due_date'] for i in items],
-            [
-                (start + timedelta(days=30)).isoformat(),
-                (start + timedelta(days=60)).isoformat(),
-                (start + timedelta(days=90)).isoformat(),
-                (start + timedelta(days=120)).isoformat(),
-            ],
+            [(start + timedelta(days=30)).isoformat(), (start + timedelta(days=60)).isoformat()],
         )
 
-    def test_create_installment_plan_omitted_items_without_fee_structure_defaults_rejected(self):
+        # StudentFee is NOT modified before Super Admin approval
+        sf.refresh_from_db()
+        self.assertEqual(sf.total_amount, Decimal('30000.00'))
+        self.assertIsNone(sf.total_fees_after_installment)
+
+        # Counsellor, Accountant, and Admin CANNOT approve (403)
+        for non_sa_client in (self.coun_client, self.acc_client, self.client):
+            deny_res = non_sa_client.post(
+                f"/api/v1/installments/{plan_data['id']}/approve/",
+                data=json.dumps({'status': 'approved'}),
+                content_type='application/json',
+            )
+            self.assertEqual(deny_res.status_code, 403)
+
+        # Super Admin approves -> StudentFee stores total_fees_after_installment = 30,600
+        approve_res = self.sa_client.post(
+            f"/api/v1/installments/{plan_data['id']}/approve/",
+            data=json.dumps({'status': 'approved'}),
+            content_type='application/json',
+        )
+        self.assertEqual(approve_res.status_code, 200, approve_res.json())
+        self.assertEqual(approve_res.json()['data']['status'], 'approved')
+
+        sf.refresh_from_db()
+        self.assertEqual(sf.original_total_amount, Decimal('30000.00'))
+        self.assertEqual(sf.total_fees_after_installment, Decimal('30600.00'))
+        self.assertEqual(sf.total_amount, Decimal('30600.00'))
+        self.assertEqual(sf.amount_paid, Decimal('5000.00'))
+        self.assertEqual(sf.amount_due, Decimal('25600.00'))  # 10300 + 15300
+
+    def test_rounding_and_token_overflow_carryover_to_second_installment(self):
+        """
+        Test decimal rounding ((25,000 / 3) + 1% of 25,000 (250) = 8,583.33 -> 8,583) AND
+        token carryover when token > 1st installment ((24,000 / 6) + 1% of 24,000 (240) = 4,240;
+        token = 5,000 -> 1st = 0 paid, 2nd = 3,480, 3rd-6th = 4,240, total = 25,440).
+        """
+        # 1) Decimal rounding case: 25,000 / 3 + 1% of 25,000
+        fs_round = FeeStructure.objects.create(
+            name='Rounding 3M',
+            course=self.course,
+            level=self.level,
+            total_amount=Decimal('25000.00'),
+            installment_months=[3],
+            installment_charge_percent=Decimal('1.00'),
+        )
+        sf_round = StudentFee.objects.create(
+            student=self.student,
+            fee_structure=fs_round,
+            total_amount=Decimal('25000.00'),
+        )
+        # Single option [3] auto-selects when installment_months is omitted
+        res_round = self.acc_client.post(
+            '/api/v1/installments/create/',
+            data=json.dumps({'student_fee_id': str(sf_round.id)}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_round.status_code, 201, res_round.json())
+        rd = res_round.json()['data']
+        self.assertEqual(rd['installment_months'], 3)
+        self.assertEqual(Decimal(str(rd['per_installment_amount'])), Decimal('8583.00'))
+        self.assertEqual(Decimal(str(rd['total_amount_after_installment'])), Decimal('25749.00'))
+        self.assertEqual(
+            [Decimal(str(i['amount'])) for i in rd['items']],
+            [Decimal('8583.00'), Decimal('8583.00'), Decimal('8583.00')],
+        )
+
+        # 2) Token overflow carryover case: (24,000 / 6) + 240 = 4,240 each; token = 5,000
+        fs_over = FeeStructure.objects.create(
+            name='Overflow 6M',
+            course=self.course,
+            level=self.level,
+            total_amount=Decimal('24000.00'),
+            token_amount=Decimal('5000.00'),
+            installment_months=[6],
+            installment_charge_percent=Decimal('1.00'),
+        )
+        sf_over = StudentFee.objects.create(
+            student=self.student,
+            fee_structure=fs_over,
+            total_amount=Decimal('24000.00'),
+        )
+        Payment.objects.create(
+            student=self.student,
+            student_fee=sf_over,
+            amount=Decimal('5000.00'),
+            payment_mode='online',
+            transaction_ref='TOKEN-OVER-5000',
+            status='verified',
+            payment_date=date(2026, 12, 1),
+        )
+        res_over = self.client.post(
+            '/api/v1/installments/create/',
+            data=json.dumps({'student_fee_id': str(sf_over.id), 'installment_months': 6}),
+            content_type='application/json',
+        )
+        self.assertEqual(res_over.status_code, 201, res_over.json())
+        od = res_over.json()['data']
+        self.assertEqual(Decimal(str(od['per_installment_amount'])), Decimal('4240.00'))
+        self.assertEqual(Decimal(str(od['token_deducted'])), Decimal('5000.00'))
+        self.assertEqual(Decimal(str(od['total_amount_after_installment'])), Decimal('25440.00'))
+
+        items = od['items']
+        self.assertEqual(len(items), 6)
+        # 1st installment fully covered by token
+        self.assertEqual(Decimal(str(items[0]['amount'])), Decimal('0.00'))
+        self.assertEqual(Decimal(str(items[0]['token_deducted'])), Decimal('4240.00'))
+        self.assertTrue(items[0]['is_paid'])
+        # 2nd installment gets the remaining 760 deducted -> 4240 - 760 = 3480
+        self.assertEqual(Decimal(str(items[1]['amount'])), Decimal('3480.00'))
+        self.assertEqual(Decimal(str(items[1]['token_deducted'])), Decimal('760.00'))
+        self.assertFalse(items[1]['is_paid'])
+        # 3rd-6th installments untouched
+        for idx in range(2, 6):
+            self.assertEqual(Decimal(str(items[idx]['amount'])), Decimal('4240.00'))
+            self.assertEqual(Decimal(str(items[idx]['token_deducted'])), Decimal('0.00'))
+            self.assertFalse(items[idx]['is_paid'])
+
+        # Approve and verify totals reconcile cleanly
+        app_over = self.sa_client.post(
+            f"/api/v1/installments/{od['id']}/approve/",
+            data=json.dumps({'status': 'approved'}),
+            content_type='application/json',
+        )
+        self.assertEqual(app_over.status_code, 200)
+        sf_over.refresh_from_db()
+        self.assertEqual(sf_over.total_fees_after_installment, Decimal('25440.00'))
+        self.assertEqual(sf_over.total_amount, Decimal('25440.00'))
+        self.assertEqual(sf_over.amount_due, Decimal('20440.00'))  # 3480 + 4*4240
+
+    def test_create_installment_plan_omitted_items_without_fee_structure_months_rejected(self):
         fs = FeeStructure.objects.create(
             name='Exec No Installments',
             course=self.course,
@@ -3068,7 +3274,7 @@ class FeeStructureInstallmentLinkTest(TestCase):
             content_type='application/json',
         )
         self.assertEqual(response.status_code, 400)
-        self.assertIn('does not have installment amounts configured', response.json()['message'])
+        self.assertIn('does not have installment months configured', response.json()['message'])
 
     def test_student_fee_api_does_not_auto_assign_installments_from_fee_structure(self):
         fs = FeeStructure.objects.create(
@@ -3076,8 +3282,7 @@ class FeeStructureInstallmentLinkTest(TestCase):
             course=self.course,
             level=self.level,
             total_amount=Decimal('25000.00'),
-            installment_1_amount=Decimal('15000.00'),
-            installment_2_amount=Decimal('12000.00'),
+            installment_months=[2, 4],
         )
         response = self.client.post(
             '/api/v1/student-fees/',
@@ -3098,8 +3303,7 @@ class FeeStructureInstallmentLinkTest(TestCase):
             course=self.course,
             level=self.level,
             total_amount=Decimal('30000.00'),
-            installment_1_amount=Decimal('16000.00'),
-            installment_2_amount=Decimal('16000.00'),
+            installment_months=[2],
         )
         sf = StudentFee.objects.create(
             student=self.student,
@@ -3128,6 +3332,7 @@ class FeeStructureInstallmentLinkTest(TestCase):
             content_type='application/json',
         )
         self.assertEqual(ok_res.status_code, 201)
+        self.assertEqual(ok_res.json()['data']['status'], 'pending_approval')
         self.assertEqual(len(ok_res.json()['data']['items']), 2)
 
     def test_enrollment_create_student_fee_does_not_auto_assign_installment_plan(self):
@@ -3138,9 +3343,7 @@ class FeeStructureInstallmentLinkTest(TestCase):
             course=self.course,
             level=self.level,
             total_amount=Decimal('30000.00'),
-            installment_1_amount=Decimal('12000.00'),
-            installment_2_amount=Decimal('10000.00'),
-            installment_3_amount=Decimal('10000.00'),
+            installment_months=[2, 4, 6],
         )
         self.admission.fee_structure = fs
         self.admission.save(update_fields=['fee_structure'])
@@ -3149,7 +3352,7 @@ class FeeStructureInstallmentLinkTest(TestCase):
         plan = sf.installment_plans.first()
         self.assertIsNotNone(plan)
         items = list(plan.items.order_by('due_date'))
-        # Must remain single default lumpsum item — NOT auto-assigned 3 installments
+        # Must remain single default lumpsum item — NOT auto-assigned multi-month installments
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0].amount, Decimal('30000.00'))
 
@@ -3167,17 +3370,15 @@ class FeeStructureInstallmentLinkTest(TestCase):
             level=self.level,
             total_amount=Decimal('30000.00'),
             token_amount=Decimal('9000.00'),
-            installment_1_amount=Decimal('10000.00'),
-            installment_2_amount=Decimal('9000.00'),
-            installment_3_amount=Decimal('8000.00'),
-            installment_4_amount=Decimal('7000.00'),
+            installment_months=[4],
+            installment_charge_percent=Decimal('1.00'),
         )
         sf = StudentFee.objects.create(
             student=self.student,
             fee_structure=fs,
             total_amount=Decimal('30000.00'),
         )
-        plan, items = create_installment_plan_from_fee_structure(sf, created_by=self.admin)
+        plan, items = create_installment_plan_from_fee_structure(sf, installment_months=4, created_by=self.admin)
         self.assertEqual(len(items), 4)
 
         # Even if admission had a token payment matching installment 2's amount,
@@ -3227,7 +3428,8 @@ class FeeStructureInstallmentLinkTest(TestCase):
                 'transaction_date': '04 Dec, 2026',
             })
             self.assertIn(exp_label, html)
-            self.assertIn(f'Installment ({exp_ord})', html)
+            self.assertNotIn(f'Installment ({exp_ord})', html)
+            self.assertIn('] Installment</span>', html)
 
             # Verify ReportLab PDF generates cleanly with installment chronology
             rl_buf = _reportlab_receipt_pdf({
@@ -3404,9 +3606,8 @@ class MyFeesInstallmentPortalTest(TestCase):
             level=self.level,
             total_amount=Decimal('30000.00'),
             token_amount=Decimal('5000.00'),
-            installment_1_amount=Decimal('10000.00'),
-            installment_2_amount=Decimal('10000.00'),
-            installment_3_amount=Decimal('10000.00'),
+            installment_months=[3],
+            installment_charge_percent=Decimal('1.00'),
         )
         self.admission = Admission.objects.create(
             first_name='Portal',
@@ -3509,18 +3710,34 @@ class MyFeesInstallmentPortalTest(TestCase):
         self.assertEqual(before_data['installments'], [])
         self.assertIsNone(before_data['installment_payment_options'])
 
-        # Accountant creates installment plan from FeeStructure amounts
+        # Accountant creates installment plan from FeeStructure months -> pending Super Admin approval
         create_res = self.acc_client.post(
             '/api/v1/installments/create/',
             data=json.dumps({
                 'student_fee_id': str(self.student_fee.id),
+                'installment_months': 3,
                 'start_date': '2026-12-16',
             }),
             content_type='application/json',
         )
         self.assertEqual(create_res.status_code, 201)
+        plan_id = create_res.json()['data']['id']
+        self.assertEqual(create_res.json()['data']['status'], 'pending_approval')
 
-        # Student fetches my-fees -> sees the 3-item installment plan and payment options
+        # While pending Super Admin approval, student portal must NOT enable installments yet
+        pending_res = self.stu_client.get('/api/v1/fees/my-fees/')
+        self.assertEqual(pending_res.status_code, 200)
+        self.assertFalse(pending_res.json()['data']['installments_enabled'])
+
+        # Super Admin approves the installment plan
+        approve_res = self.sa_client.post(
+            f'/api/v1/installments/{plan_id}/approve/',
+            data=json.dumps({'status': 'approved'}),
+            content_type='application/json',
+        )
+        self.assertEqual(approve_res.status_code, 200, approve_res.json())
+
+        # Student fetches my-fees -> sees the 3-item installment plan (10,300 each with 1% of total_amount per installment) and payment options
         after_res = self.stu_client.get('/api/v1/fees/my-fees/')
         self.assertEqual(after_res.status_code, 200)
         after_data = after_res.json()['data']
@@ -3529,10 +3746,12 @@ class MyFeesInstallmentPortalTest(TestCase):
 
         plan_payload = after_data['installments'][0]
         self.assertEqual(plan_payload['status'], 'approved')
+        self.assertEqual(plan_payload['installment_months'], 3)
+        self.assertEqual(plan_payload['total_amount_after_installment'], 30900.0)
         self.assertEqual(plan_payload['total_installments_count'], 3)
         self.assertEqual(plan_payload['paid_installments_count'], 0)
         self.assertEqual(plan_payload['items'][0]['label'], '1st Installment')
-        self.assertEqual(plan_payload['items'][0]['amount'], 10000.0)
+        self.assertEqual(plan_payload['items'][0]['amount'], 10300.0)
         self.assertTrue(plan_payload['items'][0]['can_pay'])
         self.assertEqual(plan_payload['items'][0]['payment_choices'], ['online', 'cash', 'cheque'])
         self.assertIsNotNone(after_data['installment_payment_options'])
@@ -3546,8 +3765,15 @@ class MyFeesInstallmentPortalTest(TestCase):
             '/api/v1/installments/create/',
             data=json.dumps({
                 'student_fee_id': str(self.student_fee.id),
+                'installment_months': 3,
                 'start_date': '2026-12-16',
             }),
+            content_type='application/json',
+        )
+        plan_id = create_res.json()['data']['id']
+        self.sa_client.post(
+            f'/api/v1/installments/{plan_id}/approve/',
+            data=json.dumps({'status': 'approved'}),
             content_type='application/json',
         )
         items = create_res.json()['data']['items']
@@ -3569,7 +3795,7 @@ class MyFeesInstallmentPortalTest(TestCase):
         cash_data = cash_res.json()['data']
         self.assertEqual(cash_data['installment_item_id'], item1_id)
         self.assertEqual(cash_data['installment_label'], '1st Installment')
-        self.assertEqual(cash_data['amount'], 10000.0)
+        self.assertEqual(cash_data['amount'], 10300.0)
         self.assertEqual(cash_data['payment_mode'], 'cash')
         self.assertEqual(cash_data['status'], 'approval_pending')
 
@@ -3593,7 +3819,7 @@ class MyFeesInstallmentPortalTest(TestCase):
         mid_item1 = mid_res.json()['data']['installments'][0]['items'][0]
         self.assertEqual(mid_item1['payment_status'], 'approval_pending')
         self.assertFalse(mid_item1['can_pay'])
-        self.assertEqual(mid_item1['pending_payment_amount'], 10000.0)
+        self.assertEqual(mid_item1['pending_payment_amount'], 10300.0)
 
         # Super admin approves cash payment (received -> approved) -> marks 1st installment paid
         rec_res = self.acc_client.post(
@@ -3666,8 +3892,15 @@ class MyFeesInstallmentPortalTest(TestCase):
             '/api/v1/installments/create/',
             data=json.dumps({
                 'student_fee_id': str(self.student_fee.id),
+                'installment_months': 3,
                 'start_date': '2026-12-16',
             }),
+            content_type='application/json',
+        )
+        plan_id = create_res.json()['data']['id']
+        self.sa_client.post(
+            f'/api/v1/installments/{plan_id}/approve/',
+            data=json.dumps({'status': 'approved'}),
             content_type='application/json',
         )
         items = create_res.json()['data']['items']
@@ -3685,14 +3918,14 @@ class MyFeesInstallmentPortalTest(TestCase):
         self.assertEqual(online_res.status_code, 200, online_res.json())
         body = online_res.json()
         self.assertEqual(body['payment_type'], 'installment')
-        self.assertEqual(body['data']['amount'], 10000.0)
+        self.assertEqual(body['data']['amount'], 10300.0)
         self.assertEqual(body['data']['installment_item_id'], item1_id)
         self.assertEqual(body['data']['payment_link_url'], 'https://rzp.io/i/inst001')
 
-        # Verify Razorpay link was created for the installment amount (10000) with installment_item_id in notes
+        # Verify Razorpay link was created for the installment amount (10300) with installment_item_id in notes
         mock_create_link.assert_called_once()
         call_kwargs = mock_create_link.call_args.kwargs
-        self.assertEqual(call_kwargs['amount'], 10000.0)
+        self.assertEqual(call_kwargs['amount'], 10300.0)
         self.assertEqual(call_kwargs['notes']['installment_item_id'], item1_id)
         self.assertEqual(call_kwargs['notes']['payment_type'], 'installment')
 
@@ -3707,6 +3940,153 @@ class MyFeesInstallmentPortalTest(TestCase):
             content_type='application/json',
         )
         self.assertEqual(dup_link_res.status_code, 409)
+
+    @patch('fees.razorpay_service.is_razorpay_enabled', return_value=True)
+    @patch('fees.razorpay_service.fetch_payment_link')
+    @patch('fees.razorpay_service.create_payment_link')
+    def test_my_fees_installment_online_auto_syncs_and_appears_in_payments_api(
+        self, mock_create_link, mock_fetch_link, _mock_enabled
+    ):
+        """
+        Regression test for 1st installment paid online via Razorpay from Student Portal:
+        1. Student generates Razorpay link for 1st installment (reference_id = SF_<ts>_<hex16>).
+        2. Even if webhook was missed (or payment.captured fired without reference_id),
+           GET /api/v1/fees/my-fees/ or GET /api/v1/payments/<admission_id>/ auto-syncs the paid
+           link, creates the verified Payment row, and marks Installment 1 as is_paid=True.
+        """
+        # Create and Super-Admin-approve 4-month plan (with 10,000 token already paid -> 1st = 3,000, 2nd-4th = 13,000)
+        self.fee_structure.total_amount = Decimal('50000.00')
+        self.fee_structure.token_amount = Decimal('10000.00')
+        self.fee_structure.installment_months = [4]
+        self.fee_structure.installment_charge_percent = Decimal('1.00')
+        self.fee_structure.save()
+
+        self.student_fee.total_amount = Decimal('50000.00')
+        self.student_fee.save(update_fields=['total_amount'])
+        Payment.objects.create(
+            student=self.student,
+            admission=self.admission,
+            student_fee=self.student_fee,
+            amount=Decimal('10000.00'),
+            payment_mode='online',
+            transaction_ref='pay_TOKEN_10000',
+            status='verified',
+            payment_date=date(2026, 12, 22),
+        )
+
+        create_res = self.acc_client.post(
+            '/api/v1/installments/create/',
+            data=json.dumps({
+                'student_fee_id': str(self.student_fee.id),
+                'installment_months': 4,
+                'start_date': '2026-12-22',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(create_res.status_code, 201, create_res.json())
+        plan_id = create_res.json()['data']['id']
+        items = create_res.json()['data']['items']
+        item1_id = items[0]['id']
+        item2_id = items[1]['id']
+        self.assertEqual(Decimal(str(items[0]['amount'])), Decimal('3000.00'))
+
+        self.sa_client.post(
+            f'/api/v1/installments/{plan_id}/approve/',
+            data=json.dumps({'status': 'approved'}),
+            content_type='application/json',
+        )
+
+        # Student generates Razorpay link for 1st installment
+        mock_create_link.return_value = {
+            'success': True,
+            'data': {
+                'id': 'plink_inst1_3000',
+                'short_url': 'https://rzp.io/i/inst3000',
+                'status': 'created',
+            },
+        }
+        gen_res = self.stu_client.post(
+            '/api/v1/fees/my-fees/',
+            data=json.dumps({
+                'payment_type': 'installment',
+                'installment_item_id': item1_id,
+                'payment_choice': 'online',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(gen_res.status_code, 200, gen_res.json())
+        captured_ref_id = mock_create_link.call_args.kwargs['reference_id']
+        captured_notes = mock_create_link.call_args.kwargs['notes']
+
+        # Case A: Razorpay link is now PAID (missed webhook) -> GET /api/v1/fees/my-fees/ auto-syncs it
+        mock_fetch_link.return_value = {
+            'success': True,
+            'data': {
+                'id': 'plink_inst1_3000',
+                'reference_id': captured_ref_id,
+                'amount': 3000.0,
+                'amount_paid': 3000.0,
+                'status': 'paid',
+                'notes': captured_notes,
+                'payments': [{'payment_id': 'pay_INST1_3000', 'amount': 300000}],
+            },
+        }
+        my_fees_res = self.stu_client.get('/api/v1/fees/my-fees/')
+        self.assertEqual(my_fees_res.status_code, 200)
+        item1_after = InstallmentItem.objects.get(id=item1_id)
+        self.assertTrue(item1_after.is_paid)
+        pay1 = Payment.objects.filter(transaction_ref='pay_INST1_3000').first()
+        self.assertIsNotNone(pay1)
+        self.assertEqual(pay1.status, 'verified')
+        self.assertEqual(str(pay1.installment_item_id), item1_id)
+        self.assertEqual(pay1.admission_id, self.admission.id)
+
+        # Verify Payments API (/api/v1/payments/<admission_id>/) includes the online installment payment
+        # AND shows the installment label (NOT 'Token Payment') for installment payments
+        pmt_detail = self.sa_client.get(f'/api/v1/payments/{self.admission.id}/')
+        self.assertEqual(pmt_detail.status_code, 200, pmt_detail.json())
+        payments_by_ref = {p['transaction_ref']: p for p in pmt_detail.json()['data']['payments']}
+        self.assertIn('pay_INST1_3000', payments_by_ref)
+        self.assertEqual(payments_by_ref['pay_TOKEN_10000']['payment_type'], 'token')
+        self.assertEqual(payments_by_ref['pay_TOKEN_10000']['payment_type_display'], 'Token Payment')
+        self.assertEqual(payments_by_ref['pay_INST1_3000']['payment_type'], 'installment')
+        self.assertEqual(payments_by_ref['pay_INST1_3000']['payment_type_display'], '1st Installment (1 of 4)')
+        self.assertEqual(payments_by_ref['pay_INST1_3000']['payment_label'], '1st Installment (1 of 4)')
+
+        # Case B: payment.captured webhook (NO payment_link entity, NO reference_id, only payment.notes)
+        from fees.razorpay_service import process_payment_link_paid_event
+        captured_webhook_payload = {
+            'event': 'payment.captured',
+            'payload': {
+                'payment': {
+                    'entity': {
+                        'id': 'pay_INST2_13000',
+                        'amount': 1300000,
+                        'status': 'captured',
+                        'notes': {
+                            'student_fee_id': str(self.student_fee.id),
+                            'student_id': str(self.student.id),
+                            'payment_type': 'installment',
+                            'installment_item_id': item2_id,
+                        },
+                    }
+                }
+            },
+        }
+        wh_res = process_payment_link_paid_event(captured_webhook_payload, async_dispatch=False)
+        self.assertTrue(wh_res.get('success'), wh_res)
+        self.assertEqual(wh_res.get('processed'), 'SF')
+        item2_after = InstallmentItem.objects.get(id=item2_id)
+        self.assertTrue(item2_after.is_paid)
+        pay2 = Payment.objects.filter(transaction_ref='pay_INST2_13000').first()
+        self.assertIsNotNone(pay2)
+        self.assertEqual(pay2.status, 'verified')
+        self.assertEqual(str(pay2.installment_item_id), item2_id)
+
+        pmt_detail2 = self.sa_client.get(f'/api/v1/payments/{self.admission.id}/')
+        payments_by_ref2 = {p['transaction_ref']: p for p in pmt_detail2.json()['data']['payments']}
+        self.assertEqual(payments_by_ref2['pay_INST2_13000']['payment_type'], 'installment')
+        self.assertEqual(payments_by_ref2['pay_INST2_13000']['payment_type_display'], '2nd Installment (2 of 4)')
 
 
 class AdmissionReceiptWhatsAppPaymentTypeTests(TestCase):
@@ -3880,6 +4260,171 @@ class AdmissionReceiptWhatsAppPaymentTypeTests(TestCase):
         self.assertEqual(params[5], 'pay_UAjSKyQNNuKG07')
         self.assertEqual(params[6], adm.admission_code or f'IIPS-{adm.id:06d}')
         self.assertIn('Payment Mode  : Razorpay (Online)\nPayment Type  : Token Payment\n', kwargs['fallback_body'])
+
+
+class PaymentRejectedNotificationTests(TestCase):
+    """Verify cash/cheque payment rejection WhatsApp + email messages for Admission Form vs Student Portal."""
+
+    def setUp(self):
+        from rest_framework.test import APIClient
+        self.admin = User.objects.create_user(
+            username='sa_reject_wa',
+            email='sa_reject_wa@example.com',
+            password='pass',
+            role='super_admin',
+            is_superuser=True,
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.admin)
+
+    def _make_admission(self, *, status='approval_pending', suffix='1'):
+        return Admission.objects.create(
+            first_name='Saumil',
+            surname='Patel',
+            father_name='Father',
+            mother_name='Mother',
+            dob=date(2002, 5, 10),
+            email=f'saumil_{suffix}@example.com',
+            phone_student='9876543210',
+            phone_father='9876543211',
+            street='123 Main St',
+            city='Ahmedabad',
+            state='Gujarat',
+            pincode='380001',
+            country='India',
+            course='cs_executive',
+            group_module='all',
+            batch_attempt='june',
+            attempt_year=2027,
+            location='Ahmedabad',
+            qualification='12TH',
+            reference='self',
+            consent=True,
+            tenth_medium='CBSE',
+            tenth_school='School',
+            tenth_percentage=Decimal('85.00'),
+            tenth_percentile=Decimal('90.00'),
+            twelfth_medium='CBSE',
+            twelfth_school='School',
+            twelfth_percentage=Decimal('84.00'),
+            twelfth_percentile=Decimal('88.00'),
+            payment_type='token',
+            payment_choice='cash',
+            payment_amount=Decimal('10000.00'),
+            status=status,
+        )
+
+    def test_admission_form_cash_and_cheque_rejection_sends_admission_form_link(self):
+        for idx, mode in enumerate(('cash', 'cheque'), start=1):
+            with self.subTest(payment_mode=mode):
+                adm = self._make_admission(status='approval_pending', suffix=f'adm_{mode}_{idx}')
+                payment = Payment.objects.create(
+                    admission=adm,
+                    amount=Decimal('10000.00'),
+                    payment_mode=mode,
+                    transaction_ref=f'REF-{mode.upper()}-{idx}',
+                    status='approval_pending',
+                    payment_date=date(2026, 12, 22),
+                    note=f'Payment submitted for admission #{adm.id}.',
+                )
+                with patch('chat.notifications.send_whatsapp_with_fallback') as mock_wa, \
+                     patch('core.sender.send_email') as mock_email:
+                    res = self.client.post(
+                        f'/api/v1/payments/{payment.id}/verify/',
+                        data={'status': 'rejected', 'note': 'Invalid proof'},
+                        format='json',
+                    )
+                self.assertEqual(res.status_code, 200, res.json())
+                self.assertGreaterEqual(mock_wa.call_count, 1)
+                wa_kwargs = mock_wa.call_args.kwargs
+                adm_code = adm.admission_code or f'IIPS-{adm.id:06d}'
+
+                self.assertEqual(wa_kwargs['template_name'], 'admission_payment_rejected')
+                body_comp = next(c for c in wa_kwargs['components'] if c['type'] == 'body')
+                btn_comp = next(c for c in wa_kwargs['components'] if c['type'] == 'button')
+                body_params = [p['text'] for p in body_comp['parameters']]
+                self.assertEqual(body_params, ['Saumil', '10,000.00', 'Invalid proof', str(adm_code)])
+                self.assertEqual(btn_comp['sub_type'], 'url')
+                self.assertEqual(btn_comp['parameters'][0]['text'], str(adm_code))
+                self.assertIn(f'/insight/student/admission-form?id={adm_code}', wa_kwargs['fallback_body'])
+                self.assertIn('upload payment proof again or generate a new payment link', wa_kwargs['fallback_body'])
+
+                self.assertGreaterEqual(mock_email.call_count, 1)
+                email_ctx = mock_email.call_args.kwargs['template_context']
+                self.assertTrue(email_ctx['is_admission_form_payment'])
+                self.assertIn(f'/insight/student/admission-form?id={adm_code}', email_ctx['admission_form_link'])
+
+    def test_student_portal_cash_and_cheque_rejection_sends_portal_instruction(self):
+        from students.models import Student
+
+        adm = self._make_admission(status='enrolled', suffix='portal_1')
+        stu_user = User.objects.create_user(
+            username='saumil_portal_stu',
+            email='saumil_portal@example.com',
+            password='pass',
+            role='student',
+        )
+        student = Student.objects.create(
+            admission=adm,
+            user=stu_user,
+            first_name='Saumil',
+            surname='Patel',
+            father_name='Father',
+            mother_name='Mother',
+            dob=date(2002, 5, 10),
+            email='saumil_portal@example.com',
+            phone_student='9876543210',
+            phone_father='9876543211',
+            street='123 Main St',
+            city='Ahmedabad',
+            state='Gujarat',
+            pincode='380001',
+            course='cs_executive',
+            group_module='all',
+            batch_attempt='june',
+            qualification='12th',
+            location='Ahmedabad',
+        )
+        course = Course.objects.create(name='CS Reject Test')
+        fs = FeeStructure.objects.create(name='FS Reject Test', course=course, total_amount=Decimal('40000.00'))
+        sf = StudentFee.objects.create(student=student, fee_structure=fs, total_amount=Decimal('40000.00'))
+
+        for mode, fee_type in [('cash', 'institute'), ('cheque', 'institute'), ('cash', 'icsi')]:
+            with self.subTest(payment_mode=mode, fee_type=fee_type):
+                payment = Payment.objects.create(
+                    student=student,
+                    admission=adm,
+                    student_fee=sf,
+                    fee_type=fee_type,
+                    amount=Decimal('10000.00'),
+                    payment_mode=mode,
+                    transaction_ref=f'PORTAL-{mode.upper()}-{fee_type}',
+                    status='approval_pending',
+                    payment_date=date(2026, 12, 22),
+                    note='Remaining fee payment submitted by student.',
+                )
+                with patch('chat.notifications.send_whatsapp_with_fallback') as mock_wa, \
+                     patch('core.sender.send_email') as mock_email:
+                    res = self.client.post(
+                        f'/api/v1/payments/{payment.id}/verify/',
+                        data={'status': 'rejected', 'note': 'Unclear slip'},
+                        format='json',
+                    )
+                self.assertEqual(res.status_code, 200, res.json())
+                self.assertGreaterEqual(mock_wa.call_count, 1)
+                wa_kwargs = mock_wa.call_args.kwargs
+
+                self.assertEqual(wa_kwargs['template_name'], 'payment_rejected_')
+                self.assertEqual(len(wa_kwargs['components']), 1)
+                body_params = [p['text'] for p in wa_kwargs['components'][0]['parameters']]
+                self.assertEqual(body_params, ['Saumil', '10,000.00', 'Unclear slip'])
+                self.assertIn('log in to your student portal to upload payment proof again or generate a new payment link', wa_kwargs['fallback_body'])
+                self.assertNotIn('/insight/student/admission-form', wa_kwargs['fallback_body'])
+
+                self.assertGreaterEqual(mock_email.call_count, 1)
+                email_ctx = mock_email.call_args.kwargs['template_context']
+                self.assertFalse(email_ctx['is_admission_form_payment'])
+                self.assertIsNone(email_ctx['admission_form_link'])
 
 
 

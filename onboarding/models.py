@@ -546,14 +546,6 @@ class Admission(models.Model):
                 pass
 
         fs = self.fee_structure
-        if not fs:
-            try:
-                from onboarding.views import _assign_fee_structure
-                _assign_fee_structure(self)
-                fs = self.fee_structure
-            except Exception:
-                pass
-
         if fs:
             from onboarding.views import _get_module_fee
             fee = _get_module_fee(
@@ -968,6 +960,10 @@ class Admission(models.Model):
                 item['terms_note'] = self.token_payment_terms_note
                 item['fee_terms_note'] = self.token_payment_terms_note
 
+                is_terminal_history_entry = (
+                    item.get('status') in ('cancelled', 'expired', 'paid', 'verified', 'approved', 'bounced', 'rejected')
+                    or item.get('event') in ('payment_approved', 'payment_verified', 'payment_received', 'payment_bounced', 'payment_rejected')
+                )
                 expected_amount = Decimal(str(self.payment_amount or 0))
                 if expected_amount <= 0 or (p_type == 'token' and total_fee > 0 and expected_amount >= Decimal(str(total_fee)) and token_amt > 0):
                     if p_type == 'token' and token_amt > 0:
@@ -978,7 +974,13 @@ class Admission(models.Model):
                     for amount_key in ('amount', 'amount_to_pay'):
                         try:
                             curr_val = Decimal(str(item.get(amount_key) or 0))
-                            if curr_val <= 0 or (p_type == 'token' and total_fee > 0 and curr_val >= Decimal(str(total_fee)) and token_amt > 0):
+                            if curr_val <= 0 or (
+                                not is_terminal_history_entry
+                                and p_type == 'token'
+                                and total_fee > 0
+                                and curr_val >= Decimal(str(total_fee))
+                                and token_amt > 0
+                            ):
                                 item[amount_key] = float(expected_amount)
                         except (TypeError, ValueError):
                             item[amount_key] = float(expected_amount)

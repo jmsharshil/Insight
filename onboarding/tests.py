@@ -2092,3 +2092,160 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
         self.assertEqual(admission.status, 'enrolled')
         payment.refresh_from_db()
         self.assertEqual(payment.status, 'verified')
+
+    def test_incomplete_inquiry_admission_load_and_personal_info_save_does_not_create_razorpay_link(self):
+        """
+        Regression test: loading an incomplete admission created from an inquiry form
+        and saving personal info (even with pre-filled course/batch_attempt/group_module
+        or via POST) before choosing payment_type/payment_choice must NOT silently
+        assign a fee_structure or generate a Razorpay link.
+        """
+        from onboarding.views import AdmissionDetailView, AdmissionPaymentSetupView, _setup_payment_bank_and_notify
+
+        cseet_course = Course.objects.create(name='CSEET', code='CSEET-INQ')
+        cseet_level = CourseLevel.objects.create(course=cseet_course, name='CSEET')
+        inferred_fs = FeeStructure.objects.create(
+            name='CSEET Default 60k',
+            course=cseet_course,
+            level=cseet_level,
+            attempt='june',
+            year=timezone.now().year,
+            institute_fees_all_modules=60000,
+            total_amount=60000,
+            token_amount=15000,
+            is_active=True,
+        )
+
+        # Mimic an Admission auto-created from an inquiry form
+        admission = _make_admission(
+            email='inquiry_incomplete@example.com',
+            phone_student='9876543295',
+            course='cseet',
+            group_module='full',
+            batch_attempt='june',
+            fee_structure=None,
+            payment_type=None,
+            payment_choice=None,
+            payment_amount=None,
+            status='form_pending',
+        )
+
+        factory = APIRequestFactory()
+        detail_view = AdmissionDetailView.as_view()
+        setup_view = AdmissionPaymentSetupView.as_view()
+
+        # 1. GET incomplete admission must NOT auto-assign fee_structure in DB
+        get_res = detail_view(factory.get(f'/api/admissions/{admission.admission_code}/'), admission_id=admission.admission_code)
+        self.assertEqual(get_res.status_code, 200)
+        admission.refresh_from_db()
+        self.assertIsNone(admission.fee_structure_id)
+        self.assertEqual(admission.status, 'form_pending')
+
+        # 2. Saving personal info via PATCH (including pre-filled inquiry fields) must NOT create a link
+        with (
+            patch('fees.utils.select_bank_accounts_for_payment', return_value=[self.bank]),
+            patch('fees.razorpay_service.create_payment_link') as mock_create_link,
+            patch('chat.notifications.send_whatsapp_with_fallback') as mock_wa,
+        ):
+            patch_res = detail_view(
+                factory.patch(
+                    f'/api/admissions/{admission.admission_code}/',
+                    {
+                        'first_name': 'Tulsi',
+                        'surname': 'Kerai',
+                        'course': 'cseet',
+                        'batch_attempt': 'june',
+                        'group_module': 'full',
+                    },
+                    format='json',
+                ),
+                admission_id=admission.admission_code,
+            )
+            self.assertEqual(patch_res.status_code, 200)
+            mock_create_link.assert_not_called()
+            mock_wa.assert_not_called()
+
+            # 3. Saving personal info via POST without payment_type/payment_choice also must NOT create a link
+            post_res = detail_view(
+                factory.post(
+                    f'/api/admissions/{admission.admission_code}/',
+                    {'first_name': 'Tulsi', 'surname': 'Kerai'},
+                    format='json',
+                ),
+                admission_id=admission.admission_code,
+            )
+            self.assertEqual(post_res.status_code, 200)
+            mock_create_link.assert_not_called()
+            mock_wa.assert_not_called()
+
+            # 4. Direct call to _setup_payment_bank_and_notify with payment_type=None is a no-op
+            _setup_payment_bank_and_notify(admission)
+            mock_create_link.assert_not_called()
+
+        admission.refresh_from_db()
+        self.assertIsNone(admission.fee_structure_id)
+        self.assertIsNone(admission.razorpay_payment_link)
+        self.assertEqual(admission.status, 'form_pending')
+
+        # 5. Explicitly generating token payment link via /setup/ creates ONLY the ₹15,000 token link
+        with (
+            patch('fees.utils.select_bank_accounts_for_payment', return_value=[self.bank]),
+            patch(
+                'fees.razorpay_service.create_payment_link',
+                return_value={'success': True, 'data': {'short_url': 'https://rzp.io/rzp/token15k', 'id': 'plink_token15k'}},
+            ) as mock_create_link,
+            patch('chat.notifications.send_whatsapp_with_fallback') as mock_wa,
+        ):
+            setup_res = setup_view(
+                factory.post(
+                    f'/api/admissions/{admission.admission_code}/setup/',
+                    {
+                        'fee_structure': str(inferred_fs.id),
+                        'payment_type': 'token',
+                        'payment_choice': 'online',
+                    },
+                    format='json',
+                ),
+                admission_id=admission.admission_code,
+            )
+            self.assertEqual(setup_res.status_code, 200)
+            mock_create_link.assert_called_once()
+            self.assertEqual(mock_create_link.call_args.kwargs['amount'], Decimal('15000'))
+            mock_wa.assert_called_once()
+
+    def test_cancelled_full_payment_link_keeps_original_amount_in_history_after_token_switch(self):
+        admission = _make_admission(
+            email='cancelled_history_amt@example.com',
+            phone_student='9876543296',
+            fee_structure=self.fee_structure,
+            payment_type='token',
+            payment_choice='online',
+            payment_amount=Decimal('5000'),
+            status='payment_pending',
+            razorpay_payment_link='https://rzp.io/rzp/new5k',
+            razorpay_payment_link_id='plink_new5k',
+            payment_history=[
+                {
+                    'event': 'payment_link_created',
+                    'payment_choice': 'online',
+                    'amount': 40000.0,
+                    'razorpay_payment_link': 'https://rzp.io/rzp/old40k',
+                    'razorpay_payment_link_id': 'plink_old40k',
+                    'status': 'cancelled',
+                },
+                {
+                    'event': 'payment_link_created',
+                    'payment_choice': 'online',
+                    'amount': 5000.0,
+                    'razorpay_payment_link': 'https://rzp.io/rzp/new5k',
+                    'razorpay_payment_link_id': 'plink_new5k',
+                    'status': 'payment_pending',
+                },
+            ],
+        )
+
+        history = admission.get_payment_history_list()
+        old_entry = next(e for e in history if e.get('razorpay_payment_link_id') == 'plink_old40k')
+        new_entry = next(e for e in history if e.get('razorpay_payment_link_id') == 'plink_new5k')
+        self.assertEqual(old_entry['amount'], 40000.0)
+        self.assertEqual(new_entry['amount'], 5000.0)

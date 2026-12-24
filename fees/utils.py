@@ -6,7 +6,7 @@ from .models import (
     FeeTimingConfig,
     FINAL_APPROVED_PAYMENT_STATUSES, PENDING_PAYMENT_STATUSES,
 )
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 import logging
 import random
 from django.utils import timezone
@@ -83,43 +83,159 @@ def get_installment_plan_status(level_or_course, num_installments):
     return 'pending_approval' if num_installments > 4 else 'approved'
 
 
-def get_fee_structure_installment_items(fee_structure, base_date=None):
+def normalize_installment_months(value):
     """
-    Build installment schedule dicts from FeeStructure.installment_1_amount..installment_4_amount.
-
-    - Only non-null positive amounts (> 0) are included, in order (1st -> 4th).
-    - Due dates are spaced 30 days apart from `base_date` (default: today):
-      +30, +60, +90, +120 days.
-    - Returns an empty list if no installment amounts are configured.
+    Validate and normalize installment month options (e.g. [2, 4, 6], 2, or "2,4,6")
+    into a sorted, deduplicated list of positive integers.
+    Raises ValueError on invalid inputs.
     """
-    if not fee_structure:
+    if value is None or value == '' or value == []:
         return []
 
-    start_date = base_date or timezone.now().date()
-    fields = (
-        'installment_1_amount',
-        'installment_2_amount',
-        'installment_3_amount',
-        'installment_4_amount',
+    if isinstance(value, bool):
+        raise ValueError("Installment months must be positive integer(s), e.g. [2, 4, 6].")
+
+    if isinstance(value, int):
+        raw_items = [value]
+    elif isinstance(value, str):
+        raw_items = [part.strip() for part in value.split(',') if part.strip()]
+    elif isinstance(value, (list, tuple)):
+        raw_items = list(value)
+    else:
+        raise ValueError("Installment months must be a list of positive integers, e.g. [2, 4, 6].")
+
+    months = []
+    for item in raw_items:
+        if isinstance(item, bool):
+            raise ValueError("Installment months must contain only positive integers.")
+        try:
+            if isinstance(item, float) and not item.is_integer():
+                raise ValueError("Installment months must contain whole numbers.")
+            m = int(item)
+        except (TypeError, ValueError):
+            raise ValueError(f"Invalid installment month value: {item!r}. Must be a positive integer.")
+        if m < 1:
+            raise ValueError(f"Installment month must be at least 1 (got {m}).")
+        if m > 60:
+            raise ValueError(f"Installment month cannot exceed 60 (got {m}).")
+        if m not in months:
+            months.append(m)
+
+    return sorted(months)
+
+
+def get_student_fee_paid_token_amount(student_fee):
+    """
+    Return the net verified institute payment (admission token / prior paid amount)
+    already recorded for `student_fee`.
+    """
+    if not student_fee:
+        return Decimal('0.00')
+
+    paid_sum = Payment.objects.filter(
+        student_fee=student_fee,
+        fee_type='institute',
+        status__in=FINAL_APPROVED_PAYMENT_STATUSES,
+    ).aggregate(total=Sum('amount'))['total'] or Decimal('0.00')
+
+    refund_sum = Refund.objects.filter(
+        payment__student_fee=student_fee,
+        payment__fee_type='institute',
+        status='completed',
+    ).aggregate(total=Sum('amount'))['total'] or Decimal('0.00')
+
+    net_paid = max(Decimal('0.00'), Decimal(str(paid_sum)) - Decimal(str(refund_sum)))
+    if net_paid > Decimal('0.00'):
+        return net_paid.quantize(Decimal('0.01'))
+
+    fallback_paid = Decimal(str(getattr(student_fee, 'amount_paid', 0) or 0))
+    return max(Decimal('0.00'), fallback_paid).quantize(Decimal('0.01'))
+
+
+def calculate_month_based_installment_schedule(
+    student_fee,
+    installment_months,
+    base_date=None,
+    charge_percent=None,
+    token_paid=None,
+):
+    """
+    Calculate a month-based institute installment schedule for `student_fee`:
+      1. Divide net institute fee (`total_amount - discount`) by `installment_months`.
+      2. Add `charge_percent` (default FeeStructure.installment_charge_percent or 1.00%)
+         of `base_amount` (`total_amount - discount`) to EACH installment.
+      3. Round any decimal per-installment amount to the nearest whole rupee (ROUND_HALF_UP).
+      4. Compute `total_amount_after_installment = per_installment_amount * installment_months`.
+      5. Deduct `token_paid` from the 1st installment, automatically carrying over any excess
+         token amount into the 2nd (and subsequent) installments.
+      6. Space due dates every 30 days from `base_date` (+30, +60, ..., +30*N).
+    """
+    if not isinstance(installment_months, int) or isinstance(installment_months, bool) or installment_months < 1:
+        raise ValueError("installment_months must be a positive integer.")
+
+    fee_structure = getattr(student_fee, 'fee_structure', None)
+    if charge_percent is None:
+        raw_charge = getattr(fee_structure, 'installment_charge_percent', None)
+        charge_pct = Decimal(str(raw_charge)) if raw_charge is not None else Decimal('1.00')
+    else:
+        charge_pct = Decimal(str(charge_percent))
+    if charge_pct < Decimal('0'):
+        raise ValueError("charge_percent cannot be negative.")
+    charge_pct = charge_pct.quantize(Decimal('0.01'))
+
+    total_fee = Decimal(str(getattr(student_fee, 'total_amount', 0) or 0))
+    discount = Decimal(str(getattr(student_fee, 'discount', 0) or 0))
+    base_amount = max(Decimal('0.00'), total_fee - discount).quantize(Decimal('0.01'))
+
+    if token_paid is None:
+        paid_token = get_student_fee_paid_token_amount(student_fee)
+    else:
+        paid_token = max(Decimal('0.00'), Decimal(str(token_paid))).quantize(Decimal('0.01'))
+
+    months_dec = Decimal(installment_months)
+    raw_per_installment = base_amount / months_dec
+    per_installment_charge = base_amount * (charge_pct / Decimal('100'))
+    per_installment_amount = (
+        (raw_per_installment + per_installment_charge)
+        .quantize(Decimal('1'), rounding=ROUND_HALF_UP)
+        .quantize(Decimal('0.01'))
     )
+    total_amount_after_installment = (per_installment_amount * months_dec).quantize(Decimal('0.01'))
+
+    start_date = base_date or timezone.now().date()
+    remaining_token = min(paid_token, total_amount_after_installment)
+    total_token_deducted = Decimal('0.00')
     items = []
-    for field_name in fields:
-        raw_amount = getattr(fee_structure, field_name, None)
-        if raw_amount is None:
-            continue
-        amount = Decimal(str(raw_amount))
-        if amount <= Decimal('0'):
-            continue
-        idx = len(items) + 1
+
+    for idx in range(1, installment_months + 1):
+        deduct = min(per_installment_amount, remaining_token).quantize(Decimal('0.01'))
+        payable_amount = (per_installment_amount - deduct).quantize(Decimal('0.01'))
+        remaining_token = (remaining_token - deduct).quantize(Decimal('0.01'))
+        total_token_deducted = (total_token_deducted + deduct).quantize(Decimal('0.01'))
+
         items.append({
-            'amount': amount,
+            'installment_number': idx,
+            'original_amount': per_installment_amount,
+            'token_deducted': deduct,
+            'amount': payable_amount,
             'due_date': start_date + timedelta(days=30 * idx),
+            'is_paid': payable_amount == Decimal('0.00'),
         })
-    return items
+
+    return {
+        'installment_months': installment_months,
+        'charge_percentage': charge_pct,
+        'base_amount': base_amount,
+        'per_installment_amount': per_installment_amount,
+        'token_deducted': total_token_deducted.quantize(Decimal('0.01')),
+        'total_amount_after_installment': total_amount_after_installment,
+        'items': items,
+    }
 
 
 def create_installment_plan_from_fee_structure(
     student_fee,
+    installment_months=None,
     created_by=None,
     base_date=None,
     fallback_lumpsum=True,
@@ -127,28 +243,61 @@ def create_installment_plan_from_fee_structure(
 ):
     """
     Create an InstallmentPlan + InstallmentItems for `student_fee` using the linked
-    FeeStructure's installment_1_amount..installment_4_amount when configured.
+    FeeStructure's `installment_months` configuration (e.g. [2, 4, 6]) and
+    `installment_charge_percent` (default 1%).
 
-    - If the FeeStructure defines one or more positive installment amounts, creates
-      one InstallmentItem per configured installment (+30, +60, +90, +120 days).
-    - Otherwise, if `fallback_lumpsum=True`, creates a single lumpsum InstallmentItem
-      for `student_fee.total_amount`.
-    - Returns `(plan, created_items)` or `(None, [])` when nothing was created.
+    - Month-based institute installment plans ALWAYS start in `pending_approval`
+      so they must be approved by Super Admin.
+    - If no month option is configured and `fallback_lumpsum=True`, creates a single
+      lumpsum placeholder InstallmentItem for `student_fee.total_amount`.
     """
     fee_structure = getattr(student_fee, 'fee_structure', None)
-    items_data = get_fee_structure_installment_items(fee_structure, base_date=base_date)
+    allowed_months = normalize_installment_months(
+        getattr(fee_structure, 'installment_months', None) if fee_structure else []
+    )
 
-    if not items_data:
-        if not fallback_lumpsum:
-            return None, []
-        due_date = lumpsum_due_date or student_fee.due_date or (
-            (base_date or timezone.now().date()) + timedelta(days=30)
+    chosen_months = installment_months
+    if chosen_months is None and allowed_months:
+        chosen_months = allowed_months[0]
+
+    if chosen_months:
+        schedule = calculate_month_based_installment_schedule(
+            student_fee=student_fee,
+            installment_months=int(chosen_months),
+            base_date=base_date,
         )
-        items_data = [{
-            'amount': student_fee.total_amount,
-            'due_date': due_date,
-        }]
+        now_ts = timezone.now()
+        plan = InstallmentPlan.objects.create(
+            student_fee=student_fee,
+            installment_months=schedule['installment_months'],
+            charge_percentage=schedule['charge_percentage'],
+            base_amount=schedule['base_amount'],
+            per_installment_amount=schedule['per_installment_amount'],
+            token_deducted=schedule['token_deducted'],
+            total_amount_after_installment=schedule['total_amount_after_installment'],
+            created_by=created_by,
+            status='pending_approval',
+        )
+        created_items = [
+            InstallmentItem.objects.create(
+                plan=plan,
+                original_amount=item['original_amount'],
+                token_deducted=item['token_deducted'],
+                amount=item['amount'],
+                due_date=item['due_date'],
+                is_paid=item['is_paid'],
+                paid_at=now_ts if item['is_paid'] else None,
+            )
+            for item in schedule['items']
+        ]
+        return plan, created_items
 
+    if not fallback_lumpsum:
+        return None, []
+
+    due_date = lumpsum_due_date or student_fee.due_date or (
+        (base_date or timezone.now().date()) + timedelta(days=30)
+    )
     level_name = (
         getattr(getattr(fee_structure, 'level', None), 'name', '')
         or getattr(getattr(fee_structure, 'course', None), 'name', '')
@@ -157,7 +306,7 @@ def create_installment_plan_from_fee_structure(
     if not level_name and getattr(student_fee, 'student', None):
         level_name = getattr(student_fee.student, 'course', '') or ''
 
-    plan_status = get_installment_plan_status(level_name, len(items_data))
+    plan_status = get_installment_plan_status(level_name, 1)
     approved_at = timezone.now() if plan_status == 'approved' else None
 
     plan = InstallmentPlan.objects.create(
@@ -169,11 +318,12 @@ def create_installment_plan_from_fee_structure(
     created_items = [
         InstallmentItem.objects.create(
             plan=plan,
-            amount=item['amount'],
-            due_date=item['due_date'],
+            original_amount=student_fee.total_amount,
+            token_deducted=Decimal('0.00'),
+            amount=student_fee.total_amount,
+            due_date=due_date,
             is_paid=False,
         )
-        for item in items_data
     ]
     return plan, created_items
 
@@ -351,6 +501,9 @@ def sync_student_fee_after_24_hours(student_fee, now=None):
     Returns True if escalation was applied in this call, else False.
     """
     if not student_fee or getattr(student_fee, 'after_24h_fee_applied', False):
+        return False
+
+    if getattr(student_fee, 'total_fees_after_installment', None) is not None:
         return False
 
     fs = getattr(student_fee, 'fee_structure', None)
@@ -614,6 +767,18 @@ def update_student_fee_status(student_fee_id):
         f"paid={net_paid}, due={amount_due}, icsi_status={student_fee.icsi_status}, "
         f"icsi_paid={icsi_net_paid}/{icsi_total})"
     )
+
+    # Trigger Incentive Calculation Engine once full Institute Fee (excluding ICSI) is paid
+    if student_fee.status == 'paid' and student_fee.student_id:
+        try:
+            from incentives.services import calculate_incentives_for_student
+            calculate_incentives_for_student(student_fee.student)
+        except Exception as inc_exc:
+            logger.error(
+                f"Incentive calculation failed for student {student_fee.student_id} "
+                f"after full institute fee payment: {inc_exc}"
+            )
+
     return student_fee
 
 
@@ -642,9 +807,9 @@ def mark_installment_paid(installment_item_id):
             item.save(update_fields=['is_paid', 'paid_at'])
             logger.debug(f"Marked InstallmentItem {item.id} as paid (₹{paid}/{item.amount})")
 
-        # If all items in plan are now paid, complete the plan
+        # If all items in plan are now paid, complete the plan (only once approved/active)
         if not plan.items.filter(is_paid=False).exists():
-            if plan.status != 'completed':
+            if plan.status in ('approved', 'active'):
                 plan.status = 'completed'
                 plan.save(update_fields=['status'])
                 logger.info(f"Completed InstallmentPlan {plan.id} for StudentFee {plan.student_fee_id}")

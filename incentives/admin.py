@@ -1,12 +1,46 @@
 from django.contrib import admin
-from .models import School, IncentiveSource, IncentiveSourceRoleRule, IncentiveEntry
+from .models import (
+    School,
+    SchoolContactPerson,
+    IncentiveBreakdown,
+    IncentiveBreakdownRoleRule,
+    IncentiveSource,
+    IncentiveSourceRoleRule,
+    IncentiveEntry,
+)
+
+
+class IncentiveBreakdownRoleRuleInline(admin.TabularInline):
+    model = IncentiveBreakdownRoleRule
+    extra = 1
+
+
+@admin.register(IncentiveBreakdown)
+class IncentiveBreakdownAdmin(admin.ModelAdmin):
+    list_display = (
+        'year', 'organization', 'branch',
+        'total_incentive_amount',
+        'total_percentage', 'is_active',
+    )
+    list_filter = ('year', 'is_active', 'branch', 'organization')
+    inlines = [IncentiveBreakdownRoleRuleInline]
+
+
+class SchoolContactPersonInline(admin.TabularInline):
+    model = SchoolContactPerson
+    extra = 1
 
 
 @admin.register(School)
 class SchoolAdmin(admin.ModelAdmin):
-    list_display = ('name', 'city', 'contact_person', 'contact_phone', 'is_active', 'created_at')
-    list_filter = ('is_active', 'branch', 'organization')
-    search_fields = ('name', 'city', 'contact_person', 'contact_phone')
+    list_display = (
+        'name', 'city', 'payout_to', 'agent_name', 'agent_contact',
+        'commission_slab_1_to_5', 'commission_slab_6_to_10', 'commission_slab_above_10',
+        'is_active', 'created_at',
+    )
+    list_filter = ('payout_to', 'is_active', 'branch', 'organization')
+    search_fields = ('name', 'city', 'contact_person', 'contact_persons__name', 'agent_name', 'agent_contact')
+    inlines = [SchoolContactPersonInline]
 
 
 class IncentiveSourceRoleRuleInline(admin.TabularInline):
@@ -19,7 +53,7 @@ class IncentiveSourceAdmin(admin.ModelAdmin):
     list_display = (
         'name', 'source_type', 'requires_school', 'school',
         'total_incentive_amount', 'commission_amount', 'distributable_incentive_amount',
-        'school_percentage', 'total_percentage',
+        'total_percentage',
         'is_active',
     )
     list_filter = ('source_type', 'requires_school', 'is_active', 'branch')

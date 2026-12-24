@@ -1301,8 +1301,11 @@ class MyPayrollView(APIView):
     """
 
     def get(self, request):
+        import calendar
+        from collections import defaultdict
         from .serializers import MyPaySlipSerializer
         from django.db.models import Q
+        from incentives.models import IncentiveEntry
 
         user = request.user
 
@@ -1322,16 +1325,22 @@ class MyPayrollView(APIView):
         else:
             qs = PaySlip.objects.filter(user=user)
 
-        if not qs.exists():
+        # Build incentive queryset for this employee (all non-rejected entries)
+        inc_qs = IncentiveEntry.objects.filter(
+            recipient_user=user,
+        ).exclude(status='rejected').select_related('student', 'source').order_by('-earned_date', '-created_at')
+
+        if not qs.exists() and not inc_qs.exists():
             return Response(
                 {'success': False, 'message': 'No payslips found for this user.'},
                 status=status.HTTP_404_NOT_FOUND,
             )
 
         qs = qs.select_related(
-            'payroll_run', 'payroll_run__branch', 'faculty',
+            'payroll_run', 'payroll_run__branch', 'faculty', 'user',
         ).prefetch_related(
             'late_logs', 'reimbursements', 'odometer_readings__activity',
+            'incentive_entries__student', 'incentive_entries__source',
         ).order_by('-payroll_run__year', '-payroll_run__month')
 
         # Optional filters
@@ -1341,18 +1350,128 @@ class MyPayrollView(APIView):
 
         if year:
             qs = qs.filter(payroll_run__year=year)
+            inc_qs = inc_qs.filter(earned_date__year=year)
         if month:
             qs = qs.filter(payroll_run__month=month)
+            inc_qs = inc_qs.filter(earned_date__month=month)
         if run_status:
             qs = qs.filter(payroll_run__status=run_status)
 
         payslips = MyPaySlipSerializer(qs, many=True, context={'request': request}).data
 
+        # ── Per-month & total Retention Summary ───────────────────────────────
+        retention_monthly = []
+        total_retention_deducted = Decimal('0.00')
+        total_retention_refunded = Decimal('0.00')
+        for p in payslips:
+            ret_amt = Decimal(str(p.get('retention_deduction') or '0.00')).quantize(Decimal('0.01'))
+            ref_amt = Decimal(str(p.get('retention_refund_amount') or '0.00')).quantize(Decimal('0.01'))
+            total_retention_deducted += ret_amt
+            total_retention_refunded += ref_amt
+            m = p.get('payroll_month')
+            y = p.get('payroll_year')
+            m_label = f"{calendar.month_abbr[m]} {y}" if m and 1 <= int(m) <= 12 else f"{m}/{y}"
+            retention_monthly.append({
+                'month': m,
+                'year': y,
+                'month_label': m_label,
+                'retention_percentage': p.get('retention_percentage', '0.00'),
+                'retention_amount': f"{ret_amt:.2f}",
+                'retention_refund_amount': f"{ref_amt:.2f}",
+                'is_disbursed': bool(p.get('is_disbursed')),
+            })
+        balance_retention = max(Decimal('0.00'), total_retention_deducted - total_retention_refunded).quantize(Decimal('0.01'))
+
+        # ── Per-month & total Incentive Summary (by earned_date month/year) ───
+        inc_by_ym = defaultdict(list)
+        total_inc_amount = Decimal('0.00')
+        total_inc_pending = Decimal('0.00')
+        total_inc_approved = Decimal('0.00')
+        total_inc_payable = Decimal('0.00')
+        total_inc_paid = Decimal('0.00')
+        inc_entries_count = 0
+
+        for entry in inc_qs:
+            amt = Decimal(str(entry.amount or '0.00')).quantize(Decimal('0.01'))
+            total_inc_amount += amt
+            inc_entries_count += 1
+            if entry.status == 'pending_approval':
+                total_inc_pending += amt
+            elif entry.status == 'approved':
+                total_inc_approved += amt
+            elif entry.status == 'payable':
+                total_inc_payable += amt
+            elif entry.status == 'paid':
+                total_inc_paid += amt
+
+            ym_key = (entry.earned_date.year, entry.earned_date.month) if entry.earned_date else (0, 0)
+            inc_by_ym[ym_key].append(entry)
+
+        incentive_monthly = []
+        earned_inc_map = {}
+        for (y, m) in sorted(inc_by_ym.keys(), reverse=True):
+            bucket = inc_by_ym[(y, m)]
+            m_total = Decimal('0.00')
+            m_pending = Decimal('0.00')
+            m_approved = Decimal('0.00')
+            m_payable = Decimal('0.00')
+            m_paid = Decimal('0.00')
+            serialized_entries = []
+            for entry in bucket:
+                amt = Decimal(str(entry.amount or '0.00')).quantize(Decimal('0.01'))
+                m_total += amt
+                if entry.status == 'pending_approval':
+                    m_pending += amt
+                elif entry.status == 'approved':
+                    m_approved += amt
+                elif entry.status == 'payable':
+                    m_payable += amt
+                elif entry.status == 'paid':
+                    m_paid += amt
+                serialized_entries.append({
+                    'id': str(entry.id),
+                    'earned_date': str(entry.earned_date) if entry.earned_date else None,
+                    'student_name': entry.student.full_name if entry.student else '',
+                    'admission_number': entry.student.admission_number if entry.student else '',
+                    'source_name': entry.source.name if entry.source else '',
+                    'role_type': entry.role_type,
+                    'role_display': entry.role_display,
+                    'percentage': f"{Decimal(str(entry.percentage or 0)):.2f}",
+                    'amount': f"{amt:.2f}",
+                    'status': entry.status,
+                    'payout_month': entry.payout_month,
+                    'payout_year': entry.payout_year,
+                    'is_paid': bool(entry.is_paid),
+                })
+
+            earned_inc_map[(y, m)] = f"{m_total:.2f}"
+            m_label = f"{calendar.month_abbr[m]} {y}" if m and 1 <= int(m) <= 12 else f"{m}/{y}"
+            incentive_monthly.append({
+                'month': m,
+                'year': y,
+                'month_label': m_label,
+                'incentive_amount': f"{m_total:.2f}",
+                'pending_approval_amount': f"{m_pending:.2f}",
+                'approved_amount': f"{m_approved:.2f}",
+                'payable_amount': f"{m_payable:.2f}",
+                'paid_amount': f"{m_paid:.2f}",
+                'entries_count': len(bucket),
+                'entries': serialized_entries,
+            })
+
+        total_inc_unpaid = max(Decimal('0.00'), total_inc_amount - total_inc_paid).quantize(Decimal('0.01'))
+
+        # Attach monthly earned_incentive_amount onto each payslip row for convenience
+        for p in payslips:
+            p['earned_incentive_amount'] = earned_inc_map.get(
+                (p.get('payroll_year'), p.get('payroll_month')), '0.00'
+            )
+
         # Summary totals
-        total_net = sum((Decimal(str(p['net_salary'])) for p in payslips), Decimal('0'))
+        total_net = sum((Decimal(str(p['net_salary'])) for p in payslips), Decimal('0.00')).quantize(Decimal('0.01'))
         total_disbursed = sum(
-            (Decimal(str(p['net_salary'])) for p in payslips if p.get('is_disbursed')), Decimal('0')
-        )
+            (Decimal(str(p['net_salary'])) for p in payslips if p.get('is_disbursed')), Decimal('0.00')
+        ).quantize(Decimal('0.01'))
 
         employee_id = faculty.employee_id if faculty else (user.employee_id or '')
 
@@ -1369,6 +1488,31 @@ class MyPayrollView(APIView):
                 'total_payslips': len(payslips),
                 'total_net_earned': total_net,
                 'total_disbursed': total_disbursed,
+                'total_retention_deducted': f"{total_retention_deducted:.2f}",
+                'total_retention_refunded': f"{total_retention_refunded:.2f}",
+                'total_retention_balance': f"{balance_retention:.2f}",
+                'total_incentive_earned': f"{total_inc_amount:.2f}",
+                'total_incentive_pending_approval': f"{total_inc_pending:.2f}",
+                'total_incentive_approved': f"{total_inc_approved:.2f}",
+                'total_incentive_payable': f"{total_inc_payable:.2f}",
+                'total_incentive_paid': f"{total_inc_paid:.2f}",
+                'total_incentive_unpaid': f"{total_inc_unpaid:.2f}",
+            },
+            'retention_summary': {
+                'total_retention_deducted': f"{total_retention_deducted:.2f}",
+                'total_retention_refunded': f"{total_retention_refunded:.2f}",
+                'balance_retention_amount': f"{balance_retention:.2f}",
+                'monthly_breakdown': retention_monthly,
+            },
+            'incentive_summary': {
+                'total_incentive_amount': f"{total_inc_amount:.2f}",
+                'pending_approval_amount': f"{total_inc_pending:.2f}",
+                'approved_amount': f"{total_inc_approved:.2f}",
+                'payable_amount': f"{total_inc_payable:.2f}",
+                'paid_amount': f"{total_inc_paid:.2f}",
+                'unpaid_amount': f"{total_inc_unpaid:.2f}",
+                'total_entries': inc_entries_count,
+                'monthly_breakdown': incentive_monthly,
             },
             'payslips': payslips,
         })

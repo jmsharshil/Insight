@@ -10,7 +10,7 @@ from .models import (
 )
 from .utils import (
     get_installment_plan_status, get_refund_policy, get_applicable_icsi_fee,
-    sync_student_fee_after_24_hours,
+    sync_student_fee_after_24_hours, normalize_installment_months,
 )
 from decimal import Decimal
 
@@ -40,8 +40,7 @@ class FeeStructureListSerializer(serializers.ModelSerializer):
                   'institute_fees_module_3', 'institute_fees_module_4',
                   'institute_fees_module_5',
                   'after_24_hours_till_15_days_amount',
-                  'installment_1_amount', 'installment_2_amount',
-                  'installment_3_amount', 'installment_4_amount',
+                  'installment_months', 'installment_charge_percent',
                   'is_active', 'is_combo', 'created_at']
 
     def get_modules(self, obj):
@@ -66,6 +65,10 @@ class FeeStructureDetailSerializer(serializers.ModelSerializer):
 
 class FeeStructureCreateUpdateSerializer(serializers.ModelSerializer):
     name = serializers.CharField(max_length=200, required=False, allow_blank=True)
+    installment_months = serializers.JSONField(required=False, allow_null=True)
+    installment_charge_percent = serializers.DecimalField(
+        max_digits=5, decimal_places=2, required=False, default=Decimal('1.00')
+    )
 
     class Meta:
         model = FeeStructure
@@ -76,9 +79,14 @@ class FeeStructureCreateUpdateSerializer(serializers.ModelSerializer):
                   'institute_fees_module_3', 'institute_fees_module_4',
                   'institute_fees_module_5',
                   'after_24_hours_till_15_days_amount',
-                  'installment_1_amount', 'installment_2_amount',
-                  'installment_3_amount', 'installment_4_amount',
+                  'installment_months', 'installment_charge_percent',
                   'description', 'is_active', 'is_combo']
+
+    def validate_installment_months(self, value):
+        try:
+            return normalize_installment_months(value)
+        except ValueError as exc:
+            raise serializers.ValidationError(str(exc))
 
     def validate(self, data):
         """Ensure total_amount is consistent with fee breakdown components.
@@ -133,19 +141,14 @@ class FeeStructureCreateUpdateSerializer(serializers.ModelSerializer):
         if computed_total is not None and token > computed_total:
             raise serializers.ValidationError({'token_amount': 'Token amount cannot exceed total amount.'})
 
-        # Validate standalone optional amount fields (nullable, non-negative)
-        optional_amount_fields = {
-            'after_24_hours_till_15_days_amount': 'After 24 hours till 15 days amount cannot be negative.',
-            'installment_1_amount': '1st installment amount cannot be negative.',
-            'installment_2_amount': '2nd installment amount cannot be negative.',
-            'installment_3_amount': '3rd installment amount cannot be negative.',
-            'installment_4_amount': '4th installment amount cannot be negative.',
-        }
+        # Validate standalone optional amount/charge fields (non-negative)
         optional_errors = {}
-        for field_name, error_msg in optional_amount_fields.items():
-            val = data.get(field_name)
-            if val is not None and val < 0:
-                optional_errors[field_name] = error_msg
+        after_24h = data.get('after_24_hours_till_15_days_amount')
+        if after_24h is not None and after_24h < 0:
+            optional_errors['after_24_hours_till_15_days_amount'] = 'After 24 hours till 15 days amount cannot be negative.'
+        charge_pct = data.get('installment_charge_percent')
+        if charge_pct is not None and charge_pct < 0:
+            optional_errors['installment_charge_percent'] = 'Installment charge percent cannot be negative.'
         if optional_errors:
             raise serializers.ValidationError(optional_errors)
 
@@ -300,7 +303,8 @@ class StudentFeeListSerializer(serializers.ModelSerializer):
     class Meta:
         model = StudentFee
         fields = ['id', 'student', 'student_name', 'fee_structure', 'fee_name',
-                  'total_amount', 'original_total_amount', 'after_24h_fee_applied', 'after_24h_fee_applied_at', 'token_paid_at',
+                  'total_amount', 'original_total_amount', 'total_fees_after_installment',
+                  'after_24h_fee_applied', 'after_24h_fee_applied_at', 'token_paid_at',
                   'discount', 'amount_paid', 'amount_due',
                   'status', 'status_display',
                   'icsi_fees_payment', 'icsi_total_amount', 'icsi_amount_paid', 'icsi_amount_due',
@@ -383,7 +387,7 @@ class StudentFeeCreateUpdateSerializer(serializers.ModelSerializer):
 class InstallmentItemSerializer(serializers.ModelSerializer):
     class Meta:
         model = InstallmentItem
-        fields = ['id', 'amount', 'due_date', 'is_paid', 'paid_at']
+        fields = ['id', 'original_amount', 'token_deducted', 'amount', 'due_date', 'is_paid', 'paid_at']
 
 
 class InstallmentPlanListSerializer(serializers.ModelSerializer):
@@ -398,13 +402,17 @@ class InstallmentPlanListSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = InstallmentPlan
-        fields = ['id', 'student_fee', 'student_name', 'status', 'status_display',
-                  'approved_by', 'approved_at', 'rejection_reason',
+        fields = ['id', 'student_fee', 'student_name',
+                  'installment_months', 'charge_percentage', 'base_amount',
+                  'per_installment_amount', 'token_deducted', 'total_amount_after_installment',
+                  'status', 'status_display',
+                  'created_by', 'approved_by', 'approved_at', 'rejection_reason',
                   'created_at', 'items']
 
 
 class InstallmentPlanCreateSerializer(serializers.Serializer):
     student_fee_id = serializers.UUIDField()
+    installment_months = serializers.IntegerField(required=False, allow_null=True, min_value=1, max_value=60)
     items = serializers.ListField(
         child=serializers.DictField(),
         required=False,
@@ -432,6 +440,76 @@ class InstallmentPlanApproveSerializer(serializers.Serializer):
 # ═══════════════════════════════════════════════════════════════════════════════
 #  Payment
 # ═══════════════════════════════════════════════════════════════════════════════
+
+def _resolve_payment_type_and_display(obj):
+    """
+    Resolve `(payment_type, payment_type_display)` for a Payment record so
+    installment payments display their actual installment label (e.g.
+    '1st Installment (1 of 4)', '2nd Installment (2 of 4)') instead of
+    inheriting admission.payment_type ('Token Payment').
+    """
+    if getattr(obj, 'fee_type', 'institute') == 'icsi':
+        return 'icsi_fees', 'ICSI Fees'
+
+    inst_item = getattr(obj, 'installment_item', None)
+    if inst_item is not None and getattr(inst_item, 'plan_id', None):
+        plan = getattr(inst_item, 'plan', None)
+        is_multi_plan = False
+        if plan is not None:
+            if getattr(plan, 'installment_months', None) is not None:
+                is_multi_plan = True
+            else:
+                try:
+                    is_multi_plan = plan.items.count() > 1
+                except Exception:
+                    is_multi_plan = False
+        if is_multi_plan:
+            try:
+                from .pdf_services import resolve_receipt_payment_type_and_installment
+                adm = getattr(obj, 'admission', None) or (
+                    getattr(obj.student, 'admission', None) if getattr(obj, 'student', None) else None
+                )
+                pt_code, inst_info = resolve_receipt_payment_type_and_installment(obj, admission=adm)
+                if pt_code == 'installment':
+                    label = (inst_info.get('installment_label') or '').strip()
+                    if not label:
+                        ordinal = (inst_info.get('installment_ordinal') or '').strip()
+                        label = f"{ordinal} Installment" if ordinal else 'Installment'
+                    return 'installment', label
+                if pt_code == 'token':
+                    return 'token', 'Token Payment'
+                if pt_code == 'full':
+                    return 'full_payment', 'Full Payment'
+            except Exception:
+                return 'installment', 'Installment'
+
+    note = (obj.note or '').lower()
+    if 'token' in note:
+        pt = 'token'
+    elif 'finance' in note:
+        pt = 'finance'
+    elif 'remaining' in note:
+        pt = 'full_payment'
+    elif obj.admission and getattr(obj.admission, 'payment_type', None):
+        pt = obj.admission.payment_type
+    elif getattr(obj, 'student_fee', None) and getattr(obj.student_fee, 'fee_structure', None):
+        token_amt = obj.student_fee.fee_structure.token_amount
+        if token_amt and abs(float(obj.amount) - float(token_amt)) < 1.0:
+            pt = 'token'
+        else:
+            pt = 'full_payment'
+    else:
+        pt = 'full_payment'
+
+    mapping = {
+        'token': 'Token Payment',
+        'full_payment': 'Full Payment',
+        'finance': 'Finance',
+        'icsi_fees': 'ICSI Fees',
+        'installment': 'Installment',
+    }
+    return pt, mapping.get(pt, 'Fee Payment')
+
 
 class PaymentListSerializer(serializers.ModelSerializer):
     status_display = serializers.CharField(source='get_status_display', read_only=True)
@@ -484,32 +562,10 @@ class PaymentListSerializer(serializers.ModelSerializer):
         return None
 
     def get_payment_type(self, obj):
-        if getattr(obj, 'fee_type', 'institute') == 'icsi':
-            return 'icsi_fees'
-        note = (obj.note or '').lower()
-        if 'token' in note:
-            return 'token'
-        if 'finance' in note:
-            return 'finance'
-        if 'remaining' in note:
-            return 'full_payment'
-        if obj.admission and getattr(obj.admission, 'payment_type', None):
-            return obj.admission.payment_type
-        if getattr(obj, 'student_fee', None) and getattr(obj.student_fee, 'fee_structure', None):
-            token_amt = obj.student_fee.fee_structure.token_amount
-            if token_amt and abs(float(obj.amount) - float(token_amt)) < 1.0:
-                return 'token'
-        return 'full_payment'
+        return _resolve_payment_type_and_display(obj)[0]
 
     def get_payment_type_display(self, obj):
-        pt = self.get_payment_type(obj)
-        mapping = {
-            'token': 'Token Payment',
-            'full_payment': 'Full Payment',
-            'finance': 'Finance',
-            'icsi_fees': 'ICSI Fees',
-        }
-        return mapping.get(pt, 'Fee Payment')
+        return _resolve_payment_type_and_display(obj)[1]
 
     def get_payment_label(self, obj):
         return self.get_payment_type_display(obj)
@@ -633,28 +689,10 @@ class PaymentDetailSerializer(serializers.ModelSerializer):
     deposit_slip_url = serializers.SerializerMethodField()
 
     def get_payment_type(self, obj):
-        if getattr(obj, 'fee_type', 'institute') == 'icsi':
-            return 'icsi_fees'
-        note = (obj.note or '').lower()
-        if 'token' in note:
-            return 'token'
-        if 'finance' in note:
-            return 'finance'
-        if 'remaining' in note:
-            return 'full_payment'
-        if obj.admission and getattr(obj.admission, 'payment_type', None):
-            return obj.admission.payment_type
-        return 'full_payment'
+        return _resolve_payment_type_and_display(obj)[0]
 
     def get_payment_type_display(self, obj):
-        pt = self.get_payment_type(obj)
-        mapping = {
-            'token': 'Token Payment',
-            'full_payment': 'Full Payment',
-            'finance': 'Finance',
-            'icsi_fees': 'ICSI Fees',
-        }
-        return mapping.get(pt, 'Fee Payment')
+        return _resolve_payment_type_and_display(obj)[1]
 
     def get_payment_proof_url(self, obj):
         request = self.context.get('request') if hasattr(self, 'context') else None

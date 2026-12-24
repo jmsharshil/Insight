@@ -649,14 +649,8 @@ def _reportlab_receipt_pdf(context):
 
     # Payment type checkboxes
     pt = context.get('payment_type', 'installment')
-    installment_ordinal = (context.get('installment_ordinal') or '').strip()
-    installment_cb_label = (
-        f"Installment ({installment_ordinal})"
-        if pt == 'installment' and installment_ordinal
-        else 'Installment'
-    )
     checks = []
-    for key, label in [('token', 'Token'), ('full', 'Full Payment'), ('installment', installment_cb_label)]:
+    for key, label in [('token', 'Token'), ('full', 'Full Payment'), ('installment', 'Installment')]:
         mark = '✓' if pt == key else '  '
         checks.append(f'[ {mark} ] {label}')
     elements.append(Paragraph('    '.join(checks), label_style))

@@ -636,17 +636,15 @@ class After24HourFeeAndLinkExpiryTest(TestCase):
             course=self.course,
             total_amount=Decimal('40000.00'),
             token_amount=Decimal('10000.00'),
-            installment_1_amount=Decimal('10000.00'),
-            installment_2_amount=Decimal('10000.00'),
-            installment_3_amount=Decimal('10000.00'),
-            installment_4_amount=Decimal('10000.00'),
+            installment_months=[4],
+            installment_charge_percent=Decimal('1.00'),
         )
         sf_inst = StudentFee.objects.create(
             student=student,
             fee_structure=fs_inst,
             total_amount=Decimal('40000.00'),
         )
-        plan, items = create_installment_plan_from_fee_structure(sf_inst, created_by=self.super_admin)
+        plan, items = create_installment_plan_from_fee_structure(sf_inst, installment_months=4, created_by=self.super_admin)
         self.assertEqual(len(items), 4)
         for idx, item in enumerate(items, start=1):
             ip = Payment.objects.create(

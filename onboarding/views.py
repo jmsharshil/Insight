@@ -323,6 +323,13 @@ def _setup_payment_bank_and_notify(admission):
         logger.info(f"Admission {admission.id} is already Razorpay-paid/enrolled — skipping payment link setup.")
         return
 
+    if admission.payment_type not in ('token', 'full_payment', 'finance'):
+        logger.info(
+            f"Admission {admission.id} has no payment_type selected ({admission.payment_type!r}) — "
+            "skipping payment bank/link setup."
+        )
+        return
+
     from decimal import Decimal
     fs = getattr(admission, 'fee_structure', None)
     amount_error = _configured_payment_amount_error(admission)
@@ -1245,22 +1252,29 @@ class AdmissionDetailView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         serializer.save()
-        _assign_fee_structure(admission)
 
-        payment_fields = {
+        has_payment_type = admission.payment_type in ('token', 'full_payment', 'finance')
+        has_payment_selection = has_payment_type and (
+            bool(admission.payment_choice) or admission.payment_type == 'finance'
+        )
+        if has_payment_type:
+            _assign_fee_structure(admission)
+
+        explicit_payment_fields = {
             'icsi_fees_payment',
             'payment_type',
             'payment_choice',
             'payment_amount',
-            'group_module',
             'fee_structure',
-            'batch_attempt',
-            'course',
         }
-        payment_updated = any(f in request.data for f in payment_fields)
+        payment_updated = any(
+            f in request.data and request.data.get(f) not in (None, '')
+            for f in explicit_payment_fields
+        )
 
-        if (is_student_form_submit and admission.status == 'form_pending') or (
-            payment_updated and admission.status in ('form_pending', 'payment_pending')
+        if has_payment_selection and (
+            (is_student_form_submit and admission.status == 'form_pending')
+            or (payment_updated and admission.status in ('form_pending', 'payment_pending'))
         ):
             amount_error = _configured_payment_amount_error(admission)
             if amount_error:
@@ -1460,7 +1474,10 @@ class AdmissionUpdateView(APIView):
                             sf.icsi_status = 'pending' if new_icsi > _Dec('0') else 'not_applicable'
                             sf.save(update_fields=['icsi_total_amount', 'icsi_status', 'updated_at'])
 
-            if fee_or_type_updated and admission.status in ('form_pending', 'payment_pending'):
+            has_payment_selection = admission.payment_type in ('token', 'full_payment', 'finance') and (
+                bool(admission.payment_choice) or admission.payment_type == 'finance'
+            )
+            if fee_or_type_updated and has_payment_selection and admission.status in ('form_pending', 'payment_pending'):
                 amount_error = _configured_payment_amount_error(admission)
                 if amount_error:
                     if admission.payment_amount is not None:

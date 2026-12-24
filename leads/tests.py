@@ -4,10 +4,8 @@ from rest_framework.test import APIRequestFactory, force_authenticate
 
 from auth_user.models import Organization, User
 from leads.models import Lead, SalesDailyPlan
-from leads.views import LeadListView, SalesDailyPlanDetailView, SalesDailyPlanView
-from leads.models import Lead
+from leads.views import LeadListView, LeadStatusUpdateView, SalesDailyPlanDetailView, SalesDailyPlanView
 from leads.serializers import InquirySerializer
-from leads.views import LeadListView
 
 
 class InquiryQualificationOptionalTests(TestCase):
@@ -300,6 +298,12 @@ class ContactFormBrochureWhatsAppTests(TestCase):
             response = LeadListView.as_view()(request)
 
         self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data['data']['stage'], 'visited')
+        lead = Lead.objects.get(id=response.data['data']['lead_id'])
+        self.assertEqual(lead.current_stage, 'visited')
+        self.assertTrue(lead.is_visited)
+        self.assertIsNone(lead.converted_at)
+
         student_calls = [
             call.kwargs for call in mock_wa.call_args_list
             if call.kwargs.get('to') == '9876543215'
@@ -312,3 +316,96 @@ class ContactFormBrochureWhatsAppTests(TestCase):
         self.assertEqual(student_calls[0].get('delay_seconds', 0), 0)
         self.assertEqual(student_calls[1]['delay_seconds'], 3)
         self.assertEqual(student_calls[2]['delay_seconds'], 6)
+
+    def test_lead_status_change_to_converted_sends_no_whatsapp(self):
+        from unittest.mock import patch
+
+        organization = Organization.objects.create(name='Stage Org')
+        admin = User.objects.create_user(
+            username='stage-admin',
+            email='stage-admin@example.com',
+            password='password',
+            role='super_admin',
+            organization=organization,
+        )
+
+        # 1. Inquiry lead (starts in visited with Admission already created) -> converted
+        brochure_url = "https://insightsinstitutes.blob.core.windows.net/media/IIPS_Brochure.pdf"
+        thumbnail_url = "https://img.youtube.com/vi/U0RfAivlOuE/maxresdefault.jpg"
+        with patch('leads.utils.CONTACT_FORM_BROCHURE_URL', brochure_url), \
+             patch('leads.utils.CONTACT_FORM_VIDEO_THUMBNAIL_URL', thumbnail_url), \
+             patch('chat.notifications.send_whatsapp_with_fallback', return_value='task-123') as mock_wa, \
+             patch('core.sender.send_email'), \
+             patch('core.utils.notify_users_by_role'), \
+             patch('chat.notifications.send_system_notification'):
+            create_req = APIRequestFactory().post(
+                '/api/v1/leads/',
+                {
+                    'form_type': 'inquiry',
+                    'first_name': 'Neha',
+                    'surname': 'Shah',
+                    'father_name': 'Kiran Shah',
+                    'phone_student': '9876543220',
+                    'phone_father': '9876543221',
+                    'course': 'cseet',
+                    'group_module': 'full',
+                    'batch_attempt': 'june',
+                    'street': '10 Ring Road',
+                    'city': 'Ahmedabad',
+                    'state': 'Gujarat',
+                    'reference': 'google',
+                    'consent': True,
+                    'inquiry_date': '2026-06-01',
+                    'tenth_school': 'Example School',
+                    'tenth_percentage': '82.00',
+                    'tenth_percentile': '87.00',
+                },
+                format='json',
+            )
+            create_resp = LeadListView.as_view()(create_req)
+            self.assertEqual(create_resp.status_code, 201, create_resp.data)
+            inquiry_lead_id = create_resp.data['data']['lead_id']
+
+            mock_wa.reset_mock()
+
+            patch_req = APIRequestFactory().patch(
+                f'/api/v1/leads/{inquiry_lead_id}/status/',
+                {'stage': 'converted', 'note': 'Student confirmed admission'},
+                format='json',
+            )
+            force_authenticate(patch_req, user=admin)
+            patch_resp = LeadStatusUpdateView.as_view()(patch_req, lead_id=inquiry_lead_id)
+
+        self.assertEqual(patch_resp.status_code, 200, patch_resp.data)
+        inquiry_lead = Lead.objects.get(id=inquiry_lead_id)
+        self.assertEqual(inquiry_lead.current_stage, 'converted')
+        self.assertIsNotNone(inquiry_lead.converted_at)
+        mock_wa.assert_not_called()
+
+        # 2. Contact lead (no prior Admission) -> converted also sends NO WhatsApp
+        contact_lead = Lead.objects.create(
+            form_type='contact',
+            first_name='Rohan',
+            surname='Mehta',
+            phone_student='9876543225',
+            course='cseet',
+            consent=True,
+            current_stage='visited',
+        )
+        with patch('chat.notifications.send_whatsapp_with_fallback', return_value='task-456') as mock_wa2, \
+             patch('core.sender.send_email'), \
+             patch('core.utils.notify_users_by_role'), \
+             patch('chat.notifications.send_system_notification'):
+            patch_req2 = APIRequestFactory().patch(
+                f'/api/v1/leads/{contact_lead.id}/status/',
+                {'stage': 'converted', 'note': 'Converted from visited'},
+                format='json',
+            )
+            force_authenticate(patch_req2, user=admin)
+            patch_resp2 = LeadStatusUpdateView.as_view()(patch_req2, lead_id=contact_lead.id)
+
+        self.assertEqual(patch_resp2.status_code, 200, patch_resp2.data)
+        contact_lead.refresh_from_db()
+        self.assertEqual(contact_lead.current_stage, 'converted')
+        self.assertIsNotNone(contact_lead.converted_at)
+        mock_wa2.assert_not_called()

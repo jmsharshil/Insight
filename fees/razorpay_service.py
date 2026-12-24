@@ -774,16 +774,42 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
             or order_entity.get('receipt')
             or ''
         )
-        if not reference_id and notes.get('admission_id'):
-            reference_id = f"ADM_{notes['admission_id']}"
-        if not reference_id and link_entity.get('id'):
+        link_id_for_lookup = link_entity.get('id') or ''
+
+        # If reference_id is absent (e.g. payment.captured / order.paid webhooks),
+        # check StudentFee/Installment notes FIRST so SF_ payments are never dropped or misrouted to ADM_.
+        if not reference_id and (notes.get('student_fee_id') or notes.get('installment_item_id')):
+            reference_id = f"SF_{notes.get('student_fee_id') or ''}"
+        if not reference_id and link_id_for_lookup:
             try:
                 from onboarding.models import Admission as _AdmLookup
-                linked_adm = _AdmLookup.objects.filter(razorpay_payment_link_id=link_entity.get('id')).first()
+                linked_adm = _AdmLookup.objects.filter(razorpay_payment_link_id=link_id_for_lookup).first()
                 if linked_adm:
-                    reference_id = f"ADM_{linked_adm.id}"
+                    matched_hist = next(
+                        (
+                            e for e in reversed(linked_adm.payment_history or [])
+                            if isinstance(e, dict) and e.get('razorpay_payment_link_id') == link_id_for_lookup
+                        ),
+                        None,
+                    )
+                    if matched_hist and (
+                        matched_hist.get('link_scope') == 'student_fee'
+                        or matched_hist.get('student_fee_id')
+                        or matched_hist.get('installment_item_id')
+                    ):
+                        if matched_hist.get('student_fee_id') and not notes.get('student_fee_id'):
+                            notes['student_fee_id'] = str(matched_hist['student_fee_id'])
+                        if matched_hist.get('installment_item_id') and not notes.get('installment_item_id'):
+                            notes['installment_item_id'] = str(matched_hist['installment_item_id'])
+                        if matched_hist.get('payment_type') and not notes.get('payment_type'):
+                            notes['payment_type'] = str(matched_hist['payment_type'])
+                        reference_id = f"SF_{notes.get('student_fee_id') or ''}"
+                    else:
+                        reference_id = f"ADM_{linked_adm.id}"
             except Exception:
                 pass
+        if not reference_id and notes.get('admission_id'):
+            reference_id = f"ADM_{notes['admission_id']}"
 
         link_payments = link_entity.get('payments') or []
         latest_link_payment = link_payments[-1] if (isinstance(link_payments, list) and link_payments and isinstance(link_payments[-1], dict)) else {}
@@ -823,38 +849,111 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
                 }
 
         # ── StudentFee flow ───────────────────────────────────────────────
-        if reference_id.startswith('SF_'):
-            notes = link_entity.get('notes', {}) or pay_entity.get('notes', {}) or {}
-            sf_id = notes.get('student_fee_id')
-            if not sf_id:
-                parts = reference_id.split('_')
-                sf_id = parts[1] if len(parts) > 1 else None
+        if reference_id.startswith('SF_') or notes.get('student_fee_id') or notes.get('installment_item_id'):
+            merged_notes = {}
+            for src_notes in (order_entity.get('notes'), pay_entity.get('notes'), link_entity.get('notes'), notes):
+                if isinstance(src_notes, dict):
+                    merged_notes.update({k: v for k, v in src_notes.items() if v is not None and v != ''})
+            notes = merged_notes
 
-            if not sf_id:
-                return {"success": False, "error": "Could not parse SF id from reference_id or notes."}
-
-            from .models import StudentFee, Payment
+            from .models import StudentFee, Payment, InstallmentItem
             from .utils import update_student_fee_status
 
             sf = None
-            try:
-                sf = StudentFee.objects.select_related('student').get(pk=sf_id)
-            except (StudentFee.DoesNotExist, ValueError):
-                std_id = notes.get('student_id')
-                if std_id:
-                    sf = StudentFee.objects.select_related('student').filter(student_id=std_id).order_by('-created_at').first()
+            sf_id = notes.get('student_fee_id')
+            inst_item_id = notes.get('installment_item_id')
+
+            # 1. Direct lookup via notes.student_fee_id
+            if sf_id:
+                try:
+                    sf = StudentFee.objects.select_related('student', 'student__admission').get(pk=sf_id)
+                except (StudentFee.DoesNotExist, ValueError):
+                    sf = None
+
+            # 2. Lookup via notes.installment_item_id -> plan.student_fee
+            if sf is None and inst_item_id:
+                try:
+                    inst_obj = InstallmentItem.objects.select_related(
+                        'plan__student_fee__student', 'plan__student_fee__student__admission'
+                    ).filter(pk=inst_item_id).first()
+                    if inst_obj and inst_obj.plan_id:
+                        sf = inst_obj.plan.student_fee
+                except Exception:
+                    sf = None
+
+            # 3. Parse reference_id: supports both SF_<uuid> and SF_<timestamp>_<uuid_hex16>
+            if sf is None and reference_id.startswith('SF_'):
+                parts = reference_id.split('_')
+                if len(parts) > 1 and parts[1]:
+                    try:
+                        sf = StudentFee.objects.select_related('student', 'student__admission').get(pk=parts[1])
+                    except (StudentFee.DoesNotExist, ValueError):
+                        sf = None
+                if sf is None and len(parts) > 2 and len(parts[2]) >= 8:
+                    hex_prefix = parts[2].lower()
+                    for cand_sf in StudentFee.objects.select_related('student', 'student__admission').all().iterator():
+                        if cand_sf.id.hex.lower().startswith(hex_prefix):
+                            sf = cand_sf
+                            break
+
+            # 4. Lookup via notes.student_id
+            if sf is None and notes.get('student_id'):
+                try:
+                    sf = (
+                        StudentFee.objects.select_related('student', 'student__admission')
+                        .filter(student_id=notes['student_id'])
+                        .order_by('-created_at')
+                        .first()
+                    )
+                except Exception:
+                    sf = None
+
+            # 5. Fallback: recover student_fee_id & installment_item_id from Admission.payment_history by link_id
+            if (sf is None or not inst_item_id) and link_entity.get('id'):
+                try:
+                    from onboarding.models import Admission as _AdmHist
+                    lid = link_entity.get('id')
+                    cand_adms = list(_AdmHist.objects.filter(razorpay_payment_link_id=lid))
+                    if not cand_adms and sf and getattr(sf.student, 'admission', None):
+                        cand_adms = [sf.student.admission]
+                    for cand_adm in cand_adms:
+                        hist_entry = next(
+                            (
+                                e for e in reversed(cand_adm.payment_history or [])
+                                if isinstance(e, dict) and e.get('razorpay_payment_link_id') == lid
+                            ),
+                            None,
+                        )
+                        if not hist_entry:
+                            continue
+                        if not inst_item_id and hist_entry.get('installment_item_id'):
+                            inst_item_id = str(hist_entry['installment_item_id'])
+                            notes['installment_item_id'] = inst_item_id
+                        if not notes.get('payment_type') and hist_entry.get('payment_type'):
+                            notes['payment_type'] = str(hist_entry['payment_type'])
+                        if sf is None and hist_entry.get('student_fee_id'):
+                            sf = StudentFee.objects.select_related(
+                                'student', 'student__admission'
+                            ).filter(pk=hist_entry['student_fee_id']).first()
+                        if sf is not None:
+                            break
+                except Exception as hist_lookup_err:
+                    logger.warning(f"[Razorpay] History lookup fallback error: {hist_lookup_err}")
 
             if not sf:
-                logger.error(f"Razorpay webhook: StudentFee {sf_id} not found.")
-                return {"success": False, "error": f"StudentFee {sf_id} not found."}
+                logger.error(f"Razorpay webhook: StudentFee not found (ref={reference_id}, notes={notes}).")
+                return {"success": False, "error": f"StudentFee not found for reference_id={reference_id}."}
+
+            sf_id = str(sf.id)
 
             # ── Idempotency ───────────────────────────────────────────────────
             # Razorpay re-delivers a webhook (with back-off, minutes apart) whenever it does not
             # get a fast 2xx. Without this guard every re-delivery created another Payment row
             # and another receipt (email + WhatsApp) for the SAME Razorpay payment id.
+            now_ts = timezone.now()
             with transaction.atomic():
                 # Row lock serialises concurrent deliveries of the same event.
-                sf = StudentFee.objects.select_for_update().select_related('student').get(pk=sf.pk)
+                sf = StudentFee.objects.select_for_update().select_related('student', 'student__admission').get(pk=sf.pk)
                 duplicate_payment = (
                     Payment.objects.filter(transaction_ref=rp_payment_id).first()
                     if rp_payment_id else None
@@ -871,9 +970,8 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
                         "payment_id": str(duplicate_payment.id),
                     }
 
-                from .models import InstallmentItem
                 linked_installment_item = None
-                inst_item_id = notes.get('installment_item_id')
+                inst_item_id = inst_item_id or notes.get('installment_item_id')
                 if inst_item_id:
                     try:
                         linked_installment_item = InstallmentItem.objects.filter(
@@ -901,15 +999,18 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
                         elif len(unpaid_items) > 1 or notes.get('payment_type') == 'installment':
                             linked_installment_item = unpaid_items[0]
 
+                sf_admission = getattr(sf.student, 'admission', None) if sf.student else None
                 payment = Payment.objects.create(
                     student          = sf.student,
+                    admission        = sf_admission,
                     student_fee      = sf,
                     installment_item = linked_installment_item,
                     amount           = amount_paid,
                     payment_mode     = 'online',
                     transaction_ref  = rp_payment_id,
                     status           = 'verified',
-                    payment_date     = timezone.now().date(),
+                    verified_at      = now_ts,
+                    payment_date     = now_ts.date(),
                     note             = f"Auto-verified via Razorpay webhook. Link: {link_entity.get('id')}",
                 )
             update_student_fee_status(sf.id)
@@ -919,27 +1020,60 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
             try:
                 from onboarding.models import Admission as _Adm
                 link_id_paid = link_entity.get('id')
-                link_adm = _Adm.objects.filter(razorpay_payment_link_id=link_id_paid).first() if link_id_paid else None
+                link_adm = getattr(sf.student, 'admission', None) if sf.student else None
+                if link_adm is None and link_id_paid:
+                    link_adm = _Adm.objects.filter(razorpay_payment_link_id=link_id_paid).first()
                 if link_adm:
                     hist = list(link_adm.payment_history or [])
+                    matched_entry = False
                     for e in reversed(hist):
-                        if e.get('event') == 'payment_link_created' and e.get('razorpay_payment_link_id') == link_id_paid:
+                        if not isinstance(e, dict):
+                            continue
+                        if link_id_paid and e.get('razorpay_payment_link_id') == link_id_paid:
                             e.update({
                                 'event': 'payment_approved',
                                 'status': 'verified',
                                 'level': 'auto',
                                 'approver_role': 'system_razorpay',
                                 'verified_by': 'Razorpay (Direct to Bank)',
-                                'verified_at': timezone.now().isoformat(),
-                                'timestamp': timezone.now().isoformat(),
+                                'verified_at': now_ts.isoformat(),
+                                'timestamp': now_ts.isoformat(),
                                 'transaction_id': rp_payment_id,
                                 'razorpay_payment_id': rp_payment_id,
                                 'amount_paid': float(amount_paid),
                             })
+                            matched_entry = True
                             break
+                        if (
+                            not link_id_paid
+                            and inst_item_id
+                            and str(e.get('installment_item_id') or '') == str(inst_item_id)
+                            and e.get('status') == 'payment_pending'
+                        ):
+                            e.update({
+                                'event': 'payment_approved',
+                                'status': 'verified',
+                                'level': 'auto',
+                                'approver_role': 'system_razorpay',
+                                'verified_by': 'Razorpay (Direct to Bank)',
+                                'verified_at': now_ts.isoformat(),
+                                'timestamp': now_ts.isoformat(),
+                                'transaction_id': rp_payment_id,
+                                'razorpay_payment_id': rp_payment_id,
+                                'amount_paid': float(amount_paid),
+                            })
+                            matched_entry = True
+                            break
+                    upd_fields = ['payment_history', 'updated_at']
                     link_adm.payment_history = hist
-                    link_adm.razorpay_payment_link = None
-                    link_adm.save(update_fields=['payment_history', 'razorpay_payment_link', 'updated_at'])
+                    if link_id_paid and link_adm.razorpay_payment_link_id == link_id_paid:
+                        link_adm.razorpay_payment_link = None
+                        link_adm.razorpay_payment_link_id = None
+                        upd_fields.extend(['razorpay_payment_link', 'razorpay_payment_link_id'])
+                    elif matched_entry:
+                        link_adm.razorpay_payment_link = None
+                        upd_fields.append('razorpay_payment_link')
+                    link_adm.save(update_fields=list(set(upd_fields)))
             except Exception as hist_err:
                 logger.error(f"[Razorpay] Failed to update payment history for link {link_entity.get('id')}: {hist_err}")
 
@@ -1711,6 +1845,9 @@ def sync_payment_link_status(link_id: str, reference_id_fallback: str = "", asyn
             if link_status == "partially_paid"
             else "payment_link.paid"
         )
+        link_notes = data.get("notes") or {}
+        if not isinstance(link_notes, dict):
+            link_notes = {}
         simulated_payload = {
             "event": event_name,
             "payload": {
@@ -1720,6 +1857,7 @@ def sync_payment_link_status(link_id: str, reference_id_fallback: str = "", asyn
                         "reference_id": ref_id,
                         "amount_paid": amount_paid_paise,
                         "status": link_status,
+                        "notes": link_notes,
                         "payments": payments,
                     }
                 },
@@ -1728,6 +1866,7 @@ def sync_payment_link_status(link_id: str, reference_id_fallback: str = "", asyn
                         "id": rp_pay_id,
                         "amount": pay_amt_paise,
                         "status": "captured",
+                        "notes": link_notes,
                     }
                 },
             },
@@ -1754,6 +1893,71 @@ def sync_payment_link_status(link_id: str, reference_id_fallback: str = "", asyn
         res["auto_processed"] = proc_res
 
     return res
+
+
+def sync_student_fee_razorpay_links(student_fee, async_dispatch: bool = True) -> bool:
+    """
+    Check any pending StudentFee / Installment Razorpay payment links recorded in
+    the linked admission's payment_history (or razorpay_payment_link_id) against
+    Razorpay live status, and auto-process any that have been paid or expired.
+    Ensures payments made on Razorpay are reflected immediately even if the
+    webhook was delayed, missed, or not configured in local dev.
+    """
+    if not student_fee or not is_razorpay_enabled():
+        return False
+
+    student = getattr(student_fee, "student", None)
+    admission = getattr(student, "admission", None) if student else None
+    if admission is None:
+        return False
+
+    sf_id_str = str(student_fee.id)
+    pending_links = []
+    seen_ids = set()
+
+    for entry in reversed(getattr(admission, "payment_history", None) or []):
+        if not isinstance(entry, dict):
+            continue
+        link_id = entry.get("razorpay_payment_link_id")
+        if not link_id or link_id in seen_ids:
+            continue
+        if entry.get("status") in ("verified", "paid", "approved", "expired", "cancelled"):
+            continue
+        is_sf_entry = (
+            entry.get("link_scope") == "student_fee"
+            or str(entry.get("student_fee_id") or "") == sf_id_str
+            or bool(entry.get("installment_item_id"))
+        )
+        if not is_sf_entry:
+            continue
+        if entry.get("student_fee_id") and str(entry.get("student_fee_id")) != sf_id_str:
+            continue
+        link_url = entry.get("razorpay_payment_link") or ""
+        if "razorpay.test" in link_url and not hasattr(fetch_payment_link, "_mock_name"):
+            continue
+        seen_ids.add(link_id)
+        pending_links.append((link_id, entry))
+
+    if not pending_links:
+        return False
+
+    synced_any = False
+    for link_id, entry in pending_links:
+        try:
+            res = sync_payment_link_status(
+                link_id,
+                reference_id_fallback=f"SF_{sf_id_str}",
+                async_dispatch=async_dispatch,
+            )
+            auto_proc = res.get("auto_processed") or {}
+            if auto_proc.get("success") and auto_proc.get("processed") == "SF":
+                synced_any = True
+        except Exception as exc:
+            logger.warning(f"[Razorpay SF Sync] Failed syncing link {link_id} for SF {sf_id_str}: {exc}")
+
+    if synced_any:
+        student_fee.refresh_from_db()
+    return synced_any
 
 
 def sync_admission_razorpay_status(admission, async_dispatch: bool = True) -> bool:

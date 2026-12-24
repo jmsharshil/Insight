@@ -34,7 +34,7 @@ from .serializers import (
 )
 from .utils import (
     update_student_fee_status, mark_installment_paid, get_installment_plan_status,
-    get_recipient_emails, get_fee_structure_installment_items,
+    get_recipient_emails, calculate_month_based_installment_schedule, normalize_installment_months,
     get_applicable_icsi_fee, get_icsi_fee_components, compute_icsi_fee_status,
     sync_student_fee_after_24_hours, get_remaining_fee_link_expiry, get_student_fee_token_paid_at,
     get_fee_timing_config, format_duration_label,
@@ -229,6 +229,8 @@ class StudentFeeDetailView(APIView):
         obj = self._get(request, pk)
         if obj is None:
             return Response({'success': False, 'message': 'Student fee not found.'}, status=status.HTTP_404_NOT_FOUND)
+        from .razorpay_service import sync_student_fee_razorpay_links
+        sync_student_fee_razorpay_links(obj)
         return Response({'success': True, 'data': StudentFeeDetailSerializer(obj).data})
 
     def patch(self, request, pk):
@@ -265,9 +267,11 @@ class StudentFeeByStudentView(APIView):
             return Response({'success': False, 'message': 'Student not found.'}, status=status.HTTP_404_NOT_FOUND)
 
         student_fees = StudentFee.objects.select_related(
-            'fee_structure'
+            'fee_structure', 'student', 'student__admission'
         ).filter(student=student).order_by('-created_at')
+        from .razorpay_service import sync_student_fee_razorpay_links
         for sf in student_fees:
+            sync_student_fee_razorpay_links(sf)
             sync_student_fee_after_24_hours(sf)
 
         # Summary
@@ -339,10 +343,17 @@ class InstallmentPlanListView(APIView):
         if getattr(request.user, 'organization', None):
             queryset = queryset.filter(student_fee__student__branch__organization=request.user.organization)
 
-        student_fee_id = request.GET.get('student_fee_id')
+        student_fee_id = request.GET.get('student_fee_id') or request.GET.get('student_fee')
         plan_status = request.GET.get('status')
 
         if student_fee_id:
+            try:
+                from .razorpay_service import sync_student_fee_razorpay_links
+                target_sf = StudentFee.objects.select_related('student', 'student__admission').filter(pk=student_fee_id).first()
+                if target_sf is not None:
+                    sync_student_fee_razorpay_links(target_sf)
+            except Exception:
+                pass
             queryset = queryset.filter(student_fee_id=student_fee_id)
         if plan_status:
             queryset = queryset.filter(status=plan_status)
@@ -356,9 +367,14 @@ INSTALLMENT_PLAN_CREATOR_ROLES = {
     'super_admin',
     'admin',
     'accountant',
+    'counsellor',
     'branch_manager',
     'admin_senior_executive',
     'admin_executive',
+}
+
+INSTALLMENT_PLAN_APPROVER_ROLES = {
+    'super_admin',
 }
 
 
@@ -370,7 +386,7 @@ class InstallmentPlanCreateView(APIView):
             return Response(
                 {
                     'success': False,
-                    'message': 'Permission denied. Only Admin or Accountant can create an installment plan.',
+                    'message': 'Permission denied. Only Accountant, Counsellor, or Admin can create an installment plan.',
                 },
                 status=status.HTTP_403_FORBIDDEN,
             )
@@ -384,80 +400,163 @@ class InstallmentPlanCreateView(APIView):
 
         data = serializer.validated_data
         student_fee_id = data['student_fee_id']
+        requested_months = data.get('installment_months')
         items_data = data.get('items')
         start_date = data.get('start_date')
-        using_fee_structure_defaults = not items_data
+        using_fee_structure_months = not items_data
 
         try:
             student_fee = StudentFee.objects.select_related(
-                'fee_structure', 'fee_structure__level', 'fee_structure__course'
+                'student', 'student__branch', 'fee_structure', 'fee_structure__level', 'fee_structure__course'
             ).get(id=student_fee_id)
         except StudentFee.DoesNotExist:
             return Response({'success': False, 'message': 'Student fee not found.'}, status=status.HTTP_404_NOT_FOUND)
 
         fee_structure = student_fee.fee_structure
-        if using_fee_structure_defaults:
-            items_data = get_fee_structure_installment_items(fee_structure, base_date=start_date)
-            if not items_data:
+        now_ts = timezone.now()
+
+        if using_fee_structure_months:
+            allowed_months = normalize_installment_months(
+                getattr(fee_structure, 'installment_months', None) if fee_structure else []
+            )
+            if not allowed_months:
                 return Response(
                     {
                         'success': False,
                         'message': (
                             'No installment items provided and the linked fee structure '
-                            'does not have installment amounts configured.'
+                            'does not have installment months configured.'
                         ),
                     },
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-        # Determine initial status using utility (CSEET >2 or others >4 items → pending_approval).
-        # Uses level.name (replaces deprecated course_type).
-        level_name = (
-            getattr(getattr(fee_structure, 'level', None), 'name', '')
-            or getattr(getattr(fee_structure, 'course', None), 'name', '')
-            or ''
-        )
-        num_installments = len(items_data)
-        initial_status = get_installment_plan_status(level_name, num_installments)
+            if requested_months is None:
+                if len(allowed_months) == 1:
+                    chosen_months = allowed_months[0]
+                else:
+                    return Response(
+                        {
+                            'success': False,
+                            'message': (
+                                f"Please specify 'installment_months'. "
+                                f"Allowed options for this fee structure: {allowed_months}."
+                            ),
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+            else:
+                if requested_months not in allowed_months:
+                    return Response(
+                        {
+                            'success': False,
+                            'message': (
+                                f"Invalid installment_months ({requested_months}). "
+                                f"Allowed options for this fee structure: {allowed_months}."
+                            ),
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                chosen_months = requested_months
 
-        approved_by = None
-        approved_at = None
-        if initial_status == 'approved':
-            # approved_by = request.user if request.user.is_authenticated else None
-            approved_at = timezone.now()
+            schedule = calculate_month_based_installment_schedule(
+                student_fee=student_fee,
+                installment_months=chosen_months,
+                base_date=start_date,
+            )
 
-        # Validate total amounts match when custom items are supplied
-        if not using_fee_structure_defaults:
-            items_total = sum(float(item['amount']) for item in items_data)
-            if abs(items_total - float(student_fee.amount_due)) > 0.01:
+            with transaction.atomic():
+                plan = InstallmentPlan.objects.create(
+                    student_fee=student_fee,
+                    installment_months=schedule['installment_months'],
+                    charge_percentage=schedule['charge_percentage'],
+                    base_amount=schedule['base_amount'],
+                    per_installment_amount=schedule['per_installment_amount'],
+                    token_deducted=schedule['token_deducted'],
+                    total_amount_after_installment=schedule['total_amount_after_installment'],
+                    created_by=request.user if request.user.is_authenticated else None,
+                    status='pending_approval',
+                )
+                for item in schedule['items']:
+                    InstallmentItem.objects.create(
+                        plan=plan,
+                        original_amount=item['original_amount'],
+                        token_deducted=item['token_deducted'],
+                        amount=item['amount'],
+                        due_date=item['due_date'],
+                        is_paid=item['is_paid'],
+                        paid_at=now_ts if item['is_paid'] else None,
+                    )
+        else:
+            # Custom items: validate sum matches student_fee.amount_due
+            items_total = sum(Decimal(str(item['amount'])) for item in items_data)
+            if abs(items_total - Decimal(str(student_fee.amount_due))) > Decimal('0.01'):
                 return Response(
                     {'success': False,
                      'message': f'Sum of installment items (₹{items_total}) must equal amount due (₹{student_fee.amount_due}).'},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-        plan = InstallmentPlan.objects.create(
-            student_fee=student_fee,
-            created_by=request.user if request.user.is_authenticated else None,
-            status=initial_status,
-            approved_by=approved_by,
-            approved_at=approved_at,
-        )
-        for item in items_data:
-            InstallmentItem.objects.create(
-                plan=plan,
-                amount=item['amount'],
-                due_date=item['due_date'],
-            )
+            with transaction.atomic():
+                plan = InstallmentPlan.objects.create(
+                    student_fee=student_fee,
+                    created_by=request.user if request.user.is_authenticated else None,
+                    status='pending_approval',
+                )
+                for item in items_data:
+                    amt = Decimal(str(item['amount'])).quantize(Decimal('0.01'))
+                    InstallmentItem.objects.create(
+                        plan=plan,
+                        original_amount=amt,
+                        token_deducted=Decimal('0.00'),
+                        amount=amt,
+                        due_date=item['due_date'],
+                    )
 
-        message = (
-            'Installment plan created and approved automatically.'
-            if initial_status == 'approved'
-            else 'Installment plan created (pending approval).'
-        )
+        # Notify Super Admin for approval
+        try:
+            from core.utils import notify_users_by_role
+            target_student = getattr(student_fee, 'student', None)
+            target_branch = getattr(target_student, 'branch', None)
+            target_org = getattr(target_branch, 'organization', None) if target_branch else None
+            student_name = target_student.full_name if target_student else 'Student'
+            creator_name = (
+                getattr(request.user, 'name', '') or getattr(request.user, 'username', '') or 'Staff'
+            )
+            months_label = f"{plan.installment_months}-month " if plan.installment_months else ""
+            total_label = (
+                f" (Total after installment: ₹{plan.total_amount_after_installment})"
+                if plan.total_amount_after_installment is not None
+                else ""
+            )
+            notify_users_by_role(
+                roles=['super_admin'],
+                title='Installment Plan Approval Required',
+                body=(
+                    f"A {months_label}installment plan for {student_name}{total_label} "
+                    f"was created by {creator_name} and requires Super Admin approval."
+                ),
+                organization=target_org,
+                branch=target_branch,
+                metadata={
+                    'installment_plan_id': str(plan.id),
+                    'plan_id': str(plan.id),
+                    'student_fee_id': str(student_fee.id),
+                    'type': 'installment_plan_pending_approval',
+                },
+                email_subject=f"Installment Plan Approval Required: {student_name}",
+                notification_type='fees',
+                action_required=True,
+            )
+        except Exception as notif_exc:
+            logger.error(f"[Installment Create] Failed to notify super_admin: {notif_exc}")
+
         return Response(
-            {'success': True, 'message': message,
-             'data': InstallmentPlanListSerializer(plan).data},
+            {
+                'success': True,
+                'message': 'Installment plan created and pending Super Admin approval.',
+                'data': InstallmentPlanListSerializer(plan).data,
+            },
             status=status.HTTP_201_CREATED,
         )
 
@@ -465,8 +564,18 @@ class InstallmentPlanCreateView(APIView):
 class InstallmentPlanApproveView(APIView):
 
     def post(self, request, pk):
+        from onboarding.notifications import user_has_payment_role
+        if not user_has_payment_role(request.user, INSTALLMENT_PLAN_APPROVER_ROLES):
+            return Response(
+                {
+                    'success': False,
+                    'message': 'Permission denied. Only Super Admin can approve or reject an installment plan.',
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         try:
-            queryset = InstallmentPlan.objects.all()
+            queryset = InstallmentPlan.objects.select_related('student_fee', 'student_fee__student')
             if getattr(request.user, 'organization', None):
                 queryset = queryset.filter(student_fee__student__branch__organization=request.user.organization)
             plan = queryset.get(pk=pk)
@@ -484,15 +593,60 @@ class InstallmentPlanApproveView(APIView):
             return Response({'success': False, 'errors': serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
 
         new_status = serializer.validated_data['status']
-        plan.status = new_status
 
-        if new_status == 'approved':
-            plan.approved_by = request.user if request.user.is_authenticated else None
-            plan.approved_at = timezone.now()
-        elif new_status == 'rejected':
-            plan.rejection_reason = serializer.validated_data.get('rejection_reason', '')
+        with transaction.atomic():
+            plan.status = new_status
 
-        plan.save()
+            if new_status == 'approved':
+                plan.approved_by = request.user if request.user.is_authenticated else None
+                plan.approved_at = timezone.now()
+            elif new_status == 'rejected':
+                plan.rejection_reason = serializer.validated_data.get('rejection_reason', '')
+
+            plan.save()
+
+            if new_status == 'approved' and plan.total_amount_after_installment is not None:
+                sf = StudentFee.objects.select_for_update().get(pk=plan.student_fee_id)
+                if sf.original_total_amount is None:
+                    sf.original_total_amount = sf.total_amount
+                sf.total_fees_after_installment = plan.total_amount_after_installment
+                discount = Decimal(str(sf.discount or 0))
+                sf.total_amount = (
+                    Decimal(str(plan.total_amount_after_installment)) + discount
+                ).quantize(Decimal('0.01'))
+                sf.save(update_fields=[
+                    'original_total_amount',
+                    'total_fees_after_installment',
+                    'total_amount',
+                    'updated_at',
+                ])
+
+                has_institute_payments = Payment.objects.filter(
+                    student_fee=sf,
+                    fee_type='institute',
+                    status__in=FINAL_APPROVED_PAYMENT_STATUSES,
+                ).exists()
+                if has_institute_payments:
+                    update_student_fee_status(sf.id)
+                else:
+                    amount_due = sf.total_amount - sf.discount - sf.amount_paid
+                    if amount_due <= Decimal('0'):
+                        sf.status = 'paid'
+                    elif sf.amount_paid > Decimal('0'):
+                        sf.status = 'partial'
+                    sf.save(update_fields=['status', 'updated_at'])
+                    if not plan.items.filter(is_paid=False).exists():
+                        plan.status = 'completed'
+                        plan.save(update_fields=['status'])
+                    if sf.status == 'paid' and sf.student_id:
+                        try:
+                            from incentives.services import calculate_incentives_for_student
+                            calculate_incentives_for_student(sf.student, acting_user=request.user)
+                        except Exception as inc_exc:
+                            logger.error(
+                                f"Incentive calculation failed for student {sf.student_id} "
+                                f"after installment plan approval: {inc_exc}"
+                            )
 
         try:
             from chat.notifications import mark_approval_notification_as_read
@@ -505,6 +659,7 @@ class InstallmentPlanApproveView(APIView):
         except Exception as notif_e:
             logger.error(f"[Installment Approve] mark_approval_notification_as_read error: {notif_e}")
 
+        plan.refresh_from_db()
         return Response(
             {'success': True, 'message': f'Installment plan {new_status}.',
              'data': InstallmentPlanListSerializer(plan).data},
@@ -1097,6 +1252,11 @@ class StudentPaymentDetailView(APIView):
             student = admission.student_profile
         except Exception:
             student = None
+
+        if student is not None:
+            from .razorpay_service import sync_student_fee_razorpay_links
+            for sf in StudentFee.objects.select_related('student', 'student__admission').filter(student=student):
+                sync_student_fee_razorpay_links(sf)
 
         payment_q = Q(admission=admission) | Q(student__admission=admission)
         if student is not None:
@@ -2137,6 +2297,14 @@ class PaymentVerifyView(APIView):
                 }, status=status.HTTP_200_OK)
 
         elif new_status == 'rejected':
+            is_admission_form_payment = bool(
+                admission is not None
+                and not is_upgrade_fee
+                and not is_icsi_payment
+                and admission.status != 'enrolled'
+                and not (payment.student_fee_id and payment.admission_id is None)
+            )
+
             payment.status = 'rejected'
             payment.note = note
             payment.verified_by = request.user if request.user.is_authenticated else None
@@ -2199,21 +2367,45 @@ class PaymentVerifyView(APIView):
             amount_str = f"{float(payment.amount):,.2f}"
             rejection_reason = payment.note if getattr(payment, 'note', None) else 'No reason provided'
 
+            adm_code = None
+            admission_form_link = None
+            if is_admission_form_payment and admission is not None:
+                from .razorpay_service import build_admission_form_link
+                adm_code = (
+                    getattr(admission, 'admission_code', None)
+                    or getattr(admission, 'admission_number', None)
+                    or f"IIPS-{admission.id:06d}"
+                )
+                admission_form_link = build_admission_form_link(admission)
+
             if recipients:
                 from core.sender import send_email
                 subject = f"Payment Rejected - {payment.transaction_ref or payment.id}"
                 text_body = (
                     f"Dear {student_name},\n\n"
-                    f"Unfortunately, your payment of ₹{payment.amount} has been rejected.\n\n"
+                    f"Unfortunately, your payment of ₹{amount_str} has been rejected.\n\n"
                 )
                 if getattr(payment, 'note', None):
                     text_body += f"Reason: {payment.note}\n\n"
-                text_body += "Please contact the administration for more details.\n\nInsight Institute of Professional Studies"
+                if is_admission_form_payment and admission_form_link:
+                    text_body += (
+                        f"Admission ID: {adm_code}\n\n"
+                        f"Please open your admission form using the link below to upload payment proof again or generate a new payment link:\n"
+                        f"{admission_form_link}\n\n"
+                    )
+                else:
+                    text_body += (
+                        "Please log in to your student portal to upload payment proof again or generate a new payment link.\n\n"
+                    )
+                text_body += "Insight Institute of Professional Studies"
 
                 template_context = {
                     'student_name': student_name,
-                    'amount': payment.amount,
+                    'amount': amount_str,
                     'reason': rejection_reason,
+                    'is_admission_form_payment': is_admission_form_payment,
+                    'adm_code': adm_code,
+                    'admission_form_link': admission_form_link,
                     'primary_color': '#ed7c31',
                     'org_name': 'Insight Institute of Professional Studies',
                 }
@@ -2234,12 +2426,64 @@ class PaymentVerifyView(APIView):
             # WhatsApp: notify student + parent phones
             try:
                 from chat.notifications import send_whatsapp_with_fallback
-                wa_fallback = (
-                    f"Dear {student_name},\n\n"
-                    f"Unfortunately your payment of ₹{amount_str} has been rejected.\n"
-                    f"Reason: {rejection_reason}\n\n"
-                    f"Please contact administration immediately for resolution."
-                )
+                if is_admission_form_payment and adm_code and admission_form_link:
+                    wa_template_name = getattr(
+                        settings,
+                        'WHATSAPP_ADMISSION_PAYMENT_REJECTED_TEMPLATE',
+                        'admission_payment_rejected',
+                    )
+                    wa_components = [
+                        {
+                            "type": "body",
+                            "parameters": [
+                                {"type": "text", "text": student_name},
+                                {"type": "text", "text": amount_str},
+                                {"type": "text", "text": rejection_reason},
+                                {"type": "text", "text": str(adm_code)},
+                            ],
+                        },
+                        {
+                            "type": "button",
+                            "sub_type": "url",
+                            "index": 0,
+                            "parameters": [
+                                {"type": "text", "text": str(adm_code)},
+                            ],
+                        },
+                    ]
+                    wa_fallback = (
+                        f"Dear {student_name},\n\n"
+                        f"Unfortunately your admission payment of ₹{amount_str} has been rejected.\n"
+                        f"Reason: {rejection_reason}\n"
+                        f"Admission ID: {adm_code}\n\n"
+                        f"Please open your admission form using the link below to upload payment proof again or generate a new payment link:\n"
+                        f"{admission_form_link}\n\n"
+                        f"Thank you,\n"
+                        f"Insight Institute of Professional Studies"
+                    )
+                else:
+                    wa_template_name = getattr(
+                        settings,
+                        'WHATSAPP_STUDENT_PAYMENT_REJECTED_TEMPLATE',
+                        'payment_rejected_',
+                    )
+                    wa_components = [{
+                        "type": "body",
+                        "parameters": [
+                            {"type": "text", "text": student_name},
+                            {"type": "text", "text": amount_str},
+                            {"type": "text", "text": rejection_reason},
+                        ],
+                    }]
+                    wa_fallback = (
+                        f"Dear {student_name},\n\n"
+                        f"Unfortunately your payment of ₹{amount_str} has been rejected.\n"
+                        f"Reason: {rejection_reason}\n\n"
+                        f"Please log in to your student portal to upload payment proof again or generate a new payment link.\n\n"
+                        f"Thank you,\n"
+                        f"Insight Institute of Professional Studies"
+                    )
+
                 wa_phones = set()
                 if payment.admission:
                     if getattr(payment.admission, 'phone_student', None):
@@ -2259,19 +2503,12 @@ class PaymentVerifyView(APIView):
                     try:
                         send_whatsapp_with_fallback(
                             to=phone,
-                            template_name="payment_rejected_",
+                            template_name=wa_template_name,
                             language_code="en",
-                            components=[{
-                                "type": "body",
-                                "parameters": [
-                                    {"type": "text", "text": student_name},
-                                    {"type": "text", "text": amount_str},
-                                    {"type": "text", "text": rejection_reason},
-                                ]
-                            }],
+                            components=wa_components,
                             fallback_body=wa_fallback,
                         )
-                        logger.info(f"[Payment Rejected] WhatsApp sent to {phone}")
+                        logger.info(f"[Payment Rejected] WhatsApp ({wa_template_name}) sent to {phone}")
                     except Exception as wa_err:
                         logger.error(f"[Payment Rejected] WhatsApp to {phone} failed: {wa_err}")
             except Exception as wa_import_err:
@@ -2881,16 +3118,24 @@ def _ordinal_installment_label(index: int) -> str:
 def _is_default_lumpsum_plan(plan, items) -> bool:
     """
     Detect auto-created single-item lumpsum placeholder plans generated during
-    enrollment/fee-structure auto-assignment (1 item equal to StudentFee.total_amount).
-    Explicit installment plans created by Admin/Accountant (2+ items or partial
-    installment amounts) return False and are surfaced in the student portal.
+    enrollment/fee-structure auto-assignment (1 item equal to StudentFee.total_amount
+    or StudentFee.original_total_amount, with no installment_months configured).
+    Explicit installment plans created by Accountant/Counsellor/Admin return False
+    and are surfaced in the student portal once approved by Super Admin.
     """
+    if getattr(plan, 'installment_months', None) is not None:
+        return False
     if len(items) != 1:
         return False
     sf = getattr(plan, 'student_fee', None)
     if sf is None:
         return False
-    return abs(Decimal(str(items[0].amount)) - Decimal(str(sf.total_amount))) <= Decimal('0.01')
+    item_amt = Decimal(str(items[0].amount))
+    if abs(item_amt - Decimal(str(sf.total_amount))) <= Decimal('0.01'):
+        return True
+    if sf.original_total_amount is not None and abs(item_amt - Decimal(str(sf.original_total_amount))) <= Decimal('0.01'):
+        return True
+    return False
 
 
 def _get_installment_item_label(item) -> str:
@@ -2924,8 +3169,10 @@ def _build_student_portal_installments(student_fees, payments):
             pending_by_item[item_id] = pending_by_item.get(item_id, Decimal('0')) + amt
 
     plans_qs = (
-        InstallmentPlan.objects.filter(student_fee__in=student_fees)
-        .exclude(status='rejected')
+        InstallmentPlan.objects.filter(
+            student_fee__in=student_fees,
+            status__in=('approved', 'active', 'completed'),
+        )
         .select_related('student_fee__student', 'student_fee__fee_structure')
         .prefetch_related('items')
         .order_by('-created_at')
@@ -2978,6 +3225,8 @@ def _build_student_portal_installments(student_fees, payments):
                 'student_fee_id': str(plan.student_fee_id),
                 'installment_number': idx,
                 'label': label,
+                'original_amount': float(item.original_amount) if item.original_amount is not None else float(item_amount),
+                'token_deducted': float(item.token_deducted or 0),
                 'amount': float(item_amount),
                 'due_date': item.due_date.isoformat() if item.due_date else None,
                 'is_paid': bool(item.is_paid),
@@ -3004,6 +3253,16 @@ def _build_student_portal_installments(student_fees, payments):
             'student_fee': str(plan.student_fee_id),
             'student_name': plan.student_fee.student.full_name if plan.student_fee and plan.student_fee.student else '',
             'fee_name': plan.student_fee.fee_structure.name if plan.student_fee and plan.student_fee.fee_structure else '',
+            'installment_months': plan.installment_months,
+            'charge_percentage': float(plan.charge_percentage or 0),
+            'base_amount': float(plan.base_amount) if plan.base_amount is not None else None,
+            'per_installment_amount': float(plan.per_installment_amount) if plan.per_installment_amount is not None else None,
+            'token_deducted': float(plan.token_deducted or 0),
+            'total_amount_after_installment': (
+                float(plan.total_amount_after_installment)
+                if plan.total_amount_after_installment is not None
+                else None
+            ),
             'status': plan.status,
             'status_display': plan.get_status_display(),
             'approved_by': str(plan.approved_by_id) if plan.approved_by_id else None,
@@ -3084,8 +3343,10 @@ class MyFeesAPIView(APIView):
         except (Student.DoesNotExist, ParentLink.DoesNotExist):
             return Response({'success': False, 'message': 'Student profile not found or access denied.'}, status=404)
             
-        student_fees = StudentFee.objects.select_related('fee_structure').filter(student=student).order_by('-created_at')
+        student_fees = StudentFee.objects.select_related('fee_structure', 'student', 'student__admission').filter(student=student).order_by('-created_at')
+        from .razorpay_service import sync_student_fee_razorpay_links
         for sf in student_fees:
+            sync_student_fee_razorpay_links(sf)
             sync_student_fee_after_24_hours(sf)
         payments = Payment.objects.filter(student=student).order_by('-payment_date', '-created_at')
         
@@ -3845,9 +4106,14 @@ class MyFeesAPIView(APIView):
                                     is_enrolled_student=True,
                                 )
                     elif live_status == 'paid' and same_target:
+                        try:
+                            from .razorpay_service import sync_payment_link_status as _sync_rzp_link
+                            _sync_rzp_link(old_link_id, reference_id_fallback=f"SF_{student_fee.id}")
+                        except Exception as sync_err:
+                            logger.warning(f"[MyFees] Failed auto-syncing paid link {old_link_id}: {sync_err}")
                         return Response({
                             'success': False,
-                            'message': 'Your payment for this link has already been received and is being processed. Please check the payment history.',
+                            'message': 'Your payment for this link has already been received and recorded. Please refresh your fees.',
                             'data': {'payment_link_id': old_link_id, 'status': 'paid'},
                         }, status=status.HTTP_409_CONFLICT)
                     elif same_target:
@@ -4272,12 +4538,13 @@ class RazorpayGeneratePaymentLinkView(APIView):
         if amount <= 0:
             return Response({'success': False, 'message': 'Amount must be greater than zero.'}, status=400)
 
-        admission = None
-        try:
-            from onboarding.models import Admission
-            admission = Admission.objects.filter(email=student.email).order_by('-submitted_at').first()
-        except Exception:
-            pass
+        admission = getattr(student, 'admission', None)
+        if admission is None:
+            try:
+                from onboarding.models import Admission
+                admission = Admission.objects.filter(email=student.email).order_by('-submitted_at').first()
+            except Exception:
+                pass
 
         import time
         ref_id = f"SF_{int(time.time())}_{sf.id.hex[:16]}"
@@ -4319,13 +4586,13 @@ class RazorpayGeneratePaymentLinkView(APIView):
                 admission.razorpay_payment_link    = rp.get('short_url', '')
                 admission.razorpay_payment_link_id = rp.get('id', '')
                 admission.save(update_fields=['razorpay_payment_link', 'razorpay_payment_link_id', 'updated_at'])
-                admission.add_payment_history_entry('payment_link_created', {
+                gen_hist_payload = {
                     'fee_type': 'institute',
                     'fee_type_display': 'Institute Fee',
                     'link_scope': 'student_fee',
                     'student_fee_id': str(sf.id),
                     'payment_choice': 'online',
-                    'payment_type': str(payment_type),
+                    'payment_type': 'installment' if installment_item is not None else str(payment_type),
                     'amount': float(amount),
                     'razorpay_payment_link': rp.get('short_url', ''),
                     'razorpay_payment_link_id': rp.get('id', ''),
@@ -4334,7 +4601,11 @@ class RazorpayGeneratePaymentLinkView(APIView):
                     'status': 'payment_pending',
                     'date': timezone.now().date().isoformat(),
                     'note': 'Payment link generated via Razorpay.',
-                })
+                }
+                if installment_item is not None:
+                    gen_hist_payload['installment_item_id'] = str(installment_item.id)
+                    gen_hist_payload['installment_label'] = _get_installment_item_label(installment_item)
+                admission.add_payment_history_entry('payment_link_created', gen_hist_payload)
                 from .tasks import schedule_payment_link_expiry_check
                 schedule_payment_link_expiry_check(
                     link_id=rp.get('id', ''),
