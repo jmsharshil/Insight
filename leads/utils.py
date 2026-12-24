@@ -49,14 +49,15 @@ class LeadService:
             # ── Step 2: Remove form_type from data — already in validated_data ─
             # Set initial stage based on form type
             form_type = validated_data.get('form_type')
-            # Inquiry forms ? converted immediately; an Admission is auto-created below.
-            initial_stage = 'converted' if form_type == 'inquiry' else STAGE_NEW
+            # Inquiry forms start in 'visited' status; an Admission is still
+            # auto-created below so the student receives the admission-form link
+            # along with the brochure and video WhatsApp messages.
+            initial_stage = 'visited' if form_type == 'inquiry' else STAGE_NEW
             validated_data['current_stage'] = initial_stage
 
-            # Stamp converted_at for inquiry leads
-            if initial_stage == 'converted':
-                from django.utils import timezone as _tz
-                validated_data['converted_at'] = _tz.now().date()
+            # Mark inquiry leads as visited immediately
+            if initial_stage == 'visited':
+                validated_data['is_visited'] = True
 
             # ── Step 2b: Extract assigned_to before creating the Lead ──────────
             # It is already resolved to a User instance (or None) by the serializer.
@@ -108,7 +109,11 @@ class LeadService:
             # an Admission record and notify the student with an admission-form link.
             if form_type == 'inquiry':
                 try:
-                    LeadService.auto_create_admission_for_lead(lead, changed_by=user)
+                    LeadService.auto_create_admission_for_lead(
+                        lead,
+                        changed_by=user,
+                        send_whatsapp=True,
+                    )
                 except Exception as _exc:
                     logger.error(
                         f"auto_create_admission_for_lead failed for lead {lead.id}: {_exc}"
@@ -275,18 +280,20 @@ class LeadService:
     # ─────────────────────────────────────────────────────────────────────────
 
     @staticmethod
-    def auto_create_admission_for_lead(lead, changed_by=None):
+    def auto_create_admission_for_lead(lead, changed_by=None, send_whatsapp=True):
         """
-        Auto-create an Admission record from a converted Lead and send the
+        Auto-create an Admission record from a Lead and optionally send the
         student their admission-form link via email and WhatsApp.
 
         Called automatically when:
-          - An inquiry form is submitted (create_lead, form_type='inquiry')
-          - A CRM user manually moves a lead to the 'converted' stage
+          - An inquiry form is submitted (create_lead, form_type='inquiry', send_whatsapp=True)
+          - A CRM user manually moves a lead to the 'converted' stage (send_whatsapp=False)
 
         Args:
-            lead       : Lead instance (already saved, current_stage='converted')
-            changed_by : User | None — the actor (None for public form submissions)
+            lead          : Lead instance (already saved)
+            changed_by    : User | None — the actor (None for public form submissions)
+            send_whatsapp : bool — whether to dispatch WhatsApp messages (True on inquiry form,
+                            False on manual stage change to 'converted')
 
         Returns:
             Admission instance, or None if one already exists.
@@ -300,10 +307,31 @@ class LeadService:
             return None
 
         auto_note = (
-            f"Auto-created from converted lead #{lead.id} "
-            f"(inquiry form submission). Waiting for student to submit the admission form."
+            f"Auto-created from inquiry form lead #{lead.id} (visited). "
+            f"Waiting for student to submit the admission form."
+            if lead.current_stage == 'visited'
+            else f"Auto-created from converted lead #{lead.id}. "
+                 f"Waiting for student to submit the admission form."
         )
-        assigned_counsellor = lead.assigned_to
+        from incentives.services import _user_matches_role, infer_role_bucket_for_user
+
+        # Only assign lead.assigned_to as counsellor if they actually hold the counsellor role
+        assigned_counsellor = (
+            lead.assigned_to
+            if (lead.assigned_to and _user_matches_role(lead.assigned_to, 'counsellor'))
+            else (getattr(lead, 'counsellor', None) if getattr(lead, 'counsellor_id', None) else None)
+        )
+        tele_caller_user = getattr(lead, 'tele_caller', None)
+        sales_person_user = getattr(lead, 'sales_person', None)
+        front_desk_user = getattr(lead, 'front_desk', None)
+        if lead.assigned_to:
+            bucket = infer_role_bucket_for_user(lead.assigned_to)
+            if bucket == 'tele_caller' and not tele_caller_user:
+                tele_caller_user = lead.assigned_to
+            elif bucket == 'sales_person' and not sales_person_user:
+                sales_person_user = lead.assigned_to
+            elif bucket == 'front_desk' and not front_desk_user:
+                front_desk_user = lead.assigned_to
 
         admission = Admission(
             id=lead.id,
@@ -339,18 +367,20 @@ class LeadService:
             incentive_source=getattr(lead, 'incentive_source', None),
             school=getattr(lead, 'school', None),
             school_name_manual=getattr(lead, 'school_name_manual', '') or '',
-            tele_caller=getattr(lead, 'tele_caller', None),
+            tele_caller=tele_caller_user,
             counsellor=getattr(lead, 'counsellor', None) or assigned_counsellor,
-            sales_person=getattr(lead, 'sales_person', None),
-            front_desk=getattr(lead, 'front_desk', None),
+            sales_person=sales_person_user,
+            front_desk=front_desk_user,
             role_attributions=dict(getattr(lead, 'role_attributions', None) or {}),
             consent=True,
-            tenth_medium=lead.tenth_medium or 'cbse',
+            tenth_board=lead.tenth_board or None,
+            tenth_medium=lead.tenth_medium or None,
             tenth_school=lead.tenth_school or '',
             tenth_coaching=lead.tenth_coaching or '',
             tenth_percentage=lead.tenth_percentage or 0,
             tenth_percentile=lead.tenth_percentile or 0,
-            twelfth_medium=lead.twelfth_medium or 'cbse',
+            twelfth_board=lead.twelfth_board or None,
+            twelfth_medium=lead.twelfth_medium or None,
             twelfth_school=lead.twelfth_school or '',
             twelfth_coaching=lead.twelfth_coaching or '',
             twelfth_percentage=lead.twelfth_percentage or 0,
@@ -439,7 +469,7 @@ class LeadService:
             except Exception as exc:
                 logger.error(f"Failed to send admission form email to {admission.email}: {exc}")
 
-        if admission.phone_student:
+        if send_whatsapp and admission.phone_student:
             try:
                 from chat.notifications import send_whatsapp_with_fallback
                 send_whatsapp_with_fallback(
@@ -453,7 +483,7 @@ class LeadService:
             except Exception as exc:
                 logger.error(f"Failed to send admission form WhatsApp to {admission.phone_student}: {exc}")
 
-        # ── Converted Lead Notifications (System & WhatsApp) ───────────────────
+        # ── Lead Notifications (System & optional WhatsApp) ────────────────────
         try:
             from core.utils import notify_users_by_role
             from chat.notifications import send_system_notification, send_whatsapp_with_fallback
@@ -463,11 +493,20 @@ class LeadService:
             org = getattr(branch, 'organization', None) if branch else None
 
             # 1. System Notification to Administrative Roles
-            notif_title = f"New Converted Lead: {student_name}"
-            notif_body = (
-                f"Inquiry received for {course_display}. "
-                f"Lead #{lead.id} auto-converted to Admission {adm_code}."
-            )
+            if lead.current_stage == 'visited':
+                notif_title = f"New Inquiry Lead (Visited): {student_name}"
+                notif_body = (
+                    f"Inquiry received for {course_display}. "
+                    f"Lead #{lead.id} arrived in Visited status (Admission {adm_code})."
+                )
+                counsellor_title = f"Inquiry Lead Assigned: {student_name}"
+            else:
+                notif_title = f"New Converted Lead: {student_name}"
+                notif_body = (
+                    f"Inquiry received for {course_display}. "
+                    f"Lead #{lead.id} auto-converted to Admission {adm_code}."
+                )
+                counsellor_title = f"Converted Lead Assigned: {student_name}"
             notif_metadata = {
                 'type': 'lead_converted',
                 'lead_id': str(lead.id),
@@ -494,7 +533,6 @@ class LeadService:
             # 2. Targeted System Notification for Assigned Counsellor
             if assigned_counsellor and hasattr(assigned_counsellor, 'id'):
                 try:
-                    counsellor_title = f"Converted Lead Assigned: {student_name}"
                     counsellor_body = (
                         f"Inquiry for {course_display} (Admission {adm_code}) has been assigned to you. "
                         f"Lead #{lead.id}."
@@ -512,7 +550,7 @@ class LeadService:
             # 3. WhatsApp Notification to Assigned Counsellor (New Lead Arrived)
             # Note: `admission_process` template is sent ONLY to the student's phone above.
             from chat.notifications import is_super_admin_user
-            if assigned_counsellor and getattr(assigned_counsellor, 'phone', None) and not is_super_admin_user(assigned_counsellor):
+            if send_whatsapp and assigned_counsellor and getattr(assigned_counsellor, 'phone', None) and not is_super_admin_user(assigned_counsellor):
                 try:
                     counsellor_wa_text = (
                         f"🔔 New Lead Arrived & Assigned!\n\n"

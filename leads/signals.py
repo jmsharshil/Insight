@@ -81,6 +81,13 @@ def auto_assign_lead(sender, instance, **kwargs):
                     # No previous leads, start with the first user
                     instance.assigned_to = users_list[0]
 
+                if instance.assigned_to is not None:
+                    if not getattr(instance, 'tele_caller_id', None):
+                        instance.tele_caller = instance.assigned_to
+                    attrs_map = dict(getattr(instance, 'role_attributions', None) or {})
+                    attrs_map.setdefault('tele_caller', str(instance.assigned_to.id))
+                    instance.role_attributions = attrs_map
+
 
 @receiver(post_save, sender='leads.Lead')
 def notify_new_lead_assignment(sender, instance, created, **kwargs):

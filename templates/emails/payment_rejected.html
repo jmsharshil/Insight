@@ -13,7 +13,20 @@
 <p><strong>Reason:</strong> {{ reason }}</p>
 {% endif %}
 
-<p>Please contact the administration immediately for resolution and next steps.</p>
+{% if is_admission_form_payment and admission_form_link %}
+{% if adm_code %}
+<p><strong>Admission ID:</strong> {{ adm_code }}</p>
+{% endif %}
+<p>Please open your admission form using the button below to upload payment proof again or generate a new payment link:</p>
+<p style="text-align: center; margin: 24px 0;">
+    <a href="{{ admission_form_link }}" style="display: inline-block; background: {{ primary_color|default:'#ed7c31' }}; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 6px; font-weight: bold;">
+        Open Admission Form
+    </a>
+</p>
+<p style="font-size: 13px; color: #555;">Or copy this link into your browser: <a href="{{ admission_form_link }}">{{ admission_form_link }}</a></p>
+{% else %}
+<p>Please log in to your student portal to upload payment proof again or generate a new payment link.</p>
+{% endif %}
 
 <p style="color: #28a745; font-weight: bold;">We are here to help — reach out to your counsellor if you have any questions.</p>
 

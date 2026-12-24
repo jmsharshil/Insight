@@ -163,12 +163,30 @@ class PaySlipSerializer(serializers.ModelSerializer):
     late_deduction_log = serializers.SerializerMethodField()
     absence_deduction_log = serializers.SerializerMethodField()
     exam_supervisor_summary = serializers.SerializerMethodField()
+    retention_percentage = serializers.SerializerMethodField()
+    retention_note = serializers.SerializerMethodField()
+    retention_history = serializers.SerializerMethodField()
 
     def get_total_hours(self, obj):
         return str(round(getattr(obj, 'total_session_hours', 0) or 0, 2))
 
     def get_gross_salary(self, obj):
         return str(round((getattr(obj, 'basic_salary', 0) or 0) + (getattr(obj, 'hour_based_amount', 0) or 0), 2))
+
+    def get_retention_percentage(self, obj):
+        pct = Decimal('0.00')
+        if getattr(obj, 'faculty_id', None) and obj.faculty and getattr(obj.faculty, 'salary_retention_percentage', None) is not None:
+            pct = Decimal(str(obj.faculty.salary_retention_percentage or 0))
+        elif getattr(obj, 'user_id', None) and obj.user and getattr(obj.user, 'salary_retention_percentage', None) is not None:
+            pct = Decimal(str(obj.user.salary_retention_percentage or 0))
+        return f"{pct.quantize(Decimal('0.01'))}"
+
+    def get_retention_note(self, obj):
+        amt = Decimal(str(getattr(obj, 'retention_deduction', 0) or 0))
+        if amt <= 0:
+            return ''
+        pct = self.get_retention_percentage(obj)
+        return f"Retention ({pct}%): -{amt.quantize(Decimal('0.01'))}"
 
     class Meta:
         model = PaySlip
@@ -178,7 +196,9 @@ class PaySlipSerializer(serializers.ModelSerializer):
             'late_penalty', 'late_penalty_minutes', 'per_day_deduction_log',
             'late_deduction_log', 'absence_deduction_log',
             'absence_deductions', 'leave_deductions',
-            'retention_deduction', 'retention_refund_amount', 'other_deductions', 'deduction_note',
+            'retention_percentage', 'retention_deduction', 'retention_note',
+            'retention_refund_amount', 'retention_history',
+            'other_deductions', 'deduction_note',
             'attendance_bonus', 'leave_encashment', 'bonus', 'extra_shift_allowance',
             'reimbursements_amount', 'reimbursement_notes',
             'odometer_amount', 'odometer_notes',
@@ -554,7 +574,9 @@ class MyPaySlipSerializer(PaySlipSerializer):
             'late_penalty', 'late_penalty_minutes', 'per_day_deduction_log',
             'late_deduction_log', 'absence_deduction_log',
             'absence_deductions', 'leave_deductions',
-            'retention_deduction', 'retention_refund_amount', 'retention_history', 'other_deductions', 'deduction_note',
+            'retention_percentage', 'retention_deduction', 'retention_note',
+            'retention_refund_amount', 'retention_history',
+            'other_deductions', 'deduction_note',
             'attendance_bonus', 'leave_encashment', 'bonus', 'extra_shift_allowance',
             'reimbursements_amount', 'reimbursement_notes',
             'odometer_amount', 'odometer_notes',

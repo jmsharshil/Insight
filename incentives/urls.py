@@ -4,6 +4,11 @@ from .views import (
     PublicSchoolListView,
     SchoolListCreateView,
     SchoolDetailView,
+    SchoolExcelTemplateView,
+    SchoolExcelUploadView,
+    IncentiveBreakdownListCreateView,
+    IncentiveBreakdownDetailView,
+    IncentiveBreakdownApplyView,
     IncentiveSourceListCreateView,
     IncentiveSourceDetailView,
     SalesLeadExcelTemplateView,
@@ -20,6 +25,8 @@ from .views import (
     IncentiveWhatsAppNotifyView,
     IncentiveDashboardView,
     MyIncentivesView,
+    UserRetentionIncentiveSummaryView,
+    UserRetentionIncentiveDetailView,
 )
 
 urlpatterns = [
@@ -27,9 +34,16 @@ urlpatterns = [
     path('public/sources/', PublicIncentiveSourceListView.as_view(), name='incentive-public-sources'),
     path('public/schools/', PublicSchoolListView.as_view(), name='incentive-public-schools'),
 
-    # Schools master
+    # Schools master & bulk Excel upload
     path('schools/', SchoolListCreateView.as_view(), name='incentive-school-list-create'),
+    path('schools/excel-template/', SchoolExcelTemplateView.as_view(), name='incentive-school-excel-template'),
+    path('schools/excel-upload/', SchoolExcelUploadView.as_view(), name='incentive-school-excel-upload'),
     path('schools/<uuid:pk>/', SchoolDetailView.as_view(), name='incentive-school-detail'),
+
+    # Yearly Incentive Breakdown (applies across ALL sources)
+    path('breakdowns/', IncentiveBreakdownListCreateView.as_view(), name='incentive-breakdown-list-create'),
+    path('breakdowns/<uuid:pk>/', IncentiveBreakdownDetailView.as_view(), name='incentive-breakdown-detail'),
+    path('breakdowns/<uuid:pk>/apply/', IncentiveBreakdownApplyView.as_view(), name='incentive-breakdown-apply'),
 
     # Source & incentive rules configuration (Super Admin)
     path('sources/', IncentiveSourceListCreateView.as_view(), name='incentive-source-list-create'),
@@ -54,4 +68,6 @@ urlpatterns = [
     path('notify-whatsapp/', IncentiveWhatsAppNotifyView.as_view(), name='incentive-notify-whatsapp'),
     path('dashboard/', IncentiveDashboardView.as_view(), name='incentive-dashboard'),
     path('my-incentives/', MyIncentivesView.as_view(), name='incentive-my-incentives'),
+    path('user-retention-incentives/', UserRetentionIncentiveSummaryView.as_view(), name='incentive-user-retention-incentives'),
+    path('user-retention-incentives/<uuid:user_id>/', UserRetentionIncentiveDetailView.as_view(), name='incentive-user-retention-incentives-detail'),
 ]

@@ -5,7 +5,7 @@ from fees.models import *
 class FeeStructureAdmin(admin.ModelAdmin):
     list_display = ('id', 'name', 'course', 'level', 'syllabus', 'batch', 'total_amount', 'icsi_registration_fees',
                     'icsi_exam_fees', 'token_amount', 'after_24_hours_till_15_days_amount',
-                    'installment_1_amount', 'installment_2_amount', 'installment_3_amount', 'installment_4_amount',
+                    'installment_months', 'installment_charge_percent',
                     'description', 'is_active',
                     'created_by', 'created_at',)
     search_fields = ('name', 'description')
@@ -19,6 +19,7 @@ class FeeStructureAdmin(admin.ModelAdmin):
 class StudentFeeAdmin(admin.ModelAdmin):
     list_display = (
         'id', 'student', 'fee_structure', 'total_amount', 'original_total_amount',
+        'total_fees_after_installment',
         'discount', 'amount_paid', 'status',
         'icsi_total_amount', 'icsi_amount_paid', 'icsi_status',
         'token_paid_at', 'after_24h_fee_applied', 'due_date', 'created_at',
@@ -108,12 +109,16 @@ class FeeTimingConfigAdmin(admin.ModelAdmin):
 
 @admin.register(InstallmentPlan)
 class InstallmentPlanAdmin(admin.ModelAdmin):
-    list_display = ('id', 'student_fee', 'created_by', 'status', 'approved_by', 'approved_at', 'rejection_reason', 'created_at',)
-    list_filter = ('student_fee', 'status', 'approved_at', 'created_by', 'created_at', 'approved_by',)
+    list_display = (
+        'id', 'student_fee', 'installment_months', 'charge_percentage',
+        'per_installment_amount', 'token_deducted', 'total_amount_after_installment',
+        'created_by', 'status', 'approved_by', 'approved_at', 'rejection_reason', 'created_at',
+    )
+    list_filter = ('student_fee', 'status', 'installment_months', 'approved_at', 'created_by', 'created_at', 'approved_by',)
 
 @admin.register(InstallmentItem)
 class InstallmentItemAdmin(admin.ModelAdmin):
-    list_display = ('id', 'plan', 'amount', 'due_date', 'is_paid', 'paid_at',)
+    list_display = ('id', 'plan', 'original_amount', 'token_deducted', 'amount', 'due_date', 'is_paid', 'paid_at',)
     list_filter = ('is_paid', 'due_date', 'paid_at', 'plan',)
 
 @admin.register(Payment)

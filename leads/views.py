@@ -2021,8 +2021,8 @@ class LeadListView(APIView):
         tag = "duplicate" if duplicate_lead else "new"
 
         # For non-inquiry forms, send standard "New Lead Received" notification.
-        # Inquiry forms are converted leads and have already dispatched dedicated
-        # converted-lead system and WhatsApp notifications in auto_create_admission_for_lead.
+        # Inquiry forms arrive in 'visited' status and have already dispatched
+        # dedicated system and WhatsApp notifications in auto_create_admission_for_lead.
         if lead.form_type != 'inquiry':
             from core.utils import notify_users_by_role
             notify_users_by_role(
@@ -2134,7 +2134,7 @@ class LeadStatusUpdateView(APIView):
 
         old_stage = lead.current_stage
 
-        # ── Handle conversion: auto-create Admission record ──────────────────
+        # ── Handle conversion: auto-create Admission record (no WhatsApp on stage change) ──
         admission_created = False
         admission = None
         assigned_counsellor = None
@@ -2144,6 +2144,7 @@ class LeadStatusUpdateView(APIView):
                 _adm = _LS.auto_create_admission_for_lead(
                     lead,
                     changed_by=request.user if request.user.is_authenticated else None,
+                    send_whatsapp=False,
                 )
                 if _adm is not None:
                     admission = _adm
@@ -2534,7 +2535,19 @@ class LeadReassignView(APIView):
         # ── Apply reassignment ───────────────────────────────────────────
         lead.assigned_to = new_assignee
         lead.updated_by = user
-        lead.save(update_fields=['assigned_to', 'updated_by', 'updated_at'])
+        update_fields = ['assigned_to', 'updated_by', 'updated_at']
+        if new_assignee is not None:
+            from incentives.services import infer_role_bucket_for_user
+            bucket = infer_role_bucket_for_user(new_assignee)
+            if bucket in ('tele_caller', 'counsellor', 'sales_person', 'front_desk'):
+                setattr(lead, bucket, new_assignee)
+                update_fields.append(bucket)
+            if getattr(new_assignee, 'role', None):
+                attrs_map = dict(lead.role_attributions or {})
+                attrs_map[new_assignee.role] = str(new_assignee.id)
+                lead.role_attributions = attrs_map
+                update_fields.append('role_attributions')
+        lead.save(update_fields=update_fields)
 
         logger.info(
             f"Lead {lead.id} reassigned: "
@@ -2684,7 +2697,19 @@ class LeadAssignView(APIView):
         # ── Apply assignment ─────────────────────────────────────────────────
         lead.assigned_to = new_assignee
         lead.updated_by = user
-        lead.save(update_fields=['assigned_to', 'updated_by', 'updated_at'])
+        update_fields = ['assigned_to', 'updated_by', 'updated_at']
+        if new_assignee is not None:
+            from incentives.services import infer_role_bucket_for_user
+            bucket = infer_role_bucket_for_user(new_assignee)
+            if bucket in ('tele_caller', 'counsellor', 'sales_person', 'front_desk'):
+                setattr(lead, bucket, new_assignee)
+                update_fields.append(bucket)
+            if getattr(new_assignee, 'role', None):
+                attrs_map = dict(lead.role_attributions or {})
+                attrs_map[new_assignee.role] = str(new_assignee.id)
+                lead.role_attributions = attrs_map
+                update_fields.append('role_attributions')
+        lead.save(update_fields=update_fields)
 
         logger.info(
             f"Lead {lead.id} assigned to {new_assignee} by {user}"
@@ -2936,7 +2961,19 @@ class LeadTransferRequestListCreateView(APIView):
 
         lead.assigned_to = new_assignee
         lead.updated_by = user
-        lead.save(update_fields=['assigned_to', 'updated_by', 'updated_at'])
+        update_fields = ['assigned_to', 'updated_by', 'updated_at']
+        if new_assignee is not None:
+            from incentives.services import infer_role_bucket_for_user
+            bucket = infer_role_bucket_for_user(new_assignee)
+            if bucket in ('tele_caller', 'counsellor', 'sales_person', 'front_desk'):
+                setattr(lead, bucket, new_assignee)
+                update_fields.append(bucket)
+            if getattr(new_assignee, 'role', None):
+                attrs_map = dict(lead.role_attributions or {})
+                attrs_map[new_assignee.role] = str(new_assignee.id)
+                lead.role_attributions = attrs_map
+                update_fields.append('role_attributions')
+        lead.save(update_fields=update_fields)
 
         LeadAssignmentLog.objects.create(
             lead=lead,

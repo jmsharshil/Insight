@@ -744,7 +744,7 @@ def _get_incentives_for_user(user, payroll_run):
         )
         entries = IncentiveEntry.objects.filter(
             recipient_user=user,
-        ).exclude(role_type='school').filter(
+        ).exclude(role_type__in=('school', 'agent')).filter(
             due_unlinked | Q(payroll_run=payroll_run)
         )
         total = sum((e.amount for e in entries), Decimal('0'))

@@ -145,21 +145,15 @@ class FeeStructure(models.Model):
         max_digits=10, decimal_places=2, null=True, blank=True,
         verbose_name='After 24 Hours Till 15 Days Amount'
     )
-    installment_1_amount = models.DecimalField(
-        max_digits=10, decimal_places=2, null=True, blank=True,
-        verbose_name='1st Installment Amount'
+    installment_months = models.JSONField(
+        default=list, blank=True,
+        verbose_name='Installment Months Options',
+        help_text='List of allowed installment month durations, e.g. [2, 4, 6].',
     )
-    installment_2_amount = models.DecimalField(
-        max_digits=10, decimal_places=2, null=True, blank=True,
-        verbose_name='2nd Installment Amount'
-    )
-    installment_3_amount = models.DecimalField(
-        max_digits=10, decimal_places=2, null=True, blank=True,
-        verbose_name='3rd Installment Amount'
-    )
-    installment_4_amount = models.DecimalField(
-        max_digits=10, decimal_places=2, null=True, blank=True,
-        verbose_name='4th Installment Amount'
+    installment_charge_percent = models.DecimalField(
+        max_digits=5, decimal_places=2, default=Decimal('1.00'),
+        verbose_name='Per-Installment Charge (%)',
+        help_text='Percentage charge added per installment (default 1.00%).',
     )
     description = models.TextField(blank=True)
     is_active   = models.BooleanField(default=True)
@@ -343,7 +337,11 @@ class StudentFee(models.Model):
     )
     original_total_amount = models.DecimalField(
         max_digits=10, decimal_places=2, null=True, blank=True,
-        help_text='Original total_amount before 24-hour fee escalation was applied.',
+        help_text='Original total_amount before 24-hour fee escalation or installment charges were applied.',
+    )
+    total_fees_after_installment = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True,
+        help_text='Final total institute fees stored after an approved institute installment plan is applied.',
     )
     after_24h_fee_applied = models.BooleanField(
         default=False,
@@ -385,6 +383,30 @@ class InstallmentPlan(models.Model):
         StudentFee, on_delete=models.CASCADE,
         related_name='installment_plans',
     )
+    installment_months = models.PositiveSmallIntegerField(
+        null=True, blank=True,
+        help_text='Number of monthly installments selected from FeeStructure.installment_months.',
+    )
+    charge_percentage = models.DecimalField(
+        max_digits=5, decimal_places=2, default=Decimal('0.00'),
+        help_text='Percentage charge applied per installment (e.g. 1.00 for 1%).',
+    )
+    base_amount = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True,
+        help_text='Institute fee amount before installment charges.',
+    )
+    per_installment_amount = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True,
+        help_text='Rounded gross amount per installment before token deduction.',
+    )
+    token_deducted = models.DecimalField(
+        max_digits=10, decimal_places=2, default=Decimal('0.00'),
+        help_text='Admission token amount deducted from the 1st installment (with overflow carried to subsequent installments).',
+    )
+    total_amount_after_installment = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True,
+        help_text='Total institute fees after applying installment charges.',
+    )
     created_by       = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
         null=True, blank=True, related_name='created_installment_plans',
@@ -414,15 +436,23 @@ class InstallmentPlan(models.Model):
 
 
 class InstallmentItem(models.Model):
-    id       = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    plan     = models.ForeignKey(
+    id              = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    plan            = models.ForeignKey(
         InstallmentPlan, on_delete=models.CASCADE,
         related_name='items',
     )
-    amount   = models.DecimalField(max_digits=10, decimal_places=2)
-    due_date = models.DateField()
-    is_paid  = models.BooleanField(default=False)
-    paid_at  = models.DateTimeField(null=True, blank=True)
+    original_amount = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True,
+        help_text='Gross installment amount before token deduction.',
+    )
+    token_deducted  = models.DecimalField(
+        max_digits=10, decimal_places=2, default=Decimal('0.00'),
+        help_text='Token amount deducted from this installment item.',
+    )
+    amount          = models.DecimalField(max_digits=10, decimal_places=2)
+    due_date        = models.DateField()
+    is_paid         = models.BooleanField(default=False)
+    paid_at         = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         db_table  = 'installment_items'

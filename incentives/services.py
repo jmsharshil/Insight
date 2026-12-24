@@ -7,7 +7,15 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from incentives.models import IncentiveEntry, IncentiveSource, School
+from incentives.models import (
+    EXTERNAL_PAYOUT_ROLES,
+    IncentiveBreakdown,
+    IncentiveEntry,
+    IncentiveSource,
+    IncentiveSourceRoleRule,
+    School,
+    get_role_display_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +153,107 @@ def is_cycle_completed(payout_year, payout_month, as_of_date=None):
     return (today.year, today.month) >= (int(payout_year), int(payout_month))
 
 
+def resolve_incentive_breakdown(year=None, branch=None, organization=None, fallback_latest=False):
+    """
+    Resolve the active yearly IncentiveBreakdown for `year`.
+    Priority:
+      1. Exact (organization, branch, year)
+      2. Branch-scoped (branch, year)
+      3. Organization-wide (organization, branch=None, year)
+      4. Global fallback (organization=None, branch=None, year)
+    If `fallback_latest=True` and no breakdown exists for `year`, falls back to the
+    most recent active breakdown for the organization/branch.
+    """
+    def _pick(qs):
+        if organization and branch:
+            match = qs.filter(organization=organization, branch=branch).first()
+            if match:
+                return match
+        if branch:
+            match = qs.filter(branch=branch).first()
+            if match:
+                return match
+        if organization:
+            match = qs.filter(organization=organization, branch__isnull=True).first()
+            if match:
+                return match
+        return qs.filter(organization__isnull=True, branch__isnull=True).first() or qs.first()
+
+    if year:
+        base_qs = IncentiveBreakdown.objects.filter(year=int(year), is_active=True).prefetch_related('role_rules')
+        found = _pick(base_qs)
+        if found or not fallback_latest:
+            return found
+
+    if fallback_latest:
+        latest_qs = IncentiveBreakdown.objects.filter(is_active=True).prefetch_related('role_rules').order_by('-year', '-created_at')
+        return _pick(latest_qs)
+
+    return None
+
+
+@transaction.atomic
+def apply_breakdown_to_source(breakdown, source):
+    """
+    Sync a single IncentiveSource with the yearly IncentiveBreakdown's amounts
+    and role-wise percentage distribution (keeping school_percentage=0 on sources
+    where requires_school=False).
+    """
+    if not breakdown or not source:
+        return source
+
+    legacy_sync = {
+        'total_incentive_amount': breakdown.total_incentive_amount,
+        'tele_caller_percentage': Decimal('0.00'),
+        'counsellor_percentage': Decimal('0.00'),
+        'sales_person_percentage': Decimal('0.00'),
+        'front_desk_percentage': Decimal('0.00'),
+    }
+
+    source.role_rules.all().delete()
+    for rule in breakdown.role_rules.all():
+        IncentiveSourceRoleRule.objects.create(
+            source=source,
+            role=rule.role,
+            role_label=rule.role_label or get_role_display_name(rule.role),
+            percentage=rule.percentage,
+        )
+        if rule.role == 'tele_caller':
+            legacy_sync['tele_caller_percentage'] = rule.percentage
+        elif rule.role == 'counsellor':
+            legacy_sync['counsellor_percentage'] = rule.percentage
+        elif rule.role in ('sales_person', 'sales_executive'):
+            legacy_sync['sales_person_percentage'] = rule.percentage
+        elif rule.role == 'front_desk':
+            legacy_sync['front_desk_percentage'] = rule.percentage
+
+    IncentiveSource.objects.filter(pk=source.pk).update(**legacy_sync)
+    source.refresh_from_db()
+    return source
+
+
+@transaction.atomic
+def apply_breakdown_to_sources(breakdown):
+    """
+    Apply a yearly IncentiveBreakdown across ALL matching IncentiveSources
+    (scoped by organization and optionally branch).
+    Returns the number of updated sources.
+    """
+    if not breakdown or not breakdown.is_active:
+        return 0
+
+    qs = IncentiveSource.objects.all()
+    if breakdown.organization_id:
+        qs = qs.filter(Q(organization_id=breakdown.organization_id) | Q(organization__isnull=True))
+    if breakdown.branch_id:
+        qs = qs.filter(branch_id=breakdown.branch_id)
+
+    sources = list(qs)
+    for src in sources:
+        apply_breakdown_to_source(breakdown, src)
+    return len(sources)
+
+
 def resolve_incentive_source_for_student(student):
     """
     Resolve the IncentiveSource for a Student from:
@@ -237,11 +346,11 @@ def detect_recipients_for_student(student, source=None, target_roles=None):
                 recipients[role_key] = cand
                 break
 
-    # 3. Direct counsellor links
+    # 3. Direct counsellor links (only if the assigned user actually holds the counsellor role)
     if 'counsellor' in recipients and recipients['counsellor'] is None:
-        if getattr(student, 'assigned_counsellor_id', None):
+        if getattr(student, 'assigned_counsellor_id', None) and _user_matches_role(student.assigned_counsellor, 'counsellor'):
             recipients['counsellor'] = student.assigned_counsellor
-        elif admission and getattr(admission, 'assigned_counsellor_id', None):
+        elif admission and getattr(admission, 'assigned_counsellor_id', None) and _user_matches_role(admission.assigned_counsellor, 'counsellor'):
             recipients['counsellor'] = admission.assigned_counsellor
 
     # 4. Collect candidate users from lead & admission history
@@ -255,11 +364,13 @@ def detect_recipients_for_student(student, source=None, target_roles=None):
             candidates.append(lead.assigned_to)
         if lead.updated_by_id:
             candidates.append(lead.updated_by)
-        for log in lead.assignment_logs.select_related('assigned_to', 'changed_by').order_by('-changed_at'):
+        for log in lead.assignment_logs.select_related('assigned_from', 'assigned_to', 'changed_by').order_by('-changed_at'):
             if log.assigned_to:
                 candidates.append(log.assigned_to)
             if log.changed_by:
                 candidates.append(log.changed_by)
+            if log.assigned_from:
+                candidates.append(log.assigned_from)
         for st in lead.stage_history.select_related('changed_by').order_by('-changed_at'):
             if st.changed_by:
                 candidates.append(st.changed_by)
@@ -288,21 +399,216 @@ def detect_recipients_for_student(student, source=None, target_roles=None):
         school_name_manual = (getattr(lead, 'school_name_manual', '') or '').strip()
     if not school and source and source.school_id:
         school = source.school
+    if not school and school_name_manual:
+        # Match School master by name (even if school was added after the lead Excel upload)
+        norm_manual = ' '.join(school_name_manual.strip().lower().split())
+        for cand_school in School.objects.filter(is_active=True):
+            if ' '.join((cand_school.name or '').strip().lower().split()) == norm_manual:
+                school = cand_school
+                break
+
+    # Resolve Seminar attribution roles from the linked School
+    if school:
+        if 'seminar_taken_by' in recipients and recipients['seminar_taken_by'] is None and school.seminar_taken_by_id:
+            recipients['seminar_taken_by'] = school.seminar_taken_by
+        if 'seminar_reference_by' in recipients and recipients['seminar_reference_by'] is None and school.seminar_reference_by_id:
+            recipients['seminar_reference_by'] = school.seminar_reference_by
 
     return recipients, school, school_name_manual
+
+
+def count_enrolled_students_for_school_source(school, source, year, current_student=None):
+    """
+    Count enrolled students for a given (school, source, year), ensuring
+    `current_student` is included in the count (1-indexed).
+    """
+    if not school or not source or not year:
+        return 1 if current_student else 0
+
+    from students.models import Student
+
+    qs = Student.objects.filter(
+        enrolled_at__year=int(year),
+        student_fees__status='paid',
+    ).filter(
+        Q(admission__school=school)
+        | Q(admission__lead__school=school)
+        | Q(admission__incentive_source__school=school)
+        | Q(admission__lead__incentive_source__school=school)
+        | Q(incentive_entries__school=school)
+    ).filter(
+        Q(admission__incentive_source=source)
+        | Q(admission__lead__incentive_source=source)
+        | Q(incentive_entries__source=source)
+    ).distinct()
+
+    student_ids = set(qs.values_list('id', flat=True))
+    if current_student and getattr(current_student, 'id', None):
+        student_ids.add(current_student.id)
+    return len(student_ids)
+
+
+def calculate_school_commission(school, admission, student, source, earned_date):
+    """
+    Calculate the commission amount for a student enrollment.
+
+    When `school` has tiered commission slabs configured:
+      1. Count enrolled students for (school, source, earned_date.year):
+           - 1 to 5   -> school.commission_slab_1_to_5
+           - 6 to 10  -> school.commission_slab_6_to_10
+           - > 10     -> school.commission_slab_above_10
+      2. Apply strict priority bonus % increase on base commission (1 -> 2 -> 3 -> 4, first match wins):
+           - Priority 1: 12th percentage >= 90%          -> school.bonus_pct_twelfth_90_plus
+           - Priority 2: 12th percentage 80% to <90%     -> school.bonus_pct_twelfth_80_to_90
+           - Priority 3: CBSE board                      -> school.bonus_pct_cbse
+           - Priority 4: English medium                  -> school.bonus_pct_english_medium
+           - Else                                        -> 0%
+      3. final_commission = base_commission + (base_commission * bonus_pct / 100)
+
+    Otherwise falls back to `source.commission_amount` (fixed commission).
+    """
+    lead = getattr(admission, 'lead', None) if admission else None
+
+    if school and school.has_tiered_commission():
+        count = count_enrolled_students_for_school_source(
+            school=school,
+            source=source,
+            year=earned_date.year,
+            current_student=student,
+        )
+        if count <= 5:
+            tier = '1_to_5'
+            base = Decimal(str(school.commission_slab_1_to_5 or 0)).quantize(Decimal('0.01'))
+        elif count <= 10:
+            tier = '6_to_10'
+            base = Decimal(str(school.commission_slab_6_to_10 or 0)).quantize(Decimal('0.01'))
+        else:
+            tier = 'above_10'
+            base = Decimal(str(school.commission_slab_above_10 or 0)).quantize(Decimal('0.01'))
+
+        # Extract student academic info (admission first, lead fallback)
+        twelfth_pct = getattr(admission, 'twelfth_percentage', None) if admission else None
+        if twelfth_pct is None and lead is not None:
+            twelfth_pct = getattr(lead, 'twelfth_percentage', None)
+
+        board_raw = (
+            (getattr(admission, 'twelfth_board', None) if admission else None)
+            or (getattr(admission, 'tenth_board', None) if admission else None)
+            or (getattr(lead, 'twelfth_board', None) if lead else None)
+            or (getattr(lead, 'tenth_board', None) if lead else None)
+            or ''
+        )
+        board = str(board_raw).strip().lower()
+
+        medium_raw = (
+            (getattr(admission, 'twelfth_medium', None) if admission else None)
+            or (getattr(admission, 'tenth_medium', None) if admission else None)
+            or (getattr(lead, 'twelfth_medium', None) if lead else None)
+            or (getattr(lead, 'tenth_medium', None) if lead else None)
+            or ''
+        )
+        medium = str(medium_raw).strip().lower()
+
+        pct_90 = Decimal(str(school.bonus_pct_twelfth_90_plus or 0)).quantize(Decimal('0.01'))
+        pct_80_90 = Decimal(str(getattr(school, 'bonus_pct_twelfth_80_to_90', 0) or 0)).quantize(Decimal('0.01'))
+        pct_cbse = Decimal(str(school.bonus_pct_cbse or 0)).quantize(Decimal('0.01'))
+        pct_eng = Decimal(str(school.bonus_pct_english_medium or 0)).quantize(Decimal('0.01'))
+
+        # Strict priority order: 1 (12th >= 90%) -> 2 (12th 80% to <90%) -> 3 (CBSE) -> 4 (English medium) -> none
+        if twelfth_pct is not None and Decimal(str(twelfth_pct)) >= Decimal('90.00') and pct_90 > Decimal('0.00'):
+            bonus_rule = 'twelfth_90_plus'
+            bonus_pct = pct_90
+        elif (
+            twelfth_pct is not None
+            and Decimal('80.00') <= Decimal(str(twelfth_pct)) < Decimal('90.00')
+            and pct_80_90 > Decimal('0.00')
+        ):
+            bonus_rule = 'twelfth_80_to_90'
+            bonus_pct = pct_80_90
+        elif board == 'cbse' and pct_cbse > Decimal('0.00'):
+            bonus_rule = 'cbse'
+            bonus_pct = pct_cbse
+        elif medium == 'english' and pct_eng > Decimal('0.00'):
+            bonus_rule = 'english_medium'
+            bonus_pct = pct_eng
+        else:
+            bonus_rule = 'none'
+            bonus_pct = Decimal('0.00')
+
+        bonus_amount = (base * bonus_pct / Decimal('100')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        final_commission = (base + bonus_amount).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+
+        return {
+            'enrolled_student_count': count,
+            'commission_tier': tier,
+            'commission_base_amount': base,
+            'commission_bonus_rule': bonus_rule,
+            'commission_bonus_percentage': bonus_pct,
+            'final_commission': final_commission,
+        }
+
+    fixed_base = Decimal(str(getattr(source, 'commission_amount', 0) or 0)).quantize(Decimal('0.01'))
+    return {
+        'enrolled_student_count': None,
+        'commission_tier': 'fixed' if fixed_base > Decimal('0.00') else '',
+        'commission_base_amount': fixed_base,
+        'commission_bonus_rule': 'none',
+        'commission_bonus_percentage': Decimal('0.00'),
+        'final_commission': fixed_base,
+    }
+
+
+def is_student_institute_fee_fully_paid(student):
+    """
+    Returns True iff the student has at least one StudentFee record and has paid
+    100% of their Institute Fees (excluding ICSI fees):
+      for every StudentFee: status == 'paid' OR (total_amount > 0 and total_amount - discount - amount_paid <= 0).
+    ICSI fee status (icsi_total_amount / icsi_amount_paid / icsi_status) is intentionally ignored.
+    """
+    if not student:
+        return False
+    from fees.models import StudentFee
+
+    student_fees = list(StudentFee.objects.filter(student=student))
+    if not student_fees:
+        return False
+
+    for sf in student_fees:
+        if sf.status == 'paid':
+            continue
+        total = Decimal(str(sf.total_amount or 0))
+        discount = Decimal(str(sf.discount or 0))
+        paid = Decimal(str(sf.amount_paid or 0))
+        due = total - discount - paid
+        if total <= Decimal('0.00') or due > Decimal('0.00'):
+            return False
+    return True
 
 
 @transaction.atomic
 def calculate_incentives_for_student(student, acting_user=None, force_recalculate=False):
     """
     Incentive Calculation Engine (Stage 4 of workflow).
-    Triggered when a Student record is created after admission payment completes.
+    Triggered ONLY once a student has paid 100% of their Institute Fee (excluding ICSI fees).
 
-    Creates Pending Approval IncentiveEntry records for each role whose
-    configured percentage on the lead/admission's IncentiveSource is > 0.
+    1. Verifies full institute fee payment (excluding ICSI).
+    2. Resolves active yearly IncentiveBreakdown (or falls back to IncentiveSource).
+    3. Computes tiered School/Agent commission (1-5 / 6-10 / >10 + strict priority
+       bonus 12th>=90% -> CBSE -> English medium) or fixed source commission.
+    4. Creates a Pending Approval commission entry for the School or Agent (based
+       on school.payout_to) when a school is linked and commission > 0.
+    5. Distributes remaining `total_incentive_amount - final_commission` across
+       assigned staff roles by their configured percentages (skipping unassigned roles).
     Idempotent by (student, role_type).
     """
     if not student:
+        return []
+
+    if not is_student_institute_fee_fully_paid(student):
+        logger.info(
+            "Incentive calculation skipped for student %s: full institute fee (excluding ICSI) is not yet paid.",
+            getattr(student, 'admission_number', student.id),
+        )
         return []
 
     source = resolve_incentive_source_for_student(student)
@@ -310,16 +616,6 @@ def calculate_incentives_for_student(student, acting_user=None, force_recalculat
         logger.info(
             "Incentive calculation skipped for student %s: no active IncentiveSource linked.",
             getattr(student, 'admission_number', student.id),
-        )
-        return []
-
-    total_amount = Decimal(str(source.total_incentive_amount or 0)).quantize(Decimal('0.01'))
-    commission_amount = Decimal(str(source.commission_amount or 0)).quantize(Decimal('0.01'))
-    distributable_amount = max(Decimal('0.00'), (total_amount - commission_amount).quantize(Decimal('0.01')))
-    if distributable_amount <= Decimal('0.00'):
-        logger.info(
-            "Incentive calculation skipped for student %s: source '%s' has 0 distributable amount (total=%s, commission=%s).",
-            getattr(student, 'admission_number', student.id), source.name, total_amount, commission_amount,
         )
         return []
 
@@ -331,57 +627,73 @@ def calculate_incentives_for_student(student, acting_user=None, force_recalculat
         if branch else source.organization
     )
 
+    earned_date = timezone.localdate()
+
+    # Global yearly IncentiveBreakdown takes priority for ALL sources when configured for earned_date.year
+    breakdown = resolve_incentive_breakdown(
+        year=earned_date.year,
+        branch=branch,
+        organization=organization,
+    )
+
+    if breakdown is not None:
+        total_amount = Decimal(str(breakdown.total_incentive_amount or 0)).quantize(Decimal('0.01'))
+        role_percentages = breakdown.get_role_percentages()
+    else:
+        total_amount = Decimal(str(source.total_incentive_amount or 0)).quantize(Decimal('0.01'))
+        role_percentages = source.get_role_percentages()
+
     if force_recalculate:
         # Only remove entries still pending approval; never delete approved/payable/paid entries
         IncentiveEntry.objects.filter(student=student, status='pending_approval').delete()
 
-    role_percentages = source.get_role_percentages()
     staff_recipients, school, school_name_manual = detect_recipients_for_student(
         student, source=source, target_roles=list(role_percentages.keys())
     )
-    earned_date = (
-        student.enrolled_at.date()
-        if getattr(student, 'enrolled_at', None)
-        else timezone.localdate()
+
+    comm_info = calculate_school_commission(
+        school=school,
+        admission=admission,
+        student=student,
+        source=source,
+        earned_date=earned_date,
     )
+    commission_amount = comm_info['final_commission']
+    distributable_amount = max(Decimal('0.00'), (total_amount - commission_amount).quantize(Decimal('0.01')))
 
     created_entries = []
 
-    for role_type, pct in role_percentages.items():
-        pct = Decimal(str(pct or 0))
-        if pct <= Decimal('0.00'):
-            continue
+    # 1. Create School / Agent Commission Payout Entry (when school linked and commission > 0)
+    if (school or school_name_manual) and commission_amount > Decimal('0.00'):
+        payout_dest = school.payout_to if school else 'school'
+        ext_role_type = 'agent' if payout_dest == 'agent' else 'school'
+        ext_role_label = 'Agent Commission' if payout_dest == 'agent' else 'School Commission'
+        cycle_info = compute_annual_cycle(None, earned_date=earned_date)
 
-        # Skip school entry if no school is linked (dropdown or manual)
-        if role_type == 'school' and not school and not school_name_manual:
-            continue
-
-        # Skip staff roles that were not assigned/involved with this lead/admission
-        recipient_user = None if role_type == 'school' else staff_recipients.get(role_type)
-        if role_type != 'school' and recipient_user is None:
-            continue
-
-        amount = (distributable_amount * pct / Decimal('100')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        if amount <= Decimal('0.00'):
-            continue
-
-        joining_date = get_joining_date_for_user(recipient_user) if recipient_user else None
-        cycle_info = compute_annual_cycle(joining_date, earned_date=earned_date)
-
-        defaults = {
+        comm_defaults = {
             'organization': organization,
             'branch': branch,
+            'breakdown': breakdown,
             'source': source,
             'lead': lead,
             'admission': admission,
-            'recipient_user': recipient_user,
-            'school': school if role_type == 'school' else None,
-            'school_name_manual': school_name_manual if role_type == 'school' else '',
+            'role_label': ext_role_label,
+            'recipient_user': None,
+            'school': school,
+            'school_name_manual': school_name_manual,
+            'payout_to': payout_dest,
+            'agent_name': school.agent_name if school else '',
+            'agent_contact': school.agent_contact if school else '',
+            'enrolled_student_count': comm_info['enrolled_student_count'],
+            'commission_tier': comm_info['commission_tier'],
+            'commission_base_amount': comm_info['commission_base_amount'],
+            'commission_bonus_rule': comm_info['commission_bonus_rule'],
+            'commission_bonus_percentage': comm_info['commission_bonus_percentage'],
             'total_incentive_amount': total_amount,
             'commission_amount': commission_amount,
             'distributable_amount': distributable_amount,
-            'percentage': pct,
-            'amount': amount,
+            'percentage': Decimal('0.00'),
+            'amount': commission_amount,
             'status': 'pending_approval',
             'earned_date': earned_date,
             'cycle_start_date': cycle_info['cycle_start_date'],
@@ -389,14 +701,70 @@ def calculate_incentives_for_student(student, acting_user=None, force_recalculat
             'payout_month': cycle_info['payout_month'],
             'payout_year': cycle_info['payout_year'],
         }
-
-        entry, created = IncentiveEntry.objects.get_or_create(
+        comm_entry, created = IncentiveEntry.objects.get_or_create(
             student=student,
-            role_type=role_type,
-            defaults=defaults,
+            role_type=ext_role_type,
+            defaults=comm_defaults,
         )
         if created:
-            created_entries.append(entry)
+            created_entries.append(comm_entry)
+
+    # 2. Distribute remaining `distributable_amount` across assigned staff roles
+    if distributable_amount > Decimal('0.00'):
+        for role_type, pct in role_percentages.items():
+            if role_type in EXTERNAL_PAYOUT_ROLES:
+                continue
+            pct = Decimal(str(pct or 0))
+            if pct <= Decimal('0.00'):
+                continue
+
+            # Skip staff roles that were not assigned/involved with this lead/admission
+            recipient_user = staff_recipients.get(role_type)
+            if recipient_user is None:
+                continue
+
+            amount = (distributable_amount * pct / Decimal('100')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            if amount <= Decimal('0.00'):
+                continue
+
+            joining_date = get_joining_date_for_user(recipient_user)
+            cycle_info = compute_annual_cycle(joining_date, earned_date=earned_date)
+
+            defaults = {
+                'organization': organization,
+                'branch': branch,
+                'breakdown': breakdown,
+                'source': source,
+                'lead': lead,
+                'admission': admission,
+                'recipient_user': recipient_user,
+                'school': None,
+                'school_name_manual': '',
+                'enrolled_student_count': comm_info['enrolled_student_count'],
+                'commission_tier': comm_info['commission_tier'],
+                'commission_base_amount': comm_info['commission_base_amount'],
+                'commission_bonus_rule': comm_info['commission_bonus_rule'],
+                'commission_bonus_percentage': comm_info['commission_bonus_percentage'],
+                'total_incentive_amount': total_amount,
+                'commission_amount': commission_amount,
+                'distributable_amount': distributable_amount,
+                'percentage': pct,
+                'amount': amount,
+                'status': 'pending_approval',
+                'earned_date': earned_date,
+                'cycle_start_date': cycle_info['cycle_start_date'],
+                'cycle_end_date': cycle_info['cycle_end_date'],
+                'payout_month': cycle_info['payout_month'],
+                'payout_year': cycle_info['payout_year'],
+            }
+
+            entry, created = IncentiveEntry.objects.get_or_create(
+                student=student,
+                role_type=role_type,
+                defaults=defaults,
+            )
+            if created:
+                created_entries.append(entry)
 
     if created_entries:
         try:
@@ -436,10 +804,10 @@ def approve_incentive_entry(
     if entry.status != 'pending_approval':
         raise ValueError(f"Only entries in 'pending_approval' can be approved (current status: {entry.status}).")
 
-    if recipient_user is not None and entry.role_type != 'school':
+    if recipient_user is not None and entry.role_type not in EXTERNAL_PAYOUT_ROLES:
         entry.recipient_user = recipient_user
 
-    if entry.role_type == 'school':
+    if entry.role_type in EXTERNAL_PAYOUT_ROLES:
         if school is not None:
             entry.school = school
         if school_name_manual is not None:
@@ -449,7 +817,7 @@ def approve_incentive_entry(
         entry.amount = Decimal(str(amount)).quantize(Decimal('0.01'))
 
     # Recompute 13th-month annual cycle using recipient's joining date
-    joining_date = get_joining_date_for_user(entry.recipient_user) if entry.role_type != 'school' else None
+    joining_date = get_joining_date_for_user(entry.recipient_user) if entry.role_type not in EXTERNAL_PAYOUT_ROLES else None
     cycle_info = compute_annual_cycle(joining_date, earned_date=entry.earned_date)
     entry.cycle_start_date = cycle_info['cycle_start_date']
     entry.cycle_end_date = cycle_info['cycle_end_date']

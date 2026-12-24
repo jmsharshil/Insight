@@ -28,15 +28,29 @@ INCENTIVE_STATUS_CHOICES = [
 
 NON_STAFF_ROLES = {'student', 'parents'}
 
+PAYOUT_TO_CHOICES = [
+    ('school', 'School'),
+    ('agent', 'Agent'),
+]
+
+EXTERNAL_PAYOUT_ROLES = ('school', 'agent')
+SEMINAR_ATTRIBUTION_ROLES = ('seminar_taken_by', 'seminar_reference_by')
+
 
 def get_role_display_name(role_code):
-    """Resolve human-readable display label for 'school' or any auth_user.User role."""
+    """Resolve human-readable display label for 'school', 'agent', seminar roles, or any auth_user.User role."""
     if not role_code:
         return ''
     if role_code == 'school':
         return 'School'
+    if role_code == 'agent':
+        return 'Agent'
     if role_code == 'sales_person':
         return 'Sales Person'
+    if role_code == 'seminar_taken_by':
+        return 'Seminar Taken By'
+    if role_code == 'seminar_reference_by':
+        return 'Seminar Reference By'
     from auth_user.models import User
     role_map = dict(User.ROLE_CHOICES)
     if role_code in role_map:
@@ -67,9 +81,89 @@ class School(models.Model):
     name = models.CharField(max_length=255)
     city = models.CharField(max_length=100, blank=True, default='')
     address = models.TextField(blank=True, default='')
+    google_map_link = models.URLField(
+        max_length=500,
+        blank=True,
+        default='',
+        help_text="Google Maps location link for this school.",
+    )
     contact_person = models.CharField(max_length=150, blank=True, default='')
     contact_phone = models.CharField(max_length=20, blank=True, default='')
     contact_email = models.EmailField(blank=True, default='')
+
+    # ── Agent & Commission Payout Routing ─────────────────────────────────────
+    agent_name = models.CharField(
+        max_length=150, blank=True, default='',
+        help_text="Name of the referring/coordinating agent for this school.",
+    )
+    agent_contact = models.CharField(
+        max_length=20, blank=True, default='',
+        help_text="Contact number of the agent.",
+    )
+    payout_to = models.CharField(
+        max_length=20,
+        choices=PAYOUT_TO_CHOICES,
+        default='school',
+        help_text="Where commission payout should go: 'school' or 'agent'.",
+    )
+
+    # ── Seminar Attribution (Internal ERP Users) ──────────────────────────────
+    seminar_taken_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='schools_seminar_taken',
+        help_text="Internal ERP user who conducted/took the seminar at this school.",
+    )
+    seminar_reference_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='schools_seminar_referred',
+        help_text="Internal ERP user who referred/arranged the seminar at this school.",
+    )
+
+    # ── Tiered Base Commission Slabs (by enrolled student count in the year) ──
+    commission_slab_1_to_5 = models.DecimalField(
+        max_digits=12, decimal_places=2, default=Decimal('0.00'),
+        validators=[MinValueValidator(Decimal('0.00'))],
+        help_text="Base commission amount when enrolled student count is 1 to 5.",
+    )
+    commission_slab_6_to_10 = models.DecimalField(
+        max_digits=12, decimal_places=2, default=Decimal('0.00'),
+        validators=[MinValueValidator(Decimal('0.00'))],
+        help_text="Base commission amount when enrolled student count is 6 to 10.",
+    )
+    commission_slab_above_10 = models.DecimalField(
+        max_digits=12, decimal_places=2, default=Decimal('0.00'),
+        validators=[MinValueValidator(Decimal('0.00'))],
+        help_text="Base commission amount when enrolled student count is more than 10.",
+    )
+
+    # ── Priority Bonus % Increases on Base Commission (Priority 1 -> 2 -> 3 -> 4) ──
+    bonus_pct_twelfth_90_plus = models.DecimalField(
+        max_digits=5, decimal_places=2, default=Decimal('0.00'),
+        validators=[MinValueValidator(Decimal('0.00')), MaxValueValidator(Decimal('100.00'))],
+        help_text="Priority 1: % increase in commission if student has >= 90% in 12th.",
+    )
+    bonus_pct_twelfth_80_to_90 = models.DecimalField(
+        max_digits=5, decimal_places=2, default=Decimal('0.00'),
+        validators=[MinValueValidator(Decimal('0.00')), MaxValueValidator(Decimal('100.00'))],
+        help_text="Priority 2: % increase in commission if student has 80% to <90% in 12th (if Priority 1 not met).",
+    )
+    bonus_pct_cbse = models.DecimalField(
+        max_digits=5, decimal_places=2, default=Decimal('0.00'),
+        validators=[MinValueValidator(Decimal('0.00')), MaxValueValidator(Decimal('100.00'))],
+        help_text="Priority 3: % increase in commission if student is from CBSE board (if Priority 1 & 2 not met).",
+    )
+    bonus_pct_english_medium = models.DecimalField(
+        max_digits=5, decimal_places=2, default=Decimal('0.00'),
+        validators=[MinValueValidator(Decimal('0.00')), MaxValueValidator(Decimal('100.00'))],
+        help_text="Priority 4: % increase in commission if student is English medium (if Priority 1, 2 & 3 not met).",
+    )
+
     is_active = models.BooleanField(default=True)
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -89,8 +183,161 @@ class School(models.Model):
             models.Index(fields=['is_active']),
         ]
 
+    def has_tiered_commission(self):
+        return any(
+            (getattr(self, f, None) or Decimal('0.00')) > Decimal('0.00')
+            for f in ('commission_slab_1_to_5', 'commission_slab_6_to_10', 'commission_slab_above_10')
+        )
+
     def __str__(self):
         return self.name
+
+
+class SchoolContactPerson(models.Model):
+    """
+    Contact person entry for a School (supports multiple contact persons per school).
+    """
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    school = models.ForeignKey(
+        School,
+        on_delete=models.CASCADE,
+        related_name='contact_persons',
+    )
+    name = models.CharField(max_length=150)
+    phone = models.CharField(max_length=20, blank=True, default='')
+    email = models.EmailField(blank=True, default='')
+    order = models.PositiveSmallIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'incentive_school_contact_persons'
+        ordering = ['order', 'created_at', 'name']
+
+    def __str__(self):
+        return f"{self.school.name} — {self.name}"
+
+
+class IncentiveBreakdown(models.Model):
+    """
+    Global yearly incentive breakdown configured by Super Admin.
+    Applies across ALL IncentiveSources for the specified year.
+    - Sets yearly total_incentive_amount and dynamic staff role percentages
+      via IncentiveBreakdownRoleRule.
+    - Each IncentiveSource retains its own commission_amount (if any), which is
+      deducted from total_incentive_amount before role-wise distribution.
+    """
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(
+        'auth_user.Organization',
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='incentive_breakdowns',
+    )
+    branch = models.ForeignKey(
+        'branch.Branch',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='incentive_breakdowns',
+        help_text="Optional branch scope. Leave null to apply across all branches in the organization.",
+    )
+    year = models.PositiveIntegerField(
+        db_index=True,
+        help_text="Calendar/academic year this breakdown applies to (e.g. 2026).",
+    )
+    total_incentive_amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        validators=[MinValueValidator(Decimal('0.00'))],
+        help_text="Total incentive amount per enrolled student.",
+    )
+    description = models.TextField(blank=True, default='')
+    is_active = models.BooleanField(default=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='created_incentive_breakdowns',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'incentive_breakdowns'
+        ordering = ['-year', '-created_at']
+        indexes = [
+            models.Index(fields=['year', 'is_active']),
+        ]
+
+    @property
+    def total_percentage(self):
+        return sum(
+            (r.percentage or Decimal('0.00') for r in self.role_rules.all()),
+            Decimal('0.00'),
+        ) if self.pk else Decimal('0.00')
+
+    def get_role_percentages(self):
+        result = {}
+        if self.pk:
+            for rule in self.role_rules.all():
+                result[rule.role] = rule.percentage or Decimal('0.00')
+        return result
+
+    def clean(self):
+        super().clean()
+        if self.pk and self.total_percentage > Decimal('100.00'):
+            raise ValidationError(
+                f"Total percentage distribution cannot exceed 100% (currently {self.total_percentage}%)."
+            )
+
+    def __str__(self):
+        return f"Incentive Breakdown {self.year} — ₹{self.total_incentive_amount}"
+
+
+class IncentiveBreakdownRoleRule(models.Model):
+    """
+    Dynamic staff role percentage rule on a yearly IncentiveBreakdown.
+    """
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    breakdown = models.ForeignKey(
+        IncentiveBreakdown,
+        on_delete=models.CASCADE,
+        related_name='role_rules',
+    )
+    role = models.CharField(
+        max_length=50,
+        help_text="Staff role code from User.ROLE_CHOICES.",
+    )
+    role_label = models.CharField(
+        max_length=100,
+        blank=True,
+        default='',
+    )
+    percentage = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        validators=[MinValueValidator(Decimal('0.00')), MaxValueValidator(Decimal('100.00'))],
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'incentive_breakdown_role_rules'
+        unique_together = ('breakdown', 'role')
+        ordering = ['created_at', 'role']
+
+    def save(self, *args, **kwargs):
+        if not self.role_label:
+            self.role_label = get_role_display_name(self.role)
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"Breakdown {self.breakdown.year} — {self.role_label or self.role} ({self.percentage}%)"
 
 
 class IncentiveSource(models.Model):
@@ -125,7 +372,13 @@ class IncentiveSource(models.Model):
         null=True,
         blank=True,
         related_name='incentive_sources',
-        help_text="Optional pre-selected school (e.g. for a specific school seminar).",
+        help_text="Optional primary/default school (e.g. for a specific school seminar).",
+    )
+    schools = models.ManyToManyField(
+        School,
+        blank=True,
+        related_name='linked_sources',
+        help_text="Schools linked to this Seminar / Workshop (or school-requiring) source; shown in the admission/lead form school dropdown.",
     )
 
     total_incentive_amount = models.DecimalField(
@@ -143,11 +396,7 @@ class IncentiveSource(models.Model):
         help_text="Fixed commission deducted from total_incentive_amount before distributing the remainder across roles.",
     )
 
-    # Role-wise percentage distribution
-    school_percentage = models.DecimalField(
-        max_digits=5, decimal_places=2, default=Decimal('0.00'),
-        validators=[MinValueValidator(Decimal('0.00')), MaxValueValidator(Decimal('100.00'))],
-    )
+    # Role-wise percentage distribution (legacy fixed staff fields; superseded by role_rules)
     tele_caller_percentage = models.DecimalField(
         max_digits=5, decimal_places=2, default=Decimal('0.00'),
         validators=[MinValueValidator(Decimal('0.00')), MaxValueValidator(Decimal('100.00'))],
@@ -194,29 +443,48 @@ class IncentiveSource(models.Model):
 
     @property
     def total_percentage(self):
-        school_pct = self.school_percentage or Decimal('0.00')
         if self.pk and self.role_rules.exists():
-            dynamic_total = sum(
+            return sum(
                 (r.percentage or Decimal('0.00') for r in self.role_rules.all()),
                 Decimal('0.00'),
             )
-            return school_pct + dynamic_total
         return (
-            school_pct
-            + (self.tele_caller_percentage or Decimal('0.00'))
+            (self.tele_caller_percentage or Decimal('0.00'))
             + (self.counsellor_percentage or Decimal('0.00'))
             + (self.sales_person_percentage or Decimal('0.00'))
             + (self.front_desk_percentage or Decimal('0.00'))
         )
 
+    def get_effective_schools(self):
+        """
+        Return the active School list available for this source:
+        - If `requires_school` is False -> empty list.
+        - If specific schools are explicitly linked (`self.schools` or `self.school`) -> those active schools.
+        - Otherwise (default for Seminar / Workshop and other school-requiring sources) ->
+          ALL active schools created via the School API (scoped to this source's organization and branch).
+        """
+        if not self.requires_school or not self.pk:
+            return []
+        linked = list(self.schools.filter(is_active=True))
+        if self.school_id and self.school and self.school.is_active and all(s.id != self.school_id for s in linked):
+            linked.insert(0, self.school)
+        if linked:
+            return linked
+
+        qs = School.objects.filter(is_active=True)
+        if self.organization_id:
+            qs = qs.filter(models.Q(organization_id=self.organization_id) | models.Q(organization__isnull=True))
+        if self.branch_id:
+            qs = qs.filter(models.Q(branch_id=self.branch_id) | models.Q(branch__isnull=True))
+        return list(qs)
+
     def get_role_percentages(self):
         """
-        Return ordered mapping of {role_code: percentage}:
-          - Static 'school' percentage (if > 0 / requires_school)
-          - Dynamic staff role rules from `self.role_rules` (falling back to legacy
-            fixed staff percentage fields if no dynamic rules exist yet).
+        Return ordered mapping of {role_code: percentage} from dynamic staff role
+        rules (`self.role_rules`), falling back to legacy fixed staff percentage
+        fields if no dynamic rules exist yet.
         """
-        result = {'school': self.school_percentage or Decimal('0.00')}
+        result = {}
         if self.pk and self.role_rules.exists():
             for rule in self.role_rules.all():
                 result[rule.role] = rule.percentage or Decimal('0.00')
@@ -240,16 +508,6 @@ class IncentiveSource(models.Model):
         elif self.source_type in ALWAYS_SCHOOL_SOURCE_TYPES:
             self.requires_school = True
 
-        if not self.requires_school and (self.school_percentage or Decimal('0.00')) > Decimal('0.00'):
-            raise ValidationError({
-                'school_percentage': 'School percentage must be 0 when this source does not require a school.'
-            })
-
-        if (self.commission_amount or Decimal('0.00')) > (self.total_incentive_amount or Decimal('0.00')):
-            raise ValidationError({
-                'commission_amount': 'Commission amount cannot exceed total incentive amount.'
-            })
-
         if self.total_percentage > Decimal('100.00'):
             raise ValidationError(
                 f"Total percentage distribution cannot exceed 100% (currently {self.total_percentage}%)."
@@ -259,7 +517,6 @@ class IncentiveSource(models.Model):
         if self.source_type in NO_SCHOOL_SOURCE_TYPES:
             self.requires_school = False
             self.school = None
-            self.school_percentage = Decimal('0.00')
         elif self.source_type in ALWAYS_SCHOOL_SOURCE_TYPES:
             self.requires_school = True
         super().save(*args, **kwargs)
@@ -273,7 +530,6 @@ class IncentiveSourceRoleRule(models.Model):
     Dynamic staff role percentage rule configured on an IncentiveSource.
     Super Admin picks any staff role from auth_user.User.ROLE_CHOICES (via the
     existing roles API) and assigns a percentage of distributable_incentive_amount.
-    School percentage remains a static field on IncentiveSource.
     """
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     source = models.ForeignKey(
@@ -340,6 +596,14 @@ class IncentiveEntry(models.Model):
     )
 
     # Attribution
+    breakdown = models.ForeignKey(
+        IncentiveBreakdown,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='entries',
+        help_text="Yearly incentive breakdown applied when calculating this entry.",
+    )
     source = models.ForeignKey(
         IncentiveSource,
         on_delete=models.SET_NULL,
@@ -399,6 +663,37 @@ class IncentiveEntry(models.Model):
         blank=True,
         default='',
         help_text="Manually entered school name if school was not in the master list.",
+    )
+    payout_to = models.CharField(
+        max_length=20,
+        choices=PAYOUT_TO_CHOICES,
+        blank=True,
+        default='',
+        help_text="For school/agent commission entries: whether payout goes to 'school' or 'agent'.",
+    )
+    agent_name = models.CharField(max_length=150, blank=True, default='')
+    agent_contact = models.CharField(max_length=20, blank=True, default='')
+
+    # Tiered commission & bonus audit snapshot
+    enrolled_student_count = models.PositiveIntegerField(
+        null=True, blank=True,
+        help_text="Enrolled student count for this school/source in the year used to determine the commission slab.",
+    )
+    commission_tier = models.CharField(
+        max_length=30, blank=True, default='',
+        help_text="Matched tier slab: '1_to_5', '6_to_10', 'above_10', or 'fixed'.",
+    )
+    commission_base_amount = models.DecimalField(
+        max_digits=12, decimal_places=2, default=Decimal('0.00'),
+        help_text="Base commission amount before priority bonus increase.",
+    )
+    commission_bonus_rule = models.CharField(
+        max_length=30, blank=True, default='',
+        help_text="Matched priority bonus condition: 'twelfth_90_plus', 'twelfth_80_to_90', 'cbse', 'english_medium', or 'none'.",
+    )
+    commission_bonus_percentage = models.DecimalField(
+        max_digits=5, decimal_places=2, default=Decimal('0.00'),
+        help_text="Bonus % increase applied on top of base commission.",
     )
 
     # Monetary snapshot
@@ -531,10 +826,13 @@ class IncentiveEntry(models.Model):
 
     @property
     def recipient_display_name(self):
-        if self.role_type == 'school':
-            if self.school:
-                return self.school.name
-            return self.school_name_manual or 'Unassigned School'
+        if self.role_type in EXTERNAL_PAYOUT_ROLES:
+            school_label = self.school.name if self.school else (self.school_name_manual or '')
+            if self.payout_to == 'agent' or self.role_type == 'agent':
+                if self.agent_name:
+                    return f"{self.agent_name} (Agent — {school_label})" if school_label else self.agent_name
+                return f"Agent ({school_label})" if school_label else 'Unassigned Agent'
+            return school_label or 'Unassigned School'
         if self.recipient_user:
             return self.recipient_user.name or self.recipient_user.email
         return 'Unassigned'
