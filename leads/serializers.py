@@ -910,11 +910,25 @@ class ContactSerializer(serializers.Serializer):
         data['school_name_manual'] = school_name_manual
         return data
 
+    def to_internal_value(self, data):
+        mutable = data.dict() if hasattr(data, 'dict') else dict(data)
+        raw_branch = mutable.get('branch')
+        if raw_branch in (None, '', 'null', 'undefined') and 'branch_id' in mutable:
+            raw_branch = mutable.get('branch_id')
+        if isinstance(raw_branch, dict):
+            raw_branch = raw_branch.get('id')
+        if raw_branch in ('', 'null', 'undefined'):
+            mutable['branch'] = None
+        elif raw_branch is not None:
+            mutable['branch'] = raw_branch
+        mutable.pop('branch_id', None)
+        return super().to_internal_value(mutable)
+
     def validate_branch(self, value):
         if value:
             from branch.models import Branch
             try:
-                return Branch.objects.get(id=value)
+                return Branch.objects.get(id=value, is_deleted=False)
             except Branch.DoesNotExist:
                 raise serializers.ValidationError("Branch not found.")
         return value

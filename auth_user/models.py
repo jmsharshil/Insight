@@ -441,3 +441,35 @@ class NotificationHistory(models.Model):
 
     def __str__(self):
         return f"{self.user.email} - {self.title}"
+
+
+class WebFCMToken(models.Model):
+    """
+    Stores Firebase Cloud Messaging (FCM) Web Push tokens for desktop/laptop browsers.
+    Kept separate from User.fcm_token (mobile) so users can receive push notifications
+    on both mobile apps and multiple desktop browsers simultaneously.
+    """
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='web_fcm_tokens')
+    token = models.CharField(
+        max_length=512,
+        unique=True,
+        help_text="Firebase Cloud Messaging browser registration token.",
+    )
+    browser = models.CharField(max_length=100, blank=True, default='')
+    device_name = models.CharField(max_length=255, blank=True, default='')
+    user_agent = models.TextField(blank=True, default='')
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    last_used_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-updated_at']
+        indexes = [
+            models.Index(fields=['user', 'is_active']),
+        ]
+
+    def __str__(self):
+        label = self.device_name or self.browser or 'Browser'
+        return f"{self.user.email} - {label} ({'active' if self.is_active else 'inactive'})"

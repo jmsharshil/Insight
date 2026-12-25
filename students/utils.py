@@ -47,11 +47,28 @@ class StudentService:
                 f"Cannot create student profile for admission {admission.id}: date of birth is required."
             )
 
+        from onboarding.utils import ensure_admission_branch, resolve_admission_organization
+        resolved_branch = ensure_admission_branch(admission, user=acting_user)
+        resolved_org = resolve_admission_organization(admission, branch=resolved_branch, user=acting_user)
+
+        # Keep student login user's branch/organization in sync if either was missing
+        user_update_fields = []
+        if resolved_branch is not None and getattr(user, 'branch_id', None) is None:
+            user.branch = resolved_branch
+            user_update_fields.append('branch')
+        if resolved_org is not None and getattr(user, 'organization_id', None) is None:
+            user.organization = resolved_org
+            user_update_fields.append('organization')
+        if user_update_fields:
+            user.save(update_fields=user_update_fields)
+        if resolved_branch is not None and hasattr(user, 'branches') and not user.branches.filter(id=resolved_branch.id).exists():
+            user.branches.add(resolved_branch)
+
         student = Student(
             admission           = admission,
             user                = user,
-            branch              = admission.branch,
-            assigned_counsellor = admission.assigned_counsellor,
+            branch              = resolved_branch or admission.branch,
+            assigned_counsellor = admission.assigned_counsellor or getattr(admission, 'counsellor', None),
 
             # Personal
             first_name  = admission.first_name or user.name or '',
@@ -124,6 +141,18 @@ class StudentService:
                 parent_users.append(parent_user)
 
         for parent_user in parent_users:
+            parent_update_fields = []
+            if resolved_branch is not None and getattr(parent_user, 'branch_id', None) is None:
+                parent_user.branch = resolved_branch
+                parent_update_fields.append('branch')
+            if resolved_org is not None and getattr(parent_user, 'organization_id', None) is None:
+                parent_user.organization = resolved_org
+                parent_update_fields.append('organization')
+            if parent_update_fields:
+                parent_user.save(update_fields=parent_update_fields)
+            if resolved_branch is not None and hasattr(parent_user, 'branches') and not parent_user.branches.filter(id=resolved_branch.id).exists():
+                parent_user.branches.add(resolved_branch)
+
             ParentLink.objects.get_or_create(
                 student=student,
                 parent=parent_user,

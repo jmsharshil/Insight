@@ -1,6 +1,7 @@
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
+from rest_framework.permissions import AllowAny, IsAuthenticated
 
 from django.utils import timezone
 
@@ -22,18 +23,26 @@ class BranchListCreateAPIView(APIView):
     search_fields = ['name', 'address', 'city', 'state']
     ordering_fields = '__all__'
 
+    def get_permissions(self):
+        if self.request.method == 'GET':
+            return [AllowAny()]
+        return [IsAuthenticated()]
+
     def get(self, request):
 
         branches = Branch.objects.filter(is_deleted=False)
-        if getattr(request.user, 'organization', None):
+        if getattr(request.user, 'is_authenticated', False) and getattr(request.user, 'organization', None):
             branches = branches.filter(organization=request.user.organization)
-            
+        elif not getattr(request.user, 'is_authenticated', False):
+            # Public forms (inquiry / admission) only see active branches
+            branches = branches.filter(is_active=True)
+
         is_active = request.GET.get("is_active")
         if is_active is not None:
             branches = branches.filter(is_active=str(is_active).lower() == 'true')
-            
+
         branches = apply_filters(self, request, branches)
-            
+
         return paginate_queryset(branches, request, BranchListSerializer)
     
     def post(self, request):

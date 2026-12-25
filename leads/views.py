@@ -2040,6 +2040,9 @@ class LeadListView(APIView):
                 "tag": tag,
                 "data": {
                     "lead_id":             lead.id,
+                    "branch":              str(lead.branch.id) if lead.branch else None,
+                    "branch_id":           str(lead.branch.id) if lead.branch else None,
+                    "branch_name":         lead.branch.name if lead.branch else None,
                     "form_type":           lead.form_type,
                     "form_type_display":   FORM_TYPE_DISPLAY.get(lead.form_type),
                     "course":              lead.course,
@@ -2548,6 +2551,7 @@ class LeadReassignView(APIView):
                 lead.role_attributions = attrs_map
                 update_fields.append('role_attributions')
         lead.save(update_fields=update_fields)
+        LeadService.sync_lead_to_admission(lead, new_assignee=new_assignee, acting_user=user)
 
         logger.info(
             f"Lead {lead.id} reassigned: "
@@ -2710,6 +2714,7 @@ class LeadAssignView(APIView):
                 lead.role_attributions = attrs_map
                 update_fields.append('role_attributions')
         lead.save(update_fields=update_fields)
+        LeadService.sync_lead_to_admission(lead, new_assignee=new_assignee, acting_user=user)
 
         logger.info(
             f"Lead {lead.id} assigned to {new_assignee} by {user}"
@@ -2974,6 +2979,7 @@ class LeadTransferRequestListCreateView(APIView):
                 lead.role_attributions = attrs_map
                 update_fields.append('role_attributions')
         lead.save(update_fields=update_fields)
+        LeadService.sync_lead_to_admission(lead, new_assignee=new_assignee, acting_user=user)
 
         LeadAssignmentLog.objects.create(
             lead=lead,

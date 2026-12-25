@@ -203,6 +203,20 @@ class AdmissionSerializer(serializers.Serializer):
             return 'cheque'
         return val
 
+    def to_internal_value(self, data):
+        mutable = data.dict() if hasattr(data, 'dict') else dict(data)
+        raw_branch = mutable.get('branch')
+        if raw_branch in (None, '', 'null', 'undefined') and 'branch_id' in mutable:
+            raw_branch = mutable.get('branch_id')
+        if isinstance(raw_branch, dict):
+            raw_branch = raw_branch.get('id')
+        if raw_branch in ('', 'null', 'undefined'):
+            mutable['branch'] = None
+        elif raw_branch is not None:
+            mutable['branch'] = raw_branch
+        mutable.pop('branch_id', None)
+        return super().to_internal_value(mutable)
+
     def validate_branch(self, value):
         if not value:
             return value
@@ -210,7 +224,7 @@ class AdmissionSerializer(serializers.Serializer):
         from branch.models import Branch
 
         try:
-            return Branch.objects.get(id=value)
+            return Branch.objects.get(id=value, is_deleted=False)
         except Branch.DoesNotExist:
             raise serializers.ValidationError("Branch not found.")
 
@@ -532,6 +546,28 @@ class AdmissionUpdateSerializer(serializers.ModelSerializer):
         super().__init__(*args, **kwargs)
         for field in self.fields.values():
             field.required = False
+
+    def to_internal_value(self, data):
+        mutable = data.dict() if hasattr(data, 'dict') else dict(data)
+        has_branch = 'branch' in mutable
+        has_branch_id = 'branch_id' in mutable
+        if has_branch or has_branch_id:
+            raw_branch = mutable.get('branch')
+            if raw_branch in (None, '', 'null', 'undefined') and has_branch_id:
+                raw_branch = mutable.get('branch_id')
+            if isinstance(raw_branch, dict):
+                raw_branch = raw_branch.get('id')
+            if raw_branch in (None, '', 'null', 'undefined'):
+                mutable.pop('branch', None)
+            else:
+                mutable['branch'] = raw_branch
+            mutable.pop('branch_id', None)
+        return super().to_internal_value(mutable)
+
+    def validate_branch(self, value):
+        if value is not None and getattr(value, 'is_deleted', False):
+            raise serializers.ValidationError("Branch not found.")
+        return value
 
     def validate_phone_student(self, value):
         return validate_phone(value) if value else value

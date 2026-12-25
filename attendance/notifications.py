@@ -483,21 +483,30 @@ def _send_inapp_and_fcm_only(
         notification_type=notification_type,
     )
 
+    from auth_user.models import WebFCMToken
+
     fcm_token = (getattr(user, 'fcm_token', None) or '').strip()
-    if fcm_token:
+    web_tokens = list(
+        WebFCMToken.objects.filter(user_id=user.id, is_active=True)
+        .values_list('token', flat=True)
+    )
+    all_tokens = list(dict.fromkeys([t.strip() for t in [fcm_token, *web_tokens] if t and str(t).strip()]))
+
+    if all_tokens:
         def _push():
-            try:
-                send_fcm_notification(
-                    token=fcm_token,
-                    title=title,
-                    body=body,
-                    data=data_payload,
-                    route=route,
-                    user_id=None,  # Already persisted in NotificationHistory above
-                    notification_type=notification_type,
-                )
-            except Exception as exc:
-                logger.error("Failed to send violation FCM push to user %s: %s", user.id, exc)
+            for push_token in all_tokens:
+                try:
+                    send_fcm_notification(
+                        token=push_token,
+                        title=title,
+                        body=body,
+                        data=data_payload,
+                        route=route,
+                        user_id=None,  # Already persisted in NotificationHistory above
+                        notification_type=notification_type,
+                    )
+                except Exception as exc:
+                    logger.error("Failed to send violation FCM push to user %s: %s", user.id, exc)
 
         thread = threading.Thread(target=_push, daemon=True)
         thread.start()

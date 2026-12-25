@@ -23,3 +23,9 @@ class EmailOTPAdmin(admin.ModelAdmin):
 class PasswordSetTokenAdmin(admin.ModelAdmin):
     list_display = ('id', 'user', 'token', 'created_at', 'is_used',)
     list_filter = ('is_used', 'created_at', 'user',)
+
+@admin.register(WebFCMToken)
+class WebFCMTokenAdmin(admin.ModelAdmin):
+    list_display = ('id', 'user', 'browser', 'device_name', 'is_active', 'updated_at', 'last_used_at',)
+    search_fields = ('user__email', 'user__username', 'browser', 'device_name', 'token',)
+    list_filter = ('is_active', 'browser', 'created_at', 'updated_at',)

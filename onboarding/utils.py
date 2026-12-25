@@ -14,6 +14,152 @@ from .models import Admission, AdmissionStatusHistory
 logger = logging.getLogger(__name__)
 
 
+def _first_user_branch(user):
+    """Return a user's primary branch or first active multi-branch, if any."""
+    if not user or not getattr(user, 'is_authenticated', True):
+        return None
+    if getattr(user, 'branch_id', None):
+        return user.branch
+    branches_mgr = getattr(user, 'branches', None)
+    if branches_mgr is not None:
+        return branches_mgr.filter(is_deleted=False, is_active=True).first() or branches_mgr.filter(is_deleted=False).first()
+    return None
+
+
+def resolve_admission_branch(admission, user=None):
+    """
+    Resolve the best Branch for an Admission when admission.branch is missing:
+      1. admission.branch (if already set)
+      2. admission.lead.branch
+      3. assigned_counsellor / counsellor / lead.assigned_to / lead.counsellor branch
+      4. acting user's branch
+      5. active branch within any resolved user/counsellor organization
+      6. active non-deleted fallback branch
+    """
+    if getattr(admission, 'branch_id', None):
+        return admission.branch
+
+    lead = getattr(admission, 'lead', None)
+    if lead is not None and getattr(lead, 'branch_id', None):
+        return lead.branch
+
+    candidate_users = [
+        getattr(admission, 'assigned_counsellor', None),
+        getattr(admission, 'counsellor', None),
+        getattr(lead, 'assigned_to', None) if lead is not None else None,
+        getattr(lead, 'counsellor', None) if lead is not None else None,
+        user if (user is not None and getattr(user, 'is_authenticated', False)) else None,
+    ]
+    for candidate in candidate_users:
+        branch = _first_user_branch(candidate)
+        if branch is not None:
+            return branch
+
+    from branch.models import Branch
+    for candidate in candidate_users:
+        org = getattr(candidate, 'organization', None) if candidate is not None else None
+        if org is not None:
+            org_branch = (
+                Branch.objects.filter(organization=org, is_deleted=False, is_active=True).first()
+                or Branch.objects.filter(organization=org, is_deleted=False).first()
+            )
+            if org_branch is not None:
+                return org_branch
+
+    return (
+        Branch.objects.filter(is_deleted=False, is_active=True).first()
+        or Branch.objects.filter(is_deleted=False).first()
+    )
+
+
+def ensure_admission_branch(admission, user=None):
+    """Resolve and persist admission.branch (and lead.branch if missing)."""
+    branch = resolve_admission_branch(admission, user=user)
+    if branch is not None and admission.branch_id != branch.id:
+        admission.branch = branch
+        admission.save(update_fields=['branch', 'updated_at'])
+    lead = getattr(admission, 'lead', None)
+    if lead is not None and getattr(lead, 'branch_id', None) is None and branch is not None:
+        lead.branch = branch
+        lead.save(update_fields=['branch', 'updated_at'])
+    return branch
+
+
+def sync_admission_branch_to_related(admission, force_lead_sync=False):
+    """
+    Keep linked Lead, Student, Student User, and Parent User(s) aligned with
+    the Admission's selected branch (and its organization).
+    """
+    branch = getattr(admission, 'branch', None)
+    if branch is None:
+        return None
+    org = getattr(branch, 'organization', None)
+
+    lead = getattr(admission, 'lead', None)
+    if lead is not None and (force_lead_sync or getattr(lead, 'branch_id', None) is None):
+        if lead.branch_id != branch.id:
+            lead.branch = branch
+            lead.save(update_fields=['branch', 'updated_at'])
+
+    student = getattr(admission, 'student_profile', None)
+    if student is not None:
+        if student.branch_id != branch.id:
+            student.branch = branch
+            student.save(update_fields=['branch', 'updated_at'])
+
+        stu_user = getattr(student, 'user', None)
+        if stu_user is not None:
+            u_fields = []
+            if stu_user.branch_id != branch.id:
+                stu_user.branch = branch
+                u_fields.append('branch')
+            if org is not None and stu_user.organization_id != org.id:
+                stu_user.organization = org
+                u_fields.append('organization')
+            if u_fields:
+                stu_user.save(update_fields=u_fields)
+            if hasattr(stu_user, 'branches'):
+                stu_user.branches.set([branch])
+
+        for pl in student.parent_links.select_related('parent').all():
+            p_user = pl.parent
+            if p_user is not None:
+                p_fields = []
+                if p_user.branch_id != branch.id:
+                    p_user.branch = branch
+                    p_fields.append('branch')
+                if org is not None and p_user.organization_id != org.id:
+                    p_user.organization = org
+                    p_fields.append('organization')
+                if p_fields:
+                    p_user.save(update_fields=p_fields)
+                if hasattr(p_user, 'branches'):
+                    p_user.branches.add(branch)
+
+    return branch
+
+
+def resolve_admission_organization(admission, branch=None, user=None):
+    """Resolve the Organization for an Admission from its branch or related users."""
+    target_branch = branch or getattr(admission, 'branch', None)
+    if target_branch is not None and getattr(target_branch, 'organization_id', None):
+        return target_branch.organization
+
+    lead = getattr(admission, 'lead', None)
+    candidate_users = [
+        getattr(admission, 'assigned_counsellor', None),
+        getattr(admission, 'counsellor', None),
+        getattr(lead, 'assigned_to', None) if lead is not None else None,
+        getattr(lead, 'counsellor', None) if lead is not None else None,
+        user if (user is not None and getattr(user, 'is_authenticated', False)) else None,
+    ]
+    for candidate in candidate_users:
+        org = getattr(candidate, 'organization', None) if candidate is not None else None
+        if org is not None:
+            return org
+    return None
+
+
 class AdmissionService:
 
     # ── Counsellor Assignment ─────────────────────────────────────
@@ -162,7 +308,7 @@ class AdmissionService:
         )
         if new_status == 'enrolled' and (old_status != 'enrolled' or not student_user_exists):
             try:
-                AdmissionService._create_user_accounts(admission)
+                AdmissionService._create_user_accounts(admission, acting_user=user)
 
                 # Ensure active (non-bounced, non-rejected) Payment record exists and send receipt.
                 # Never mutate terminal failed payments (bounced cheques / rejected payments) into verified.
@@ -247,6 +393,10 @@ class AdmissionService:
         from auth_user.models import User as AuthUser
         from .models import AdmissionStatusHistory
 
+        # 0. Ensure branch is resolved before creating users/student/batch
+        resolved_branch = ensure_admission_branch(admission, user=acting_user)
+        resolved_org = resolve_admission_organization(admission, branch=resolved_branch, user=acting_user)
+
         # 1. Update status to 'enrolled'
         if admission.status != 'enrolled':
             admission.status = 'enrolled'
@@ -266,7 +416,7 @@ class AdmissionService:
         ).first() if admission.email else None
 
         try:
-            AdmissionService._create_user_accounts(admission)
+            AdmissionService._create_user_accounts(admission, acting_user=acting_user)
             student_user = AuthUser.objects.filter(
                 email__iexact=admission.email, role='student'
             ).first()
@@ -288,9 +438,12 @@ class AdmissionService:
                     phone=admission.phone_student or admission.phone_father or '0000000000',
                     name=f"{admission.first_name} {admission.surname}".strip(),
                     role='student',
+                    organization=resolved_org,
                     branch=admission.branch,
                     username=student_username,
                 )
+                if admission.branch:
+                    student_user.branches.set([admission.branch])
             except Exception as e_create:
                 logger.error(f"Fallback student user creation failed for admission {admission.id}: {e_create}")
 
@@ -407,13 +560,16 @@ class AdmissionService:
     # ── Create Student + Parent Accounts (called only on enrollment) ─────────
 
     @staticmethod
-    def _create_user_accounts(admission: Admission):
+    def _create_user_accounts(admission: Admission, acting_user=None):
+        resolved_branch = ensure_admission_branch(admission, user=acting_user)
+        resolved_org = resolve_admission_organization(admission, branch=resolved_branch, user=acting_user)
+
         student_name = f"{admission.first_name} {admission.surname}".strip()
 
         from auth_user.utils import generate_username
         student_username, _ = generate_username(
             role='student',
-            branch=admission.branch,
+            branch=resolved_branch,
             course=admission.course,
             batch_attempt=admission.batch_attempt,
             attempt_year=admission.attempt_year
@@ -434,11 +590,11 @@ class AdmissionService:
             name=student_name,
             role='student',
             linked_student=None,
-            organization=admission.branch.organization if admission.branch else None,
-            branch=admission.branch,
+            organization=resolved_org,
+            branch=resolved_branch,
             username=student_username,
         )
-        student_user.branches.set([admission.branch]) if admission.branch else None
+        student_user.branches.set([resolved_branch]) if resolved_branch else None
 
         try:
             if student_password:
@@ -496,12 +652,12 @@ class AdmissionService:
                 name=parent_name,
                 role='parents',
                 linked_student=student_user,
-                organization=admission.branch.organization if admission.branch else None,
-                branch=admission.branch,
+                organization=resolved_org,
+                branch=resolved_branch,
                 username=parent_username,
             )
-            if admission.branch:
-                parent_user.branches.set([admission.branch])
+            if resolved_branch:
+                parent_user.branches.set([resolved_branch])
 
             # Ensure ParentLink is established if Student master profile exists
             if hasattr(admission, 'student_profile') and admission.student_profile:
