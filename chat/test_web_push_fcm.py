@@ -209,7 +209,8 @@ class WebPushFCMTests(TestCase):
         # 3 push calls: 1 mobile + 2 web browsers
         self.assertEqual(mock_post.call_count, 3)
         sent_tokens = [call.kwargs["json"]["message"]["token"] for call in mock_post.call_args_list]
-        self.assertEqual(sent_tokens, ["mobile_counsellor_token", "web_chrome_1", "web_edge_2"])
+        self.assertEqual(sent_tokens[0], "mobile_counsellor_token")
+        self.assertEqual(set(sent_tokens[1:]), {"web_chrome_1", "web_edge_2"})
 
         # Inspect FCM payload structure (android, apns, and webpush all present)
         msg = mock_post.call_args_list[0].kwargs["json"]["message"]

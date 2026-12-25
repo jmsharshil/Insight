@@ -33,8 +33,8 @@ FIREBASE_SERVICE_ACCOUNT_PATH=...
 FRONTEND_BASE_URL=https://crm.insightinstitute.co
 
 # Optional: HTTPS icon & badge shown in desktop browser push popups
-FIREBASE_WEB_ICON_URL=https://crm.insightinstitute.co/logo192.png
-FIREBASE_WEB_BADGE_URL=https://crm.insightinstitute.co/badge-72x72.png
+FIREBASE_WEB_ICON_URL=https://insightsinstitutes.blob.core.windows.net/media/IIPS_logo.png
+FIREBASE_WEB_BADGE_URL=
 ```
 
 Run the migration on the backend:
