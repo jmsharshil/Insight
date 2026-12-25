@@ -257,7 +257,7 @@ PUBLIC_FORMS_BASE_URL = os.getenv('PUBLIC_FORMS_BASE_URL', 'https://crm.insighti
 # Download from: Firebase Console → Project Settings → Service accounts → Generate new private key
 # FIREBASE_SERVICE_ACCOUNT_PATH = os.getenv('FIREBASE_SERVICE_ACCOUNT_PATH', '')
 FIREBASE_SERVICE_ACCOUNT_PATH = os.getenv('FIREBASE_SERVICE_ACCOUNT_PATH', 'https://insightsinstitutes.blob.core.windows.net/media/insightServicesSdk.json')
-FIREBASE_WEB_ICON_URL = os.getenv('FIREBASE_WEB_ICON_URL', '')
+FIREBASE_WEB_ICON_URL = os.getenv('FIREBASE_WEB_ICON_URL', 'https://insightsinstitutes.blob.core.windows.net/media/IIPS_logo.png')
 FIREBASE_WEB_BADGE_URL = os.getenv('FIREBASE_WEB_BADGE_URL', '')
 
 LANGUAGE_CODE = 'en-us'
