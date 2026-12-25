@@ -38,7 +38,7 @@ class PublicDropdownsView(APIView):
 
     def get(self, request):
         organizations = Organization.objects.values('id', 'name')
-        branches = Branch.objects.values('id', 'name', 'organization_id', 'city')
+        branches = Branch.objects.filter(is_deleted=False, is_active=True).values('id', 'name', 'organization_id', 'city')
         courses = Course.objects.values('id', 'name', 'organization_id')
         
         return Response({

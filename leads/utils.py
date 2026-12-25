@@ -68,6 +68,15 @@ class LeadService:
                 validated_data['assigned_to'] = assigned_to_user
             # If user is None (public form submission) we silently ignore assigned_to.
 
+            # Auto-populate branch from assignee or creating staff user if not explicitly passed
+            if not validated_data.get('branch'):
+                from onboarding.utils import _first_user_branch
+                for candidate in (validated_data.get('assigned_to'), user):
+                    candidate_branch = _first_user_branch(candidate)
+                    if candidate_branch is not None:
+                        validated_data['branch'] = candidate_branch
+                        break
+
             # Auto-populate role attribution fields from creator/assignee if not explicitly provided
             from incentives.services import infer_role_bucket_for_user
             for candidate in (user, validated_data.get('assigned_to')):
@@ -280,6 +289,81 @@ class LeadService:
     # ─────────────────────────────────────────────────────────────────────────
 
     @staticmethod
+    def sync_lead_to_admission(lead, new_assignee=None, acting_user=None):
+        """
+        Propagate branch, counsellor, and role attribution fields from a Lead
+        onto its linked Admission (e.g., inquiry leads whose Admission was
+        auto-created before a counsellor or branch was assigned).
+        """
+        from onboarding.models import Admission
+        from onboarding.utils import _first_user_branch
+        from incentives.services import _user_matches_role
+
+        if lead.branch_id is None:
+            for candidate in (
+                new_assignee,
+                getattr(lead, 'assigned_to', None),
+                getattr(lead, 'counsellor', None),
+                acting_user if (acting_user and getattr(acting_user, 'is_authenticated', False)) else None,
+            ):
+                resolved_branch = _first_user_branch(candidate)
+                if resolved_branch is not None:
+                    lead.branch = resolved_branch
+                    lead.save(update_fields=['branch', 'updated_at'])
+                    break
+
+        admission = Admission.objects.filter(lead=lead).first()
+        if admission is None:
+            return None
+
+        update_fields = []
+        if admission.branch_id is None and lead.branch_id is not None:
+            admission.branch = lead.branch
+            update_fields.append('branch')
+
+        if new_assignee is not None and _user_matches_role(new_assignee, 'counsellor'):
+            if admission.assigned_counsellor_id != new_assignee.id:
+                admission.assigned_counsellor = new_assignee
+                update_fields.append('assigned_counsellor')
+            if admission.counsellor_id != new_assignee.id:
+                admission.counsellor = new_assignee
+                update_fields.append('counsellor')
+        else:
+            counsellor_candidate = (
+                lead.assigned_to
+                if (lead.assigned_to and _user_matches_role(lead.assigned_to, 'counsellor'))
+                else getattr(lead, 'counsellor', None)
+            )
+            if counsellor_candidate is not None:
+                if admission.assigned_counsellor_id is None:
+                    admission.assigned_counsellor = counsellor_candidate
+                    update_fields.append('assigned_counsellor')
+                if admission.counsellor_id is None:
+                    admission.counsellor = counsellor_candidate
+                    update_fields.append('counsellor')
+
+        for role_field in ('tele_caller', 'sales_person', 'front_desk'):
+            lead_val = getattr(lead, role_field, None)
+            if lead_val is not None and getattr(admission, f'{role_field}_id', None) is None:
+                setattr(admission, role_field, lead_val)
+                update_fields.append(role_field)
+
+        if getattr(lead, 'role_attributions', None):
+            merged_attr = dict(admission.role_attributions or {})
+            changed = False
+            for k, v in lead.role_attributions.items():
+                if merged_attr.get(k) != v:
+                    merged_attr[k] = v
+                    changed = True
+            if changed:
+                admission.role_attributions = merged_attr
+                update_fields.append('role_attributions')
+
+        if update_fields:
+            admission.save(update_fields=update_fields + ['updated_at'])
+        return admission
+
+    @staticmethod
     def auto_create_admission_for_lead(lead, changed_by=None, send_whatsapp=True):
         """
         Auto-create an Admission record from a Lead and optionally send the
@@ -301,9 +385,11 @@ class LeadService:
         from django.conf import settings
         from onboarding.models import Admission, AdmissionStatusHistory
 
-        # Idempotent: skip if an Admission already exists for this lead
+        # Idempotent: if an Admission already exists (e.g. inquiry form), still sync
+        # branch, counsellor, and attribution updates from the lead.
         if Admission.objects.filter(lead=lead).exists():
-            logger.info(f"Admission already exists for lead {lead.id} — skipping auto-create.")
+            LeadService.sync_lead_to_admission(lead, acting_user=changed_by)
+            logger.info(f"Admission already exists for lead {lead.id} — synced lead updates and skipped auto-create.")
             return None
 
         auto_note = (
@@ -314,6 +400,7 @@ class LeadService:
                  f"Waiting for student to submit the admission form."
         )
         from incentives.services import _user_matches_role, infer_role_bucket_for_user
+        from onboarding.utils import _first_user_branch
 
         # Only assign lead.assigned_to as counsellor if they actually hold the counsellor role
         assigned_counsellor = (
@@ -321,6 +408,13 @@ class LeadService:
             if (lead.assigned_to and _user_matches_role(lead.assigned_to, 'counsellor'))
             else (getattr(lead, 'counsellor', None) if getattr(lead, 'counsellor_id', None) else None)
         )
+        if lead.branch_id is None:
+            for candidate in (assigned_counsellor, lead.assigned_to, changed_by):
+                resolved_branch = _first_user_branch(candidate)
+                if resolved_branch is not None:
+                    lead.branch = resolved_branch
+                    lead.save(update_fields=['branch', 'updated_at'])
+                    break
         tele_caller_user = getattr(lead, 'tele_caller', None)
         sales_person_user = getattr(lead, 'sales_person', None)
         front_desk_user = getattr(lead, 'front_desk', None)

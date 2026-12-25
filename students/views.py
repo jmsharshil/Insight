@@ -48,7 +48,12 @@ def _get_student(request, student_id):
             'student_fees__installment_plans__items',
         )
         if getattr(request.user, 'organization', None):
-            queryset = queryset.filter(branch__organization=request.user.organization)
+            user_org = request.user.organization
+            queryset = queryset.filter(
+                Q(branch__organization=user_org)
+                | Q(branch__isnull=True, user__organization=user_org)
+                | Q(branch__isnull=True, user__organization__isnull=True)
+            )
 
         if request.user.role == 'student':
             queryset = queryset.filter(user=request.user)
@@ -89,7 +94,12 @@ class StudentListView(APIView):
             'batch_enrollments__batch__course'
         ).all()
         if getattr(request.user, 'organization', None):
-            qs = qs.filter(branch__organization=request.user.organization)
+            user_org = request.user.organization
+            qs = qs.filter(
+                Q(branch__organization=user_org)
+                | Q(branch__isnull=True, user__organization=user_org)
+                | Q(branch__isnull=True, user__organization__isnull=True)
+            )
 
         # Retain custom param mapping for backwards compatibility
         batch_name = request.GET.get('batch_name')

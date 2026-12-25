@@ -859,16 +859,28 @@ class AdmissionListView(APIView):
         data.update({k: v for k, v in request.FILES.items()})
 
         # Resolve branch from data, user, or active fallback
-        branch_id = data.get('branch') or data.get('branch_id')
+        raw_branch = data.get('branch')
+        if raw_branch in (None, '', 'null', 'undefined') and 'branch_id' in data:
+            raw_branch = data.get('branch_id')
+        if isinstance(raw_branch, dict):
+            raw_branch = raw_branch.get('id')
+        explicit_branch_requested = raw_branch not in (None, '', 'null', 'undefined')
         branch_obj = None
-        if branch_id:
-            if isinstance(branch_id, dict):
-                branch_id = branch_id.get('id')
+        if explicit_branch_requested:
             try:
                 from branch.models import Branch
-                branch_obj = Branch.objects.filter(id=branch_id).first()
+                branch_obj = Branch.objects.filter(id=raw_branch, is_deleted=False).first()
             except Exception:
                 branch_obj = None
+            if branch_obj is None:
+                return Response(
+                    {
+                        'success': False,
+                        'message': 'Please select a valid branch.',
+                        'errors': {'branch': ['Branch not found.']},
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
         if branch_obj is None and getattr(request.user, 'branch', None):
             branch_obj = request.user.branch
@@ -1055,14 +1067,25 @@ class AdmissionListView(APIView):
         # the dedicated  POST /api/admissions/<id>/setup/  endpoint so that slow
         # external calls never block the form submission response.
         try:
-            # Ensure branch is properly passed or populated
-            if 'branch' in data and not data['branch']:
-                if branch_obj:
-                    data['branch'] = str(branch_obj.id)
-                else:
-                    data.pop('branch', None)
-            elif 'branch' not in data and branch_obj and (admission.branch is None):
+            # If the user explicitly selected a branch on the admission form, always apply it.
+            # Otherwise, for an existing admission without a branch, prefer its lead/counsellor
+            # branch before falling back to an arbitrary active branch.
+            effective_branch = branch_obj
+            if explicit_branch_requested and branch_obj is not None:
                 data['branch'] = str(branch_obj.id)
+                data.pop('branch_id', None)
+            else:
+                if admission_id:
+                    from .utils import resolve_admission_branch
+                    effective_branch = resolve_admission_branch(admission, user=request.user) or branch_obj
+                if 'branch' in data and not data['branch']:
+                    if effective_branch:
+                        data['branch'] = str(effective_branch.id)
+                    else:
+                        data.pop('branch', None)
+                elif 'branch' not in data and effective_branch and (admission.branch is None):
+                    data['branch'] = str(effective_branch.id)
+                data.pop('branch_id', None)
 
             serializer = AdmissionUpdateSerializer(admission, data=data, partial=True)
             if not serializer.is_valid():
@@ -1072,12 +1095,11 @@ class AdmissionListView(APIView):
                 )
             serializer.save()
 
-            if admission.branch is None and branch_obj:
-                admission.branch = branch_obj
+            if admission.branch is None and effective_branch:
+                admission.branch = effective_branch
                 admission.save(update_fields=['branch'])
-            if getattr(admission, 'lead', None) and admission.lead.branch is None and admission.branch:
-                admission.lead.branch = admission.branch
-                admission.lead.save(update_fields=['branch'])
+            from .utils import sync_admission_branch_to_related
+            sync_admission_branch_to_related(admission, force_lead_sync=explicit_branch_requested)
             resolve_combo_executive_course(admission)
 
             # ── Hook for SchoFee Finance ─────────────────────────────────────────
@@ -1120,6 +1142,16 @@ class AdmissionListView(APIView):
                 ),
                 'data': {
                     'admission_id':            admission.admission_code,
+                    'branch': (
+                        {
+                            'id': str(admission.branch.id),
+                            'name': admission.branch.name,
+                            'city': admission.branch.city,
+                        }
+                        if admission.branch else None
+                    ),
+                    'branch_id':               str(admission.branch.id) if admission.branch else None,
+                    'branch_name':             admission.branch.name if admission.branch else None,
                     'status':                  admission.status,
                     'status_display':          admission.get_status_display(),
                     'name':                    f"{admission.first_name} {admission.surname}".strip(),
@@ -1245,6 +1277,7 @@ class AdmissionDetailView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        previous_branch_id = admission.branch_id
         serializer = AdmissionUpdateSerializer(admission, data=request.data, partial=partial)
         if not serializer.is_valid():
             return Response(
@@ -1252,6 +1285,12 @@ class AdmissionDetailView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         serializer.save()
+
+        from .utils import ensure_admission_branch, sync_admission_branch_to_related
+        if admission.branch_id is None:
+            ensure_admission_branch(admission, user=request.user)
+        elif admission.branch_id != previous_branch_id:
+            sync_admission_branch_to_related(admission, force_lead_sync=True)
 
         has_payment_type = admission.payment_type in ('token', 'full_payment', 'finance')
         has_payment_selection = has_payment_type and (
@@ -1416,6 +1455,7 @@ class AdmissionUpdateView(APIView):
         if not admission:
             return _not_found()
  
+        previous_branch_id = admission.branch_id
         serializer = AdmissionUpdateSerializer(
             admission, data=request.data, partial=True
         )
@@ -1430,6 +1470,11 @@ class AdmissionUpdateView(APIView):
             )
 
         serializer.save()
+        from .utils import ensure_admission_branch, sync_admission_branch_to_related
+        if admission.branch_id is None:
+            ensure_admission_branch(admission, user=request.user)
+        elif admission.branch_id != previous_branch_id:
+            sync_admission_branch_to_related(admission, force_lead_sync=True)
         resolve_combo_executive_course(admission)
 
         # ── Recalculate payment_amount from fee structure whenever it is 0 or null ──
@@ -1979,6 +2024,16 @@ class AdmissionPaymentSubmitView(APIView):
                 ),
                 'data': {
                     'admission_id':            admission.admission_code,
+                    'branch': (
+                        {
+                            'id': str(admission.branch.id),
+                            'name': admission.branch.name,
+                            'city': admission.branch.city,
+                        }
+                        if admission.branch else None
+                    ),
+                    'branch_id':               str(admission.branch.id) if admission.branch else None,
+                    'branch_name':             admission.branch.name if admission.branch else None,
                     'status':                  admission.status,
                     'status_display':          admission.get_status_display(),
                     'transaction_id':          admission.transaction_id,
@@ -2310,6 +2365,16 @@ class AdmissionPaymentSetupView(APIView):
                 'message': 'Payment setup completed.',
                 'data': {
                     'admission_id':            admission.admission_code,
+                    'branch': (
+                        {
+                            'id': str(admission.branch.id),
+                            'name': admission.branch.name,
+                            'city': admission.branch.city,
+                        }
+                        if admission.branch else None
+                    ),
+                    'branch_id':               str(admission.branch.id) if admission.branch else None,
+                    'branch_name':             admission.branch.name if admission.branch else None,
                     'status':                  admission.status,
                     'status_display':          admission.get_status_display(),
                     'payment_type':            admission.payment_type,

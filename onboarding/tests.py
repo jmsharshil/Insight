@@ -2249,3 +2249,329 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
         new_entry = next(e for e in history if e.get('razorpay_payment_link_id') == 'plink_new5k')
         self.assertEqual(old_entry['amount'], 40000.0)
         self.assertEqual(new_entry['amount'], 5000.0)
+
+
+class InquiryToEnrollmentBranchPropagationTest(TestCase):
+    """
+    Regression test for inquiry -> assign counsellor -> convert -> update admission
+    by ID -> enroll -> visible in Students API & Users API (both student and parent).
+    """
+
+    def setUp(self):
+        from auth_user.models import Organization
+        from branch.models import Branch
+
+        self.org = Organization.objects.create(name='Test Institute Org')
+        self.branch = Branch.objects.create(
+            name='JMS TEST',
+            city='Ahmedabad',
+            organization=self.org,
+            is_active=True,
+        )
+        self.super_admin = User.objects.create_user(
+            username='branch_prop_admin',
+            email='bp_admin@example.com',
+            password='password123',
+            name='Super Admin',
+            role='super_admin',
+            organization=self.org,
+        )
+        self.counsellor = User.objects.create_user(
+            username='branch_prop_counsellor',
+            email='bp_counsellor@example.com',
+            password='password123',
+            name='Sanjay Counsellor',
+            role='counsellor',
+            organization=self.org,
+            branch=self.branch,
+        )
+
+    def test_inquiry_assign_convert_enroll_propagates_branch_and_appears_in_apis(self):
+        from leads.utils import LeadService
+        from leads.views import LeadAssignView, LeadStatusUpdateView
+        from onboarding.views import AdmissionDetailView
+        from onboarding.utils import AdmissionService
+        from students.views import StudentListView, StudentDetailView
+        from auth_user.views import UserListAPIView
+
+        factory = APIRequestFactory()
+
+        # 1. Public inquiry submission (no branch, no user) -> creates Lead (visited) + Admission
+        with (
+            patch('chat.notifications.send_whatsapp_with_fallback'),
+            patch('chat.notifications.send_system_notification'),
+            patch('core.utils.notify_users_by_role'),
+        ):
+            lead = LeadService.create_lead(
+                {
+                    'form_type': 'inquiry',
+                    'first_name': 'TULSI',
+                    'surname': 'KERAI',
+                    'father_name': 'SFG',
+                    'email': 'tulsi_bp@example.com',
+                    'phone_student': '9876501111',
+                    'phone_father': '9876502222',
+                    'course': 'cseet',
+                    'group_module': 'full',
+                    'batch_attempt': 'june',
+                },
+                user=None,
+            )
+
+        self.assertEqual(lead.current_stage, 'visited')
+        self.assertIsNone(lead.branch_id)
+        admission = Admission.objects.get(lead=lead)
+        self.assertIsNone(admission.branch_id)
+
+        # 2. Assign lead to counsellor -> branch & counsellor propagate to Lead and Admission
+        assign_req = factory.patch(
+            f'/api/v1/leads/{lead.id}/assign/',
+            {'assigned_to': str(self.counsellor.id)},
+            format='json',
+        )
+        force_authenticate(assign_req, user=self.super_admin)
+        with patch('chat.notifications.send_system_notification'):
+            assign_res = LeadAssignView.as_view()(assign_req, lead_id=lead.id)
+        self.assertEqual(assign_res.status_code, 200)
+
+        lead.refresh_from_db()
+        admission.refresh_from_db()
+        self.assertEqual(lead.branch_id, self.branch.id)
+        self.assertEqual(admission.branch_id, self.branch.id)
+        self.assertEqual(admission.assigned_counsellor_id, self.counsellor.id)
+
+        # 3. Change lead status to converted
+        status_req = factory.patch(
+            f'/api/v1/leads/{lead.id}/status/',
+            {'stage': 'converted', 'note': 'Converted after counselling'},
+            format='json',
+        )
+        force_authenticate(status_req, user=self.super_admin)
+        status_res = LeadStatusUpdateView.as_view()(status_req, lead_id=lead.id)
+        self.assertEqual(status_res.status_code, 200)
+
+        # 4. Complete admission form via AdmissionDetailView (also verify fallback when branch is cleared)
+        admission.branch = None
+        admission.save(update_fields=['branch'])
+        detail_req = factory.patch(
+            f'/api/v1/admissions/{admission.admission_code}/',
+            {
+                'dob': '2005-05-10',
+                'mother_name': 'Mother Name',
+                'email_parent': 'sfg_parent@example.com',
+                'street': '123 Main St',
+                'city': 'Ahmedabad',
+                'state': 'Gujarat',
+                'pincode': '380001',
+                'tenth_medium': 'english',
+                'tenth_school': 'School',
+                'tenth_percentage': '85.00',
+                'tenth_percentile': '90.00',
+                'twelfth_medium': 'english',
+                'twelfth_school': 'School',
+                'twelfth_percentage': '86.00',
+                'twelfth_percentile': '91.00',
+            },
+            format='json',
+        )
+        detail_res = AdmissionDetailView.as_view()(detail_req, admission_id=admission.admission_code)
+        self.assertEqual(detail_res.status_code, 200)
+        admission.refresh_from_db()
+        self.assertEqual(admission.branch_id, self.branch.id)
+
+        # 5. Complete enrollment
+        with (
+            patch('onboarding.utils.send_student_login_credentials'),
+            patch('onboarding.utils.send_parent_login_credentials'),
+            patch('fees.services.send_payment_receipt'),
+            patch('chat.notifications.mark_approval_notification_as_read'),
+            patch('onboarding.notifications.send_new_admission_completed_notification'),
+        ):
+            student, _payment = AdmissionService.complete_enrollment(
+                admission=admission,
+                acting_user=self.super_admin,
+                note='Enrolled in test',
+            )
+
+        self.assertIsNotNone(student)
+        self.assertEqual(student.branch_id, self.branch.id)
+        self.assertEqual(student.user.branch_id, self.branch.id)
+        self.assertEqual(student.user.organization_id, self.org.id)
+
+        parent_user = User.objects.get(email='sfg_parent@example.com', role='parents')
+        self.assertEqual(parent_user.branch_id, self.branch.id)
+        self.assertEqual(parent_user.organization_id, self.org.id)
+
+        # 6. Verify Students API & Users API return both TULSI KERAI and SFG
+        stu_list_req = factory.get('/api/v1/students/', {'search': 'TULSI'})
+        force_authenticate(stu_list_req, user=self.super_admin)
+        stu_list_res = StudentListView.as_view()(stu_list_req)
+        self.assertEqual(stu_list_res.status_code, 200)
+        stu_rows = stu_list_res.data.get('data') or stu_list_res.data.get('results') or []
+        self.assertTrue(any(str(r.get('id')) == str(student.id) for r in stu_rows))
+
+        stu_detail_req = factory.get(f'/api/v1/students/{student.id}/')
+        force_authenticate(stu_detail_req, user=self.super_admin)
+        stu_detail_res = StudentDetailView.as_view()(stu_detail_req, student_id=student.id)
+        self.assertEqual(stu_detail_res.status_code, 200)
+
+        users_req = factory.get('/api/auth/users/')
+        force_authenticate(users_req, user=self.super_admin)
+        users_res = UserListAPIView.as_view()(users_req)
+        self.assertEqual(users_res.status_code, 200)
+        returned_user_ids = {str(u.get('id')) for u in users_res.data.get('data', [])}
+        self.assertIn(str(student.user.id), returned_user_ids)
+        self.assertIn(str(parent_user.id), returned_user_ids)
+
+    def test_selected_branch_on_inquiry_and_admission_forms_becomes_student_branch(self):
+        from branch.models import Branch
+        from branch.views import BranchListCreateAPIView
+        from core.views import PublicDropdownsView
+        from leads.models import Lead
+        from leads.views import LeadListView, LeadAssignView
+        from onboarding.views import AdmissionListView, AdmissionDetailView
+        from onboarding.utils import AdmissionService
+
+        branch_b = Branch.objects.create(
+            name='Naranpura branch',
+            city='Ahmedabad',
+            organization=self.org,
+            is_active=True,
+        )
+        Branch.objects.create(
+            name='Inactive Branch',
+            city='Surat',
+            organization=self.org,
+            is_active=False,
+        )
+
+        factory = APIRequestFactory()
+
+        # 0. Public branch endpoints expose only active branches
+        pub_branches_res = BranchListCreateAPIView.as_view()(factory.get('/api/v1/branches/'))
+        self.assertEqual(pub_branches_res.status_code, 200)
+        pub_branch_ids = {str(b['id']) for b in (pub_branches_res.data.get('data') or pub_branches_res.data.get('results') or [])}
+        self.assertIn(str(self.branch.id), pub_branch_ids)
+        self.assertIn(str(branch_b.id), pub_branch_ids)
+        self.assertEqual(len(pub_branch_ids), 2)
+
+        pub_dd_res = PublicDropdownsView.as_view()(factory.get('/api/v1/dropdowns/public/'))
+        self.assertEqual(pub_dd_res.status_code, 200)
+        dd_branch_ids = {str(b['id']) for b in pub_dd_res.data['data']['branches']}
+        self.assertEqual(dd_branch_ids, {str(self.branch.id), str(branch_b.id)})
+
+        # 1. Inquiry form explicitly selects branch_b (different from counsellor's self.branch)
+        with (
+            patch('chat.notifications.send_whatsapp_with_fallback'),
+            patch('chat.notifications.send_system_notification'),
+            patch('core.utils.notify_users_by_role'),
+        ):
+            inq_res = LeadListView.as_view()(
+                factory.post(
+                    '/api/v1/leads/',
+                    {
+                        'form_type': 'inquiry',
+                        'branch': str(branch_b.id),
+                        'first_name': 'RIYA',
+                        'surname': 'PATEL',
+                        'father_name': 'MAHESH PATEL',
+                        'email': 'riya_branch@example.com',
+                        'phone_student': '9876503333',
+                        'phone_father': '9876504444',
+                        'course': 'cseet',
+                        'group_module': 'full',
+                        'batch_attempt': 'june',
+                        'street': '10 SG Highway',
+                        'city': 'Ahmedabad',
+                        'state': 'Gujarat',
+                        'reference': 'google',
+                        'consent': True,
+                        'inquiry_date': '2026-06-01',
+                        'tenth_school': 'Test School',
+                        'tenth_percentage': '85.00',
+                        'tenth_percentile': '90.00',
+                    },
+                    format='json',
+                )
+            )
+        self.assertEqual(inq_res.status_code, 201, inq_res.data)
+        self.assertEqual(inq_res.data['data']['branch_id'], str(branch_b.id))
+        self.assertEqual(inq_res.data['data']['branch_name'], 'Naranpura branch')
+
+        lead = Lead.objects.get(id=inq_res.data['data']['lead_id'])
+        admission = Admission.objects.get(lead=lead)
+        self.assertEqual(lead.branch_id, branch_b.id)
+        self.assertEqual(admission.branch_id, branch_b.id)
+
+        # 2. Assigning to a counsellor from self.branch must NOT overwrite selected branch_b
+        assign_req = factory.patch(
+            f'/api/v1/leads/{lead.id}/assign/',
+            {'assigned_to': str(self.counsellor.id)},
+            format='json',
+        )
+        force_authenticate(assign_req, user=self.super_admin)
+        with patch('chat.notifications.send_system_notification'):
+            assign_res = LeadAssignView.as_view()(assign_req, lead_id=lead.id)
+        self.assertEqual(assign_res.status_code, 200)
+        lead.refresh_from_db()
+        admission.refresh_from_db()
+        self.assertEqual(lead.branch_id, branch_b.id)
+        self.assertEqual(admission.branch_id, branch_b.id)
+
+        # 3. Admission form explicitly selects self.branch via branch_id -> overrides admission + lead branch
+        adm_post_res = AdmissionListView.as_view()(
+            factory.post(
+                '/api/v1/admissions/',
+                {
+                    'admission_id': admission.admission_code,
+                    'branch_id': str(self.branch.id),
+                    'dob': '2005-05-10',
+                    'mother_name': 'Mother Patel',
+                    'email_parent': 'mahesh_parent@example.com',
+                    'pincode': '380001',
+                },
+                format='json',
+            )
+        )
+        self.assertEqual(adm_post_res.status_code, 201, adm_post_res.data)
+        self.assertEqual(adm_post_res.data['data']['branch_id'], str(self.branch.id))
+        admission.refresh_from_db()
+        lead.refresh_from_db()
+        self.assertEqual(admission.branch_id, self.branch.id)
+        self.assertEqual(lead.branch_id, self.branch.id)
+
+        # 4. Admission form PATCH by ID explicitly changes back to branch_b -> selected branch becomes student's branch
+        detail_res = AdmissionDetailView.as_view()(
+            factory.patch(
+                f'/api/v1/admissions/{admission.admission_code}/',
+                {'branch': str(branch_b.id)},
+                format='json',
+            ),
+            admission_id=admission.admission_code,
+        )
+        self.assertEqual(detail_res.status_code, 200, detail_res.data)
+        admission.refresh_from_db()
+        self.assertEqual(admission.branch_id, branch_b.id)
+
+        # 5. Enroll -> Student, Student User, and Parent User all get branch_b
+        with (
+            patch('onboarding.utils.send_student_login_credentials'),
+            patch('onboarding.utils.send_parent_login_credentials'),
+            patch('fees.services.send_payment_receipt'),
+            patch('chat.notifications.mark_approval_notification_as_read'),
+            patch('onboarding.notifications.send_new_admission_completed_notification'),
+        ):
+            student, _payment = AdmissionService.complete_enrollment(
+                admission=admission,
+                acting_user=self.super_admin,
+                note='Enrolled with selected branch',
+            )
+
+        self.assertEqual(student.branch_id, branch_b.id)
+        self.assertEqual(student.user.branch_id, branch_b.id)
+        self.assertEqual(student.user.organization_id, self.org.id)
+        parent_user = User.objects.get(email='mahesh_parent@example.com', role='parents')
+        self.assertEqual(parent_user.branch_id, branch_b.id)
+        self.assertEqual(parent_user.organization_id, self.org.id)
+
+
