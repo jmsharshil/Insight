@@ -561,9 +561,124 @@ def resolve_notification_route(route: str = None, notification_type: str = None,
     return NOTIFICATION_TYPE_ROUTES.get(resolved_type, '')
 
 
+def _is_unregistered_fcm_error(status_code: Optional[int], response_body) -> bool:
+    """Detect permanently invalid/unregistered FCM tokens from HTTP v1 error responses."""
+    if status_code == 404:
+        return True
+    if isinstance(response_body, dict):
+        err = response_body.get("error") or {}
+        for detail in err.get("details") or []:
+            if isinstance(detail, dict) and detail.get("errorCode") == "UNREGISTERED":
+                return True
+        if status_code == 400:
+            msg = str(err.get("message") or "").lower()
+            if "not a valid fcm registration token" in msg or "requested entity was not found" in msg:
+                return True
+    return False
+
+
+def _build_webpush_config(*, title: str, body: str, resolved_route: str = "") -> dict:
+    """
+    Build the FCM HTTP v1 `webpush` payload block for desktop/laptop browsers.
+    FCM requires `webpush.fcm_options.link` to be HTTPS; for non-HTTPS local dev origins
+    (e.g. http://localhost:5173), omit `fcm_options.link` so FCM accepts the message while
+    the service worker reads `data.route` to open/focus the right page.
+    """
+    frontend_base_url = (getattr(settings, 'FRONTEND_BASE_URL', '') or '').strip().rstrip('/')
+    webpush_icon = (getattr(settings, 'FIREBASE_WEB_ICON_URL', '') or '').strip()
+    webpush_badge = (getattr(settings, 'FIREBASE_WEB_BADGE_URL', '') or '').strip()
+
+    webpush_notification = {
+        "title": title,
+        "body": body,
+    }
+    if webpush_icon:
+        webpush_notification["icon"] = webpush_icon
+    if webpush_badge:
+        webpush_notification["badge"] = webpush_badge
+
+    webpush_config = {
+        "headers": {
+            "Urgency": "high",
+        },
+        "notification": webpush_notification,
+    }
+
+    if frontend_base_url.startswith("https://"):
+        target_path = resolved_route if resolved_route.startswith("/") else "/"
+        webpush_config["fcm_options"] = {
+            "link": f"{frontend_base_url}{target_path}",
+        }
+
+    return webpush_config
+
+
+def _send_single_fcm_message(
+    *,
+    url: str,
+    access_token: str,
+    token: str,
+    title: str,
+    body: str,
+    stringified_data: dict,
+    webpush_config: dict,
+) -> dict:
+    """Dispatch a single FCM HTTP v1 message supporting Android, APNs, and Web Push."""
+    payload = {
+        "message": {
+            "token": token,
+            "notification": {
+                "title": title,
+                "body": body,
+            },
+            "data": stringified_data,
+            "android": {
+                "priority": "HIGH",
+                "notification": {
+                    "sound": "default",
+                    "channel_id": "insight_default"
+                }
+            },
+            "apns": {
+                "payload": {
+                    "aps": {
+                        "sound": "default",
+                        "content-available": 1
+                    }
+                }
+            },
+            "webpush": webpush_config,
+        }
+    }
+
+    try:
+        response = requests.post(
+            url,
+            json=payload,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+            },
+            timeout=5,
+        )
+        if response.status_code == 200:
+            logger.info("FCM: Notification sent to token %s...", token[:20])
+        else:
+            logger.warning("FCM: Send failed (%s): %s", response.status_code, response.text[:200])
+
+        try:
+            return {"status_code": response.status_code, "response": response.json()}
+        except Exception:
+            return {"status_code": response.status_code, "response": response.text}
+
+    except requests.RequestException as exc:
+        logger.error("FCM: Request error: %s", exc)
+        return {"error": str(exc)}
+
+
 def send_fcm_notification(
     *,
-    token: str,
+    token: str = None,
     title: str,
     body: str,
     data: dict = None,
@@ -571,10 +686,15 @@ def send_fcm_notification(
     user_id=None,
     notification_type: str = None,
     action_required: bool = None,
+    include_web_tokens: bool = True,
+    save_history: bool = True,
 ):
     """
-    Send a push notification to a single FCM device token using the HTTP v1 API.
-    Also saves a record in NotificationHistory.
+    Send a push notification via FCM HTTP v1 API to the provided device token
+    (mobile/manual) and, when `user_id` is given and `include_web_tokens=True`,
+    to all active browser WebFCMToken records for that user.
+    Saves at most ONE NotificationHistory record regardless of how many devices
+    (mobile + desktop browsers) receive the push.
     """
     data_payload = dict(data or {})
     resolved_type = _resolve_notification_type(notification_type, data_payload)
@@ -608,7 +728,7 @@ def send_fcm_notification(
         )
         return None
 
-    if user_id:
+    if user_id and save_history:
         try:
             from auth_user.models import NotificationHistory
             NotificationHistory.objects.create(
@@ -623,9 +743,36 @@ def send_fcm_notification(
         except Exception as e:
             logger.error("FCM: Failed to save notification history: %s", e)
 
-    # Guard: skip FCM push if token is absent or whitespace-only
-    if not token or not str(token).strip():
-        logger.debug("FCM: Skipping push — no device token for user %s", user_id)
+    # Collect target tokens: explicit token (mobile/manual) + active web browser tokens
+    tokens_to_send = []
+    seen_tokens = set()
+
+    clean_token = str(token).strip() if token else ""
+    if clean_token:
+        tokens_to_send.append(clean_token)
+        seen_tokens.add(clean_token)
+
+    web_token_set = set()
+    if user_id and include_web_tokens:
+        try:
+            from auth_user.models import WebFCMToken
+            web_tokens = list(
+                WebFCMToken.objects.filter(user_id=user_id, is_active=True)
+                .values_list("token", flat=True)
+            )
+            for wt in web_tokens:
+                clean_wt = str(wt).strip() if wt else ""
+                if clean_wt:
+                    web_token_set.add(clean_wt)
+                    if clean_wt not in seen_tokens:
+                        tokens_to_send.append(clean_wt)
+                        seen_tokens.add(clean_wt)
+        except Exception as e:
+            logger.error("FCM: Failed to load WebFCMToken records for user %s: %s", user_id, e)
+
+    # Guard: skip FCM push if no mobile or web tokens are registered
+    if not tokens_to_send:
+        logger.debug("FCM: Skipping push — no mobile or web device token for user %s", user_id)
         return
 
     access_token = _get_access_token()
@@ -638,56 +785,57 @@ def send_fcm_notification(
         return
 
     url = f"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send"
+    stringified_data = {str(k): str(v) for k, v in data_payload.items()}
+    webpush_config = _build_webpush_config(
+        title=title,
+        body=body,
+        resolved_route=resolved_route,
+    )
 
-    payload = {
-        "message": {
-            "token": token,
-            "notification": {
-                "title": title,
-                "body": body,
-            },
-            "data": {str(k): str(v) for k, v in data_payload.items()},
-            "android": {
-                "priority": "HIGH",
-                "notification": {
-                    "sound": "default",
-                    "channel_id": "insight_default"
-                }
-            },
-            "apns": {
-                "payload": {
-                    "aps": {
-                        "sound": "default",
-                        "content-available": 1
-                    }
-                }
-            },
-        }
-    }
+    results = []
+    succeeded_web_tokens = []
+    stale_web_tokens = []
 
-    try:
-        response = requests.post(
-            url,
-            json=payload,
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "Content-Type": "application/json",
-            },
-            timeout=5,
+    for target_token in tokens_to_send:
+        res = _send_single_fcm_message(
+            url=url,
+            access_token=access_token,
+            token=target_token,
+            title=title,
+            body=body,
+            stringified_data=stringified_data,
+            webpush_config=webpush_config,
         )
-        if response.status_code == 200:
-            logger.info("FCM: Notification sent to token %s...", token[:20])
-        else:
-            logger.warning("FCM: Send failed (%s): %s", response.status_code, response.text[:200])
-            
+        results.append(res)
+
+        if target_token in web_token_set:
+            if res.get("status_code") == 200:
+                succeeded_web_tokens.append(target_token)
+            elif _is_unregistered_fcm_error(res.get("status_code"), res.get("response")):
+                stale_web_tokens.append(target_token)
+
+    if succeeded_web_tokens or stale_web_tokens:
         try:
-            return {"status_code": response.status_code, "response": response.json()}
-        except Exception:
-            return {"status_code": response.status_code, "response": response.text}
-            
-    except requests.RequestException as exc:
-        logger.error("FCM: Request error: %s", exc)
-        return {"error": str(exc)}
+            from django.utils import timezone
+            from auth_user.models import WebFCMToken
+            if succeeded_web_tokens:
+                WebFCMToken.objects.filter(token__in=succeeded_web_tokens).update(last_used_at=timezone.now())
+            if stale_web_tokens:
+                WebFCMToken.objects.filter(token__in=stale_web_tokens, is_active=True).update(is_active=False)
+                logger.info("FCM: Deactivated %d unregistered web token(s).", len(stale_web_tokens))
+        except Exception as e:
+            logger.error("FCM: Failed to update WebFCMToken delivery status: %s", e)
+
+    if len(results) == 1:
+        return results[0]
+
+    any_success = any(r.get("status_code") == 200 for r in results)
+    return {
+        "status_code": 200 if any_success else results[0].get("status_code"),
+        "total_tokens": len(results),
+        "sent_count": sum(1 for r in results if r.get("status_code") == 200),
+        "results": results,
+    }
 
 
 def notify_new_message(*, room_id: str, message_id: str, sender_name: str, content: str, participant_ids: list, target_user_ids: list = None, sender_id: str = None):
@@ -701,6 +849,7 @@ def notify_new_message(*, room_id: str, message_id: str, sender_name: str, conte
     def _send():
         from django.contrib.auth import get_user_model
         User = get_user_model()
+        has_push_token_q = ~Q(fcm_token='') | Q(web_fcm_tokens__is_active=True)
 
         if target_user_ids and len([tid for tid in target_user_ids if tid]) > 0:
             # Targeted message: only notify the specific targets (exclude sender)
@@ -708,7 +857,12 @@ def notify_new_message(*, room_id: str, message_id: str, sender_name: str, conte
             q = Q(id__in=target_ids)
             if sender_id:
                 q &= ~Q(id=sender_id)
-            recipients = User.objects.filter(q).exclude(fcm_token='').values('id', 'name', 'fcm_token', 'role')
+            recipients = (
+                User.objects.filter(q)
+                .filter(has_push_token_q)
+                .distinct()
+                .values('id', 'name', 'fcm_token', 'role')
+            )
         else:
             # Normal group message: notify all participants except sender AND faculty.
             # Faculty are in the room but only receive notifications when explicitly tagged (@mentioned).
@@ -716,7 +870,11 @@ def notify_new_message(*, room_id: str, message_id: str, sender_name: str, conte
             if sender_id:
                 qs = qs.exclude(id=sender_id)
             qs = qs.exclude(role='faculty')  # Faculty ignore untagged group messages
-            recipients = qs.exclude(fcm_token='').values('id', 'name', 'fcm_token', 'role')
+            recipients = (
+                qs.filter(has_push_token_q)
+                .distinct()
+                .values('id', 'name', 'fcm_token', 'role')
+            )
 
         # Truncate long message previews
         preview = content[:100] + '...' if len(content) > 100 else content

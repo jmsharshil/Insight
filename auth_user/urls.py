@@ -1,6 +1,6 @@
 from django.urls import path
 from rest_framework_simplejwt.views import TokenRefreshView
-from .views import (RegisterAPIView,VerifyOTPAPIView,LoginAPIView,ForgotPasswordAPIView,ResetPasswordAPIView,ParentStudentProfileAPIView,UpdateUserAPIView,DeleteUserAPIView,UserListAPIView,UserProfileAPIView,PasswordSetAPIView,AddUserAPIView,OrganizationCreateAPIView,OrganizationDetailAPIView,ChangePasswordAPIView,RegisterFCMTokenView,ToggleUserStatusAPIView,TestNotificationAPIView,NotificationHistoryAPIView,LoginVerifyOTPAPIView,ResendLoginOTPAPIView,PopupNotificationAPIView
+from .views import (RegisterAPIView,VerifyOTPAPIView,LoginAPIView,ForgotPasswordAPIView,ResetPasswordAPIView,ParentStudentProfileAPIView,UpdateUserAPIView,DeleteUserAPIView,UserListAPIView,UserProfileAPIView,PasswordSetAPIView,AddUserAPIView,OrganizationCreateAPIView,OrganizationDetailAPIView,ChangePasswordAPIView,RegisterFCMTokenView,RegisterWebFCMTokenView,UnregisterWebFCMTokenView,ToggleUserStatusAPIView,TestNotificationAPIView,NotificationHistoryAPIView,LoginVerifyOTPAPIView,ResendLoginOTPAPIView,PopupNotificationAPIView
 )
 
 urlpatterns = [
@@ -24,6 +24,8 @@ urlpatterns = [
     path('organizations/create/', OrganizationCreateAPIView.as_view(), name='create-organization'),
     path('organization/', OrganizationDetailAPIView.as_view(), name='organization-detail'),
     path('fcm-token/', RegisterFCMTokenView.as_view(), name='fcm-token'),
+    path('fcm-token/web/', RegisterWebFCMTokenView.as_view(), name='fcm-token-web'),
+    path('fcm-token/web/unregister/', UnregisterWebFCMTokenView.as_view(), name='fcm-token-web-unregister'),
     path('test-notification/', TestNotificationAPIView.as_view(), name='test-notification'),
     path('notifications/', NotificationHistoryAPIView.as_view(), name='notification-history'),
     path('notifications/popup/', PopupNotificationAPIView.as_view(), name='notifications-popup'),

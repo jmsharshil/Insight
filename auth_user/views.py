@@ -13,7 +13,7 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.filters import SearchFilter, OrderingFilter
 from django_filters.rest_framework import DjangoFilterBackend
 from core.utils import apply_filters, get_role_filter_q
-from .models import User, Organization, EmailOTP, PasswordSetToken
+from .models import User, Organization, EmailOTP, PasswordSetToken, WebFCMToken
 from .serializers import (
     AddUserSerializer,
     RegisterSerializer,
@@ -896,6 +896,145 @@ class RegisterFCMTokenView(APIView):
         request.user.save(update_fields=["fcm_token"])
         return Response({"detail": "FCM token cleared."}, status=status.HTTP_200_OK)
 
+
+def _extract_web_fcm_token(request) -> str:
+    """Read browser FCM token from JSON body or query params (`token` or `fcm_token`)."""
+    raw = (
+        request.data.get("token")
+        or request.data.get("fcm_token")
+        or request.query_params.get("token")
+        or request.query_params.get("fcm_token")
+        or ""
+    )
+    return str(raw).strip()
+
+
+def _unregister_web_fcm_tokens_for_request(request):
+    """Shared handler for DELETE /api/auth/fcm-token/web/ and POST /api/auth/fcm-token/web/unregister/."""
+    token = _extract_web_fcm_token(request)
+    raw_all = request.data.get("all")
+    if raw_all is None:
+        raw_all = request.query_params.get("all")
+    remove_all = str(raw_all).strip().lower() in ("true", "1", "yes") if raw_all is not None else False
+
+    if remove_all:
+        deleted_count, _ = WebFCMToken.objects.filter(user=request.user).delete()
+        return Response({
+            "success": True,
+            "detail": "All web FCM tokens unregistered successfully.",
+            "removed_count": deleted_count,
+        }, status=status.HTTP_200_OK)
+
+    if not token:
+        return Response(
+            {"success": False, "detail": "'token' (or 'fcm_token') is required, or pass all=true."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    deleted_count, _ = WebFCMToken.objects.filter(user=request.user, token=token).delete()
+    return Response({
+        "success": True,
+        "detail": "Web FCM token unregistered successfully.",
+        "removed_count": deleted_count,
+    }, status=status.HTTP_200_OK)
+
+
+class RegisterWebFCMTokenView(APIView):
+    """
+    GET    /api/auth/fcm-token/web/  — List active browser FCM tokens for the current user
+    POST   /api/auth/fcm-token/web/  — Register or refresh a browser FCM web push token
+    DELETE /api/auth/fcm-token/web/  — Unregister a browser FCM token (body or ?token=..., or all=true)
+
+    Kept separate from /api/auth/fcm-token/ (mobile) so desktop browsers never overwrite
+    a user's mobile FCM token and multiple browsers can be registered simultaneously.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        tokens = WebFCMToken.objects.filter(user=request.user, is_active=True)
+        data = [
+            {
+                "id": str(obj.id),
+                "token": obj.token,
+                "browser": obj.browser,
+                "device_name": obj.device_name,
+                "is_active": obj.is_active,
+                "created_at": obj.created_at,
+                "updated_at": obj.updated_at,
+                "last_used_at": obj.last_used_at,
+            }
+            for obj in tokens
+        ]
+        return Response({
+            "success": True,
+            "count": len(data),
+            "is_registered": len(data) > 0,
+            "data": data,
+        }, status=status.HTTP_200_OK)
+
+    def post(self, request):
+        token = _extract_web_fcm_token(request)
+        if not token:
+            return Response(
+                {"success": False, "detail": "'token' (or 'fcm_token') is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if len(token) > 512:
+            return Response(
+                {"success": False, "detail": "FCM token exceeds maximum allowed length (512 characters)."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        browser = str(request.data.get("browser") or "").strip()[:100]
+        device_name = str(request.data.get("device_name") or "").strip()[:255]
+        user_agent = str(
+            request.data.get("user_agent") or request.META.get("HTTP_USER_AGENT", "")
+        ).strip()
+
+        # Reassigning the unique token to request.user prevents cross-user push leaks
+        # when multiple staff/students sign into the portal on a shared desktop browser.
+        obj, created = WebFCMToken.objects.update_or_create(
+            token=token,
+            defaults={
+                "user": request.user,
+                "browser": browser,
+                "device_name": device_name,
+                "user_agent": user_agent,
+                "is_active": True,
+            },
+        )
+
+        return Response({
+            "success": True,
+            "detail": "Web FCM token registered successfully.",
+            "created": created,
+            "data": {
+                "id": str(obj.id),
+                "token": obj.token,
+                "browser": obj.browser,
+                "device_name": obj.device_name,
+                "is_active": obj.is_active,
+                "updated_at": obj.updated_at,
+            },
+        }, status=status.HTTP_200_OK)
+
+    def delete(self, request):
+        return _unregister_web_fcm_tokens_for_request(request)
+
+
+class UnregisterWebFCMTokenView(APIView):
+    """
+    POST /api/auth/fcm-token/web/unregister/
+
+    Convenience POST endpoint for unregistering a browser FCM token (useful on logout
+    when proxies or HTTP clients strip bodies on DELETE requests).
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        return _unregister_web_fcm_tokens_for_request(request)
+
 class ToggleUserStatusAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -954,6 +1093,7 @@ class TestNotificationAPIView(APIView):
 
         if manual_token:
             actual_token = manual_token
+            include_web_tokens = False
             if user_id:
                 try:
                     target_user = User.objects.get(id=user_id)
@@ -962,6 +1102,7 @@ class TestNotificationAPIView(APIView):
                 except User.DoesNotExist:
                     pass
         else:
+            include_web_tokens = True
             if user_id:
                 target_user = get_object_or_404(User, id=user_id)
             else:
@@ -972,17 +1113,18 @@ class TestNotificationAPIView(APIView):
             target_email = target_user.email
             target_user_id = target_user.id
 
-            actual_token = getattr(target_user, 'fcm_token', '')
-            if not actual_token or not actual_token.strip():
+            actual_token = (getattr(target_user, 'fcm_token', '') or '').strip()
+            has_web_tokens = WebFCMToken.objects.filter(user=target_user, is_active=True).exists()
+            if not actual_token and not has_web_tokens:
                 return Response(
-                    {"success": False, "message": f"User {target_email} does not have an FCM token registered."},
+                    {"success": False, "message": f"User {target_email} does not have an FCM token (mobile or web) registered."},
                     status=status.HTTP_400_BAD_REQUEST
                 )
 
         print(f"\n[{'='*50}]")
         print(f"DEBUG: Triggering Test Notification")
         print(f"DEBUG: Target Email: {target_email}")
-        print(f"DEBUG: Using Token: {actual_token[:40]}... (length: {len(actual_token)})")
+        print(f"DEBUG: Using Mobile/Manual Token: {actual_token[:40]}... (length: {len(actual_token)})")
         
         # Import the helper we already have
         from chat.notifications import send_fcm_notification
@@ -992,7 +1134,8 @@ class TestNotificationAPIView(APIView):
             title=title,
             body=body,
             data={"type": "test_notification"},
-            user_id=target_user_id
+            user_id=target_user_id,
+            include_web_tokens=include_web_tokens,
         )
 
         print(f"DEBUG: Final FCM Response: {fcm_response}")
