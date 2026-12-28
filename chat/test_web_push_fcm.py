@@ -366,3 +366,55 @@ class WebPushFCMTests(TestCase):
         self.assertEqual(mock_post.call_count, 1)
         self.assertEqual(mock_post.call_args.kwargs["json"]["message"]["token"], "student_web_test_tok")
         self.assertEqual(NotificationHistory.objects.filter(user=self.web_only_student).count(), 1)
+
+    # ── 4. Unified Logout API (/api/auth/logout/) ────────────────────────────
+
+    def test_logout_api_removes_specific_web_token_and_preserves_other_browsers_and_mobile(self):
+        self.client.force_authenticate(user=self.counsellor)
+        WebFCMToken.objects.create(user=self.counsellor, token="chrome_tok", browser="Chrome")
+        WebFCMToken.objects.create(user=self.counsellor, token="edge_tok", browser="Edge")
+
+        resp = self.client.post("/api/auth/logout/", {"token": "chrome_tok"}, format="json")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertTrue(resp.data["success"])
+        self.assertEqual(resp.data["web_tokens_removed"], 1)
+        self.assertFalse(resp.data["mobile_token_cleared"])
+
+        # Chrome removed, Edge + mobile untouched
+        self.assertFalse(WebFCMToken.objects.filter(user=self.counsellor, token="chrome_tok").exists())
+        self.assertTrue(WebFCMToken.objects.filter(user=self.counsellor, token="edge_tok").exists())
+        self.counsellor.refresh_from_db()
+        self.assertEqual(self.counsellor.fcm_token, "mobile_counsellor_token")
+
+    def test_logout_api_empty_body_matches_user_agent_and_preserves_mobile(self):
+        self.client.force_authenticate(user=self.counsellor)
+        WebFCMToken.objects.create(user=self.counsellor, token="chrome_tok", user_agent="ChromeUA/1.0")
+        WebFCMToken.objects.create(user=self.counsellor, token="edge_tok", user_agent="EdgeUA/1.0")
+
+        resp = self.client.post(
+            "/api/auth/logout/",
+            {},
+            format="json",
+            HTTP_USER_AGENT="ChromeUA/1.0",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data["web_tokens_removed"], 1)
+        self.assertFalse(resp.data["mobile_token_cleared"])
+
+        self.assertFalse(WebFCMToken.objects.filter(user=self.counsellor, token="chrome_tok").exists())
+        self.assertTrue(WebFCMToken.objects.filter(user=self.counsellor, token="edge_tok").exists())
+        self.counsellor.refresh_from_db()
+        self.assertEqual(self.counsellor.fcm_token, "mobile_counsellor_token")
+
+    def test_logout_api_mobile_clears_mobile_token_without_touching_web(self):
+        self.client.force_authenticate(user=self.counsellor)
+        WebFCMToken.objects.create(user=self.counsellor, token="chrome_tok", browser="Chrome")
+
+        resp = self.client.post("/api/auth/logout/", {"platform": "mobile"}, format="json")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data["web_tokens_removed"], 0)
+        self.assertTrue(resp.data["mobile_token_cleared"])
+
+        self.counsellor.refresh_from_db()
+        self.assertEqual(self.counsellor.fcm_token, "")
+        self.assertTrue(WebFCMToken.objects.filter(user=self.counsellor, token="chrome_tok").exists())

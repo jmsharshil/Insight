@@ -1035,6 +1035,106 @@ class UnregisterWebFCMTokenView(APIView):
     def post(self, request):
         return _unregister_web_fcm_tokens_for_request(request)
 
+
+class LogoutAPIView(APIView):
+    """
+    POST /api/auth/logout/
+
+    Unified logout endpoint for both Web (desktop/laptop browsers) and Mobile apps.
+    Stops push notifications for the logged-out device without affecting other devices.
+
+    Optional JSON body:
+      - Web logout (recommended):
+          { "token": "<browser_fcm_token>" }   (or "web_fcm_token")
+        Removes ONLY that browser's WebFCMToken. Mobile `User.fcm_token` and other
+        browsers remain untouched.
+      - Web logout without token (empty body `{}`):
+        Removes WebFCMToken records matching this browser's User-Agent (or all of the
+        user's web tokens if no User-Agent match exists). Never clears mobile `User.fcm_token`.
+      - Clear all browsers:
+          { "all_web": true }
+      - Mobile logout:
+          { "platform": "mobile" }  or  { "clear_mobile": true }  or  { "fcm_token": "<mobile_token>" }
+        Clears `User.fcm_token` without touching desktop `WebFCMToken` records.
+      - Optional JWT refresh token:
+          { "refresh": "<refresh_token>" }
+        Blacklisted if SimpleJWT token_blacklist is enabled.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        user = request.user
+        platform = str(request.data.get("platform") or "").strip().lower()
+        web_token = str(
+            request.data.get("web_fcm_token")
+            or request.data.get("token")
+            or ""
+        ).strip()
+        fcm_token = str(request.data.get("fcm_token") or "").strip()
+
+        raw_all_web = request.data.get("all_web")
+        all_web = str(raw_all_web).strip().lower() in ("true", "1", "yes") if raw_all_web is not None else False
+        explicit_no_all_web = raw_all_web is not None and not all_web
+
+        raw_clear_mobile = request.data.get("clear_mobile")
+        clear_mobile = str(raw_clear_mobile).strip().lower() in ("true", "1", "yes") if raw_clear_mobile is not None else False
+
+        web_tokens_removed = 0
+        mobile_token_cleared = False
+
+        # 1. Handle explicit mobile logout
+        if platform == "mobile" or clear_mobile:
+            current_mobile = (getattr(user, "fcm_token", "") or "").strip()
+            if current_mobile and (not fcm_token or current_mobile == fcm_token):
+                user.fcm_token = ""
+                user.save(update_fields=["fcm_token"])
+                mobile_token_cleared = True
+        elif fcm_token:
+            # Auto-detect whether `fcm_token` belongs to WebFCMToken or mobile User.fcm_token
+            deleted_web, _ = WebFCMToken.objects.filter(user=user, token=fcm_token).delete()
+            if deleted_web:
+                web_tokens_removed += deleted_web
+            elif (getattr(user, "fcm_token", "") or "").strip() == fcm_token:
+                user.fcm_token = ""
+                user.save(update_fields=["fcm_token"])
+                mobile_token_cleared = True
+
+        # 2. Handle web browser token cleanup
+        if all_web:
+            deleted_web, _ = WebFCMToken.objects.filter(user=user).delete()
+            web_tokens_removed += deleted_web
+        elif web_token:
+            deleted_web, _ = WebFCMToken.objects.filter(user=user, token=web_token).delete()
+            web_tokens_removed += deleted_web
+        elif platform != "mobile" and not clear_mobile and not fcm_token and not explicit_no_all_web:
+            # Fallback when web client calls POST /api/auth/logout/ with an empty body `{}`:
+            # prefer removing tokens matching this browser's User-Agent; if none match, clear
+            # all web tokens for this user so logged-out browsers stop receiving notifications.
+            ua = str(request.META.get("HTTP_USER_AGENT", "") or "").strip()
+            if ua:
+                deleted_web, _ = WebFCMToken.objects.filter(user=user, user_agent=ua).delete()
+                web_tokens_removed += deleted_web
+            if web_tokens_removed == 0:
+                deleted_web, _ = WebFCMToken.objects.filter(user=user).delete()
+                web_tokens_removed += deleted_web
+
+        # 3. Best-effort refresh token blacklist (only active if token_blacklist app is installed)
+        refresh_token = str(request.data.get("refresh") or "").strip()
+        if refresh_token:
+            try:
+                token_obj = RefreshToken(refresh_token)
+                if hasattr(token_obj, "blacklist"):
+                    token_obj.blacklist()
+            except Exception:
+                pass
+
+        return Response({
+            "success": True,
+            "message": "Logged out successfully.",
+            "web_tokens_removed": web_tokens_removed,
+            "mobile_token_cleared": mobile_token_cleared,
+        }, status=status.HTTP_200_OK)
+
 class ToggleUserStatusAPIView(APIView):
     permission_classes = [IsAuthenticated]
 

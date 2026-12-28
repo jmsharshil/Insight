@@ -11,7 +11,7 @@ from django.utils import timezone
 logger = logging.getLogger(__name__)
 
 
-def schedule_payment_link_expiry_check(link_id: str, expire_by: int, admission_id=None, student_fee_id=None):
+def schedule_payment_link_expiry_check(link_id: str, expire_by: int, admission_id=None, student_fee_id=None, account_key=None):
     """
     Schedule a one-shot TaskScheduler job to fire ~15 seconds after a Razorpay link's
     `expire_by` timestamp so expired links are detected and WhatsApp alerts are sent
@@ -23,13 +23,16 @@ def schedule_payment_link_expiry_check(link_id: str, expire_by: int, admission_i
         from scheduler.services import TaskScheduler
         now_ts = int(timezone.now().timestamp())
         delay = max(15, int(expire_by) - now_ts + 15)
+        task_kwargs = {
+            'link_id': str(link_id),
+            'admission_id': admission_id,
+            'student_fee_id': str(student_fee_id) if student_fee_id else None,
+        }
+        if account_key:
+            task_kwargs['account_key'] = str(account_key).strip().lower()
         return TaskScheduler.schedule(
             task_type='check_payment_link_expiry',
-            task_kwargs={
-                'link_id': str(link_id),
-                'admission_id': admission_id,
-                'student_fee_id': str(student_fee_id) if student_fee_id else None,
-            },
+            task_kwargs=task_kwargs,
             delay_seconds=delay,
             is_recurring=False,
             max_retries=3,
@@ -39,7 +42,7 @@ def schedule_payment_link_expiry_check(link_id: str, expire_by: int, admission_i
         return None
 
 
-def check_payment_link_expiry(link_id: str, admission_id=None, student_fee_id=None):
+def check_payment_link_expiry(link_id: str, admission_id=None, student_fee_id=None, account_key=None):
     """
     One-shot TaskScheduler handler fired right after a Razorpay payment link's `expire_by`.
     Checks live status on Razorpay and either syncs payment (if paid) or processes expiry
@@ -59,13 +62,15 @@ def check_payment_link_expiry(link_id: str, admission_id=None, student_fee_id=No
     live_status = None
     live_data = {}
     if is_razorpay_enabled():
-        res = fetch_payment_link(link_id)
+        res = fetch_payment_link(link_id, account_key=account_key) if account_key else fetch_payment_link(link_id)
         if res.get('success'):
             live_data = res.get('data') or {}
             live_status = str(live_data.get('status') or '').lower()
 
     if live_status in ('paid', 'partially_paid'):
         fallback_ref = f"SF_{student_fee_id}" if student_fee_id else (f"ADM_{admission_id}" if admission_id else '')
+        if account_key:
+            return sync_payment_link_status(link_id, reference_id_fallback=fallback_ref, account_key=account_key)
         return sync_payment_link_status(link_id, reference_id_fallback=fallback_ref)
 
     if live_status == 'created':
@@ -193,16 +198,24 @@ def process_24h_fee_escalation_and_expired_links():
                     continue
 
                 # Expiry timestamp has passed — check live Razorpay status if enabled
+                entry_account_key = entry.get('razorpay_account_key') or None
                 live_status = None
                 live_data = {}
                 if is_razorpay_enabled():
-                    res = fetch_payment_link(link_id)
+                    res = (
+                        fetch_payment_link(link_id, account_key=entry_account_key)
+                        if entry_account_key
+                        else fetch_payment_link(link_id)
+                    )
                     if res.get('success'):
                         live_data = res.get('data') or {}
                         live_status = str(live_data.get('status') or '').lower()
 
                 if live_status in ('paid', 'partially_paid'):
-                    sync_payment_link_status(link_id, reference_id_fallback=f"ADM_{admission.id}")
+                    if entry_account_key:
+                        sync_payment_link_status(link_id, reference_id_fallback=f"ADM_{admission.id}", account_key=entry_account_key)
+                    else:
+                        sync_payment_link_status(link_id, reference_id_fallback=f"ADM_{admission.id}")
                     continue
 
                 if live_status == 'created':

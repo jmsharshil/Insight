@@ -989,6 +989,7 @@ class BankAccountListSerializer(serializers.ModelSerializer):
         model = BankAccount
         fields = ['id', 'name', 'bank_name', 'account_number',
                   'ifsc_code', 'branch_name', 'm_id', 'razorpay_account_id',
+                  'razorpay_account_key',
                   'is_active', 'has_limit', 'max_payment_amount',
                   'credited_amount', 'total_credited_amount', 'remaining_capacity',
                   'is_limit_reached', 'is_available_for_credit', 'last_reset_at']
@@ -999,6 +1000,7 @@ class BankAccountCreateUpdateSerializer(serializers.ModelSerializer):
         model = BankAccount
         fields = ['name', 'bank_name', 'account_number',
                   'ifsc_code', 'branch_name', 'm_id', 'razorpay_account_id',
+                  'razorpay_account_key',
                   'is_active', 'has_limit', 'max_payment_amount']
 
     def validate(self, data):

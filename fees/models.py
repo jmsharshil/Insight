@@ -716,6 +716,12 @@ class BankAccount(models.Model):
     branch_name = models.CharField(max_length=200, blank=True)
     m_id      = models.CharField(max_length=100, blank=True, null=True, help_text="UPI ID for generating UPI payment links")
     razorpay_account_id = models.CharField(max_length=100, blank=True, null=True, help_text="Razorpay Linked Account ID (e.g. acc_...) for Route transfers")
+    razorpay_account_key = models.CharField(
+        max_length=50,
+        blank=True,
+        null=True,
+        help_text="Razorpay account alias in .env/settings (e.g. 'acc1', 'acc2', 'acc3', 'acc4') for direct multi-account links",
+    )
     is_active   = models.BooleanField(default=True)
     has_limit   = models.BooleanField(
         default=False,
@@ -839,8 +845,12 @@ class BankAccount(models.Model):
             payment_date__lt=end_date.date(),
             status__in=FINAL_APPROVED_PAYMENT_STATUSES,
         ).exclude(
-            deposit_bank_account=self,
+            deposit_bank_account__isnull=False,
             status='credited',
+        ).exclude(
+            deposit_bank_account__isnull=False,
+            payment_mode='online',
+            status='verified',
         )
         if self.last_reset_at:
             non_cheque_qs = non_cheque_qs.filter(created_at__gte=self.last_reset_at)

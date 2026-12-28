@@ -452,10 +452,60 @@ AZURE_OPENAI_KEY = os.environ.get("AZURE_OPENAI_KEY")
 AZURE_OPENAI_DEPLOYMENT = os.environ.get("AZURE_OPENAI_DEPLOYMENT", "gpt-4o")
 AZURE_OPENAI_API_VERSION = os.environ.get("AZURE_OPENAI_API_VERSION", "2024-05-01-preview")
 
-# Razorpay Configuration
-RAZORPAY_KEY_ID = os.environ.get("RAZORPAY_KEY_ID", "")
-RAZORPAY_KEY_SECRET = os.environ.get("RAZORPAY_KEY_SECRET", "")
-RAZORPAY_WEBHOOK_SECRET = os.environ.get("RAZORPAY_WEBHOOK_SECRET", "1234")
+# Razorpay Configuration (Primary / Default + Multi-Account)
+RAZORPAY_KEY_ID = os.environ.get("RAZORPAY_KEY_ID", "").strip()
+RAZORPAY_KEY_SECRET = os.environ.get("RAZORPAY_KEY_SECRET", "").strip()
+RAZORPAY_WEBHOOK_SECRET = os.environ.get("RAZORPAY_WEBHOOK_SECRET", "1234").strip()
+RAZORPAY_WEBHOOK_SECRETS = [
+    s.strip()
+    for s in os.environ.get("RAZORPAY_WEBHOOK_SECRETS", "").split(",")
+    if s.strip()
+]
+
+
+def _load_razorpay_accounts():
+    """
+    Auto-discover multi-account Razorpay credentials from environment variables.
+    Define pairs in .env using any alias, e.g.:
+        RAZORPAY_ACC1_KEY_ID=rzp_live_...
+        RAZORPAY_ACC1_KEY_SECRET=...
+        RAZORPAY_ACC2_KEY_ID=rzp_live_...
+        RAZORPAY_ACC2_KEY_SECRET=...
+        RAZORPAY_ACC3_KEY_ID=rzp_live_...
+        RAZORPAY_ACC3_KEY_SECRET=...
+        RAZORPAY_ACC4_KEY_ID=rzp_live_...
+        RAZORPAY_ACC4_KEY_SECRET=...
+    Optional per-account webhook secret:
+        RAZORPAY_ACC1_WEBHOOK_SECRET=...
+    (All 4 accounts can share the single RAZORPAY_WEBHOOK_SECRET.)
+    """
+    accounts = {}
+    for env_key, raw_key_id in os.environ.items():
+        if (
+            env_key.startswith("RAZORPAY_")
+            and env_key.endswith("_KEY_ID")
+            and env_key != "RAZORPAY_KEY_ID"
+        ):
+            alias = env_key[len("RAZORPAY_"):-len("_KEY_ID")].strip().lower()
+            key_id = (raw_key_id or "").strip()
+            key_secret = os.environ.get(f"RAZORPAY_{alias.upper()}_KEY_SECRET", "").strip()
+            webhook_secret = os.environ.get(f"RAZORPAY_{alias.upper()}_WEBHOOK_SECRET", "").strip()
+            if alias and key_id and key_secret:
+                accounts[alias] = {
+                    "key_id": key_id,
+                    "key_secret": key_secret,
+                    "webhook_secret": webhook_secret,
+                }
+    if RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET:
+        accounts.setdefault("default", {
+            "key_id": RAZORPAY_KEY_ID,
+            "key_secret": RAZORPAY_KEY_SECRET,
+            "webhook_secret": RAZORPAY_WEBHOOK_SECRET,
+        })
+    return accounts
+
+
+RAZORPAY_ACCOUNTS = _load_razorpay_accounts()
 
 # SchoFee B2B API Configuration (v4.0)
 SCHOFEE_BASE_URL = os.environ.get("SCHOFEE_BASE_URL", "https://api-staging.schofee.com").rstrip("/")
