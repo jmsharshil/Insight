@@ -284,7 +284,16 @@ def _cancel_admission_payment_link(admission):
         raise RuntimeError('Cannot replace the existing Razorpay link because its link ID is missing.')
 
     from fees.razorpay_service import cancel_payment_link
-    result = cancel_payment_link(link_id)
+    account_key = None
+    for entry in reversed(admission.payment_history or []):
+        if isinstance(entry, dict) and entry.get('razorpay_payment_link_id') == link_id:
+            if entry.get('razorpay_account_key'):
+                account_key = str(entry['razorpay_account_key']).strip().lower()
+            break
+    if not account_key and getattr(admission, 'bank_account', None):
+        account_key = (getattr(admission.bank_account, 'razorpay_account_key', None) or '').strip().lower() or None
+
+    result = cancel_payment_link(link_id, account_key=account_key) if account_key else cancel_payment_link(link_id)
     if not result.get('success'):
         raise RuntimeError(
             f"Could not cancel the old Razorpay link {link_id}: "
@@ -430,12 +439,39 @@ def _setup_payment_bank_and_notify(admission):
     )
 
     assigned_bank = getattr(admission, 'bank_account', None)
-    if not assigned_bank:
-        eligible_banks = select_bank_accounts_for_payment(amount_to_pay)
+    needs_bank_reselection = (
+        assigned_bank is None
+        or (
+            is_online_choice
+            and not admission.razorpay_payment_link
+            and (not assigned_bank.is_active or not assigned_bank.is_under_threshold(amount_to_pay))
+        )
+    )
+    if needs_bank_reselection:
+        from fees.razorpay_service import get_configured_razorpay_accounts
+        from fees.utils import select_razorpay_bank_account
+
+        configured_rp_keys = set(get_configured_razorpay_accounts().keys())
+        has_multi_rp_accounts = bool(configured_rp_keys) and any(
+            (b.razorpay_account_key or '').strip().lower() in configured_rp_keys
+            for b in BankAccount.objects.filter(is_active=True).only('id', 'razorpay_account_key')
+        )
+
+        if is_online_choice and has_multi_rp_accounts:
+            picked_bank, _ = select_razorpay_bank_account(amount_to_pay)
+            eligible_banks = [picked_bank] if picked_bank else []
+        else:
+            eligible_banks = select_bank_accounts_for_payment(amount_to_pay)
+            if not eligible_banks:
+                from django.db import transaction as _db_transaction
+                with _db_transaction.atomic():
+                    if BankAccount.reset_all_limited_accounts_if_exhausted():
+                        eligible_banks = select_bank_accounts_for_payment(amount_to_pay)
+            if not eligible_banks:
+                eligible_banks = list(BankAccount.objects.filter(is_active=True, has_limit=False))
+
         if not eligible_banks:
-            eligible_banks = list(BankAccount.objects.filter(is_active=True))
-        if not eligible_banks:
-            logger.warning(f"No active bank accounts for admission {admission.id}")
+            logger.warning(f"No eligible active bank accounts for admission {admission.id}")
             assigned_bank = None
         else:
             assigned_bank = eligible_banks[0]
@@ -507,15 +543,30 @@ def _setup_payment_bank_and_notify(admission):
                 link_expires_at = timezone.now() + _td(minutes=adm_expiry_mins)
                 link_expire_by = int(link_expires_at.timestamp())
 
-                response = create_payment_link(
-                    amount=amount_to_pay,
-                    reference_id=unique_ref,
-                    customer_name=f"{admission.first_name} {admission.surname}".strip(),
-                    customer_email=admission.email,
-                    customer_contact=admission.phone_student,
-                    description=f"Insight Institute Fee Payment ({payment_type_label})",
-                    expire_by=link_expire_by,
+                assigned_account_key = (
+                    (getattr(assigned_bank, 'razorpay_account_key', None) or '').strip().lower() or None
+                    if assigned_bank else None
                 )
+                adm_link_notes = {'admission_id': str(admission.id)}
+                if assigned_bank:
+                    adm_link_notes['bank_account_id'] = str(assigned_bank.id)
+                if assigned_account_key:
+                    adm_link_notes['razorpay_account_key'] = assigned_account_key
+
+                create_link_kwargs = {
+                    'amount': amount_to_pay,
+                    'reference_id': unique_ref,
+                    'customer_name': f"{admission.first_name} {admission.surname}".strip(),
+                    'customer_email': admission.email,
+                    'customer_contact': admission.phone_student,
+                    'description': f"Insight Institute Fee Payment ({payment_type_label})",
+                    'notes': adm_link_notes,
+                    'expire_by': link_expire_by,
+                }
+                if assigned_account_key:
+                    create_link_kwargs['account_key'] = assigned_account_key
+
+                response = create_payment_link(**create_link_kwargs)
                 print("================================================")
                 print(response)
                 print("================================================")
@@ -532,11 +583,14 @@ def _setup_payment_bank_and_notify(admission):
                         admission.save(update_fields=['razorpay_payment_link', 'razorpay_payment_link_id', 'updated_at'])
                         try:
                             from fees.tasks import schedule_payment_link_expiry_check
-                            schedule_payment_link_expiry_check(
-                                link_id=rp_link_id,
-                                expire_by=link_expire_by,
-                                admission_id=admission.id,
-                            )
+                            sched_kwargs = {
+                                'link_id': rp_link_id,
+                                'expire_by': link_expire_by,
+                                'admission_id': admission.id,
+                            }
+                            if assigned_account_key:
+                                sched_kwargs['account_key'] = assigned_account_key
+                            schedule_payment_link_expiry_check(**sched_kwargs)
                         except Exception as sched_err:
                             logger.warning(f"Failed scheduling expiry check for admission {admission.id}: {sched_err}")
                         print(f"Razorpay link generated successfully for admission {admission.id}: {razorpay_link_url}")
@@ -560,6 +614,10 @@ def _setup_payment_bank_and_notify(admission):
                     'razorpay_payment_link_id': rp_link_id,
                     'link_scope': 'admission',
                 }
+                if assigned_bank:
+                    link_entry_updates['bank_account_id'] = str(assigned_bank.id)
+                    if getattr(assigned_bank, 'razorpay_account_key', None):
+                        link_entry_updates['razorpay_account_key'] = assigned_bank.razorpay_account_key.strip().lower()
                 if link_expire_by:
                     link_entry_updates['expire_by'] = link_expire_by
                 if link_expires_at:

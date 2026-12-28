@@ -26,16 +26,239 @@ logger = logging.getLogger(__name__)
 
 # ── Internal helpers ──────────────────────────────────────────────────────────
 
-def _auth() -> HTTPBasicAuth:
-    return HTTPBasicAuth(
-        getattr(settings, 'RAZORPAY_KEY_ID', ''),
-        getattr(settings, 'RAZORPAY_KEY_SECRET', ''),
-    )
+def get_configured_razorpay_accounts() -> dict:
+    """
+    Return normalized dict of configured multi-account Razorpay credentials:
+        { "<alias>": {"key_id": "...", "key_secret": "...", "webhook_secret": "..."} }
+    """
+    raw = getattr(settings, 'RAZORPAY_ACCOUNTS', None) or {}
+    accounts = {}
+    if isinstance(raw, dict):
+        for alias, creds in raw.items():
+            if not isinstance(creds, dict):
+                continue
+            norm_alias = str(alias or '').strip().lower()
+            key_id = str(creds.get('key_id') or '').strip()
+            key_secret = str(creds.get('key_secret') or '').strip()
+            webhook_secret = str(creds.get('webhook_secret') or '').strip()
+            if norm_alias and key_id and key_secret:
+                accounts[norm_alias] = {
+                    'key_id': key_id,
+                    'key_secret': key_secret,
+                    'webhook_secret': webhook_secret,
+                }
+    return accounts
 
 
-def is_razorpay_enabled() -> bool:
+def _resolve_credentials(account_key=None) -> tuple:
+    """
+    Resolve (key_id, key_secret, resolved_account_key) for an optional account alias.
+    Falls back to global RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET, or the first configured
+    entry in RAZORPAY_ACCOUNTS if global keys are empty.
+    """
+    accounts = get_configured_razorpay_accounts()
+    norm_key = str(account_key or '').strip().lower()
+    if norm_key and norm_key in accounts:
+        creds = accounts[norm_key]
+        return creds['key_id'], creds['key_secret'], norm_key
+
+    default_id = str(getattr(settings, 'RAZORPAY_KEY_ID', '') or '').strip()
+    default_secret = str(getattr(settings, 'RAZORPAY_KEY_SECRET', '') or '').strip()
+    if default_id and default_secret:
+        return default_id, default_secret, None
+
+    if accounts:
+        first_alias = next(iter(accounts))
+        creds = accounts[first_alias]
+        return creds['key_id'], creds['key_secret'], first_alias
+
+    return default_id, default_secret, None
+
+
+def _auth(account_key=None) -> HTTPBasicAuth:
+    key_id, key_secret, _ = _resolve_credentials(account_key)
+    return HTTPBasicAuth(key_id, key_secret)
+
+
+def is_razorpay_enabled(account_key=None) -> bool:
     """Return True if Razorpay credentials are configured in settings."""
-    return bool(getattr(settings, 'RAZORPAY_KEY_ID', ''))
+    key_id, key_secret, _ = _resolve_credentials(account_key)
+    return bool(key_id and (key_secret or getattr(settings, 'RAZORPAY_KEY_ID', '')))
+
+
+def _candidate_account_keys(preferred_key=None) -> list:
+    """
+    Build an ordered, deduplicated list of candidate account keys to try when looking up
+    or modifying an existing Razorpay link/payment across multiple accounts.
+    """
+    accounts = get_configured_razorpay_accounts()
+    candidates = []
+    seen_creds = set()
+
+    def _add(key):
+        key_id, key_secret, resolved = _resolve_credentials(key)
+        if not key_id:
+            return
+        cred_sig = (key_id, key_secret)
+        if cred_sig not in seen_creds:
+            seen_creds.add(cred_sig)
+            candidates.append(resolved)
+
+    if preferred_key:
+        _add(preferred_key)
+    _add(None)
+    for alias in accounts.keys():
+        _add(alias)
+    return candidates or [None]
+
+
+def resolve_account_key_for_link(link_id: str):
+    """Best-effort lookup of the Razorpay account alias that created `link_id`."""
+    if not link_id:
+        return None
+    try:
+        from onboarding.models import Admission
+        from .models import BankAccount
+
+        adm = Admission.objects.select_related('bank_account').filter(
+            razorpay_payment_link_id=link_id
+        ).first()
+        if adm:
+            for entry in reversed(adm.payment_history or []):
+                if isinstance(entry, dict) and entry.get('razorpay_payment_link_id') == link_id:
+                    if entry.get('razorpay_account_key'):
+                        return str(entry['razorpay_account_key']).strip().lower()
+                    if entry.get('bank_account_id'):
+                        b = BankAccount.objects.filter(pk=entry['bank_account_id']).only('razorpay_account_key').first()
+                        if b and b.razorpay_account_key:
+                            return b.razorpay_account_key.strip().lower()
+            if adm.bank_account and adm.bank_account.razorpay_account_key:
+                return adm.bank_account.razorpay_account_key.strip().lower()
+
+        # Scan recent admissions with payment_history in case link_id was replaced on admission
+        for cand in Admission.objects.exclude(payment_history=[]).exclude(payment_history__isnull=True).only(
+            'id', 'payment_history', 'bank_account_id'
+        ).iterator():
+            for entry in reversed(cand.payment_history or []):
+                if isinstance(entry, dict) and entry.get('razorpay_payment_link_id') == link_id:
+                    if entry.get('razorpay_account_key'):
+                        return str(entry['razorpay_account_key']).strip().lower()
+                    if entry.get('bank_account_id'):
+                        b = BankAccount.objects.filter(pk=entry['bank_account_id']).only('razorpay_account_key').first()
+                        if b and b.razorpay_account_key:
+                            return b.razorpay_account_key.strip().lower()
+                    return None
+    except Exception as exc:
+        logger.debug(f"[Razorpay] resolve_account_key_for_link({link_id}) fallback error: {exc}")
+    return None
+
+
+def resolve_account_key_for_payment(rp_payment_id: str):
+    """Best-effort lookup of the Razorpay account alias that received `rp_payment_id`."""
+    if not rp_payment_id:
+        return None
+    try:
+        from .models import Payment
+        from onboarding.models import Admission
+
+        pay = Payment.objects.select_related(
+            'deposit_bank_account', 'admission__bank_account'
+        ).filter(transaction_ref=rp_payment_id).first()
+        if pay:
+            if pay.deposit_bank_account and pay.deposit_bank_account.razorpay_account_key:
+                return pay.deposit_bank_account.razorpay_account_key.strip().lower()
+            if pay.admission and pay.admission.bank_account and pay.admission.bank_account.razorpay_account_key:
+                return pay.admission.bank_account.razorpay_account_key.strip().lower()
+
+        adm = Admission.objects.select_related('bank_account').filter(
+            razorpay_payment_id=rp_payment_id
+        ).first()
+        if adm and adm.bank_account and adm.bank_account.razorpay_account_key:
+            return adm.bank_account.razorpay_account_key.strip().lower()
+    except Exception as exc:
+        logger.debug(f"[Razorpay] resolve_account_key_for_payment({rp_payment_id}) fallback error: {exc}")
+    return None
+
+
+def _resolve_bank_account_for_webhook(notes: dict, link_id: str = '', admission=None):
+    """
+    Determine which BankAccount received a Razorpay payment so we can record
+    `Payment.deposit_bank_account` and update `credited_amount` / `remaining_capacity`.
+    """
+    from .models import BankAccount
+
+    notes = notes if isinstance(notes, dict) else {}
+    bank_id = notes.get('bank_account_id')
+    if bank_id:
+        try:
+            bank = BankAccount.objects.filter(pk=bank_id).first()
+            if bank:
+                return bank
+        except Exception:
+            pass
+
+    if admission is not None and link_id:
+        for entry in reversed(getattr(admission, 'payment_history', None) or []):
+            if isinstance(entry, dict) and entry.get('razorpay_payment_link_id') == link_id:
+                entry_bank_id = entry.get('bank_account_id')
+                if entry_bank_id:
+                    try:
+                        bank = BankAccount.objects.filter(pk=entry_bank_id).first()
+                        if bank:
+                            return bank
+                    except Exception:
+                        pass
+                entry_acc_key = entry.get('razorpay_account_key')
+                if entry_acc_key:
+                    bank = BankAccount.objects.filter(
+                        razorpay_account_key__iexact=str(entry_acc_key).strip()
+                    ).first()
+                    if bank:
+                        return bank
+                break
+
+    acc_key = notes.get('razorpay_account_key')
+    if acc_key:
+        bank = BankAccount.objects.filter(
+            razorpay_account_key__iexact=str(acc_key).strip()
+        ).first()
+        if bank:
+            return bank
+
+    if admission is not None and getattr(admission, 'bank_account', None):
+        return admission.bank_account
+
+    return None
+
+
+def _credit_bank_account_for_razorpay_payment(bank_account, amount) -> bool:
+    """
+    Increment `credited_amount` and `total_credited_amount` on `bank_account`
+    (which recalculates `remaining_capacity`), and auto-reset all limited accounts
+    for a new cycle once every active limited account is exhausted.
+
+    Must be called inside a `transaction.atomic()` block.
+    Returns True if a cycle reset occurred, False otherwise.
+    """
+    if not bank_account or amount is None:
+        return False
+    credit_amt = Decimal(str(amount))
+    if credit_amt <= Decimal('0'):
+        return False
+
+    from .models import BankAccount
+
+    bank = BankAccount.objects.select_for_update().get(pk=bank_account.pk)
+    bank.credited_amount = Decimal(str(bank.credited_amount or 0)) + credit_amt
+    bank.total_credited_amount = Decimal(str(bank.total_credited_amount or 0)) + credit_amt
+    bank.save()
+    cycle_reset = BankAccount.reset_all_limited_accounts_if_exhausted()
+    logger.info(
+        f"[Razorpay BankLimit] Credited ₹{credit_amt} to BankAccount {bank.id} "
+        f"({bank.name}, key={bank.razorpay_account_key}). "
+        f"remaining_capacity={bank.remaining_capacity}, cycle_reset={cycle_reset}"
+    )
+    return cycle_reset
 
 
 def _to_paise(amount_inr) -> int:
@@ -56,6 +279,7 @@ def create_payment_link(
     upi_id=None,
     notes=None,
     expire_by=None,
+    account_key=None,
 ) -> dict:
     """
     Create a Razorpay Payment Link.
@@ -69,13 +293,14 @@ def create_payment_link(
         description         – Short description shown on the payment page.
         upi_id              – (Unused in API; UPI deep-link is built separately.)
         notes               – Optional dictionary of metadata key-value pairs (max 15 pairs).
+        account_key         – Optional Razorpay account alias (e.g. 'acc1'..'acc4').
 
     Returns:
-        { "success": True, "data": <razorpay response dict> }
+        { "success": True, "data": <razorpay response dict>, "account_key": <alias|None> }
         or
         { "success": False, "error": "<message>", "detail": <raw response> }
     """
-    if not is_razorpay_enabled():
+    if not is_razorpay_enabled(account_key):
         return {"success": False, "error": "Razorpay is not configured on this server."}
 
     try:
@@ -87,6 +312,13 @@ def create_payment_link(
     ref_str = str(reference_id or '')
     if len(ref_str) > 40:
         ref_str = ref_str[:40]
+
+    _, _, resolved_key = _resolve_credentials(account_key)
+    merged_notes = {}
+    if notes and isinstance(notes, dict):
+        merged_notes.update({str(k): str(v)[:256] for k, v in notes.items() if v is not None and v != ''})
+    if resolved_key and 'razorpay_account_key' not in merged_notes:
+        merged_notes['razorpay_account_key'] = resolved_key
 
     payload = {
         "amount": _to_paise(amount),
@@ -105,8 +337,8 @@ def create_payment_link(
         },
         "reminder_enable": True,
     }
-    if notes and isinstance(notes, dict):
-        payload["notes"] = {str(k): str(v)[:256] for k, v in notes.items()}
+    if merged_notes:
+        payload["notes"] = merged_notes
     if expire_by is not None:
         try:
             expire_ts = int(expire_by.timestamp()) if hasattr(expire_by, 'timestamp') else int(expire_by)
@@ -119,12 +351,12 @@ def create_payment_link(
         resp = http_requests.post(
             "https://api.razorpay.com/v1/payment_links",
             json=payload,
-            auth=_auth(),
+            auth=_auth(account_key),
             timeout=15,
         )
         if resp.status_code in (200, 201):
-            return {"success": True, "data": resp.json()}
-        logger.error(f"Razorpay create_payment_link error [{resp.status_code}]: {resp.text}")
+            return {"success": True, "data": resp.json(), "account_key": resolved_key}
+        logger.error(f"Razorpay create_payment_link error [{resp.status_code}] (account={resolved_key or 'default'}): {resp.text}")
         return {"success": False, "error": "Razorpay rejected the request.", "detail": resp.json()}
     except Exception as exc:
         logger.error(f"Razorpay create_payment_link exception: {exc}")
@@ -151,97 +383,147 @@ def build_upi_link(*, upi_id, amount, payee_name="Insight Institute", note="Fee 
     )
 
 
-def fetch_payment_link(link_id: str) -> dict:
+def fetch_payment_link(link_id: str, account_key=None) -> dict:
     """
     Fetch live status of a Razorpay payment link.
+    Automatically resolves the Razorpay account from DB or checks other configured
+    accounts on 404/400 when `account_key` is omitted.
 
     Returns:
         { "success": True, "data": { id, reference_id, short_url, amount, amount_paid, status, payments } }
     """
-    if not is_razorpay_enabled():
+    if not is_razorpay_enabled(account_key):
         return {"success": False, "error": "Razorpay is not configured."}
-    try:
-        resp = http_requests.get(
-            f"https://api.razorpay.com/v1/payment_links/{link_id}",
-            auth=_auth(),
-            timeout=15,
-        )
-        if resp.status_code == 200:
-            rp = resp.json()
-            return {
-                "success": True,
-                "data": {
-                    "id": rp.get("id"),
-                    "reference_id": rp.get("reference_id"),
-                    "short_url": rp.get("short_url"),
-                    "amount": rp.get("amount", 0) / 100,
-                    "amount_paid": rp.get("amount_paid", 0) / 100,
-                    "status": rp.get("status"),
-                    "expire_by": rp.get("expire_by"),
-                    "notes": rp.get("notes") or {},
-                    "payments": rp.get("payments", []),
-                },
-            }
-        logger.error(f"Razorpay fetch_payment_link [{resp.status_code}]: {resp.text}")
-        return {"success": False, "error": "Payment link not found.", "detail": resp.json()}
-    except Exception as exc:
-        logger.error(f"Razorpay fetch_payment_link exception: {exc}")
-        return {"success": False, "error": str(exc)}
+
+    resolved_hint = account_key or resolve_account_key_for_link(link_id)
+    candidates = [account_key] if account_key else _candidate_account_keys(resolved_hint)
+    last_error = {"success": False, "error": "Payment link not found."}
+
+    for cand_key in candidates:
+        try:
+            resp = http_requests.get(
+                f"https://api.razorpay.com/v1/payment_links/{link_id}",
+                auth=_auth(cand_key),
+                timeout=15,
+            )
+            if resp.status_code == 200:
+                rp = resp.json()
+                return {
+                    "success": True,
+                    "account_key": cand_key,
+                    "data": {
+                        "id": rp.get("id"),
+                        "reference_id": rp.get("reference_id"),
+                        "short_url": rp.get("short_url"),
+                        "amount": rp.get("amount", 0) / 100,
+                        "amount_paid": rp.get("amount_paid", 0) / 100,
+                        "status": rp.get("status"),
+                        "expire_by": rp.get("expire_by"),
+                        "notes": rp.get("notes") or {},
+                        "payments": rp.get("payments", []),
+                    },
+                }
+            try:
+                detail = resp.json()
+            except Exception:
+                detail = resp.text
+            last_error = {"success": False, "error": "Payment link not found.", "detail": detail}
+            if resp.status_code not in (400, 404):
+                logger.error(f"Razorpay fetch_payment_link [{resp.status_code}]: {resp.text}")
+                return last_error
+        except Exception as exc:
+            logger.error(f"Razorpay fetch_payment_link exception: {exc}")
+            return {"success": False, "error": str(exc)}
+
+    logger.error(f"Razorpay fetch_payment_link failed across candidate accounts for {link_id}: {last_error}")
+    return last_error
 
 
-def cancel_payment_link(link_id: str) -> dict:
+def cancel_payment_link(link_id: str, account_key=None) -> dict:
     """
     Cancel / expire a Razorpay payment link so it can no longer be paid.
+    Automatically resolves the Razorpay account from DB or checks other configured
+    accounts on 404/400 when `account_key` is omitted.
 
     Returns:
         { "success": True, "data": <razorpay response> }
     """
-    if not is_razorpay_enabled():
+    if not is_razorpay_enabled(account_key):
         return {"success": False, "error": "Razorpay is not configured."}
-    try:
-        resp = http_requests.post(
-            f"https://api.razorpay.com/v1/payment_links/{link_id}/cancel",
-            auth=_auth(),
-            timeout=15,
-        )
-        if resp.status_code == 200:
-            return {"success": True, "data": resp.json()}
-        logger.error(f"Razorpay cancel_payment_link [{resp.status_code}]: {resp.text}")
-        return {"success": False, "error": "Failed to cancel payment link.", "detail": resp.json()}
-    except Exception as exc:
-        logger.error(f"Razorpay cancel_payment_link exception: {exc}")
-        return {"success": False, "error": str(exc)}
+
+    resolved_hint = account_key or resolve_account_key_for_link(link_id)
+    candidates = [account_key] if account_key else _candidate_account_keys(resolved_hint)
+    last_error = {"success": False, "error": "Failed to cancel payment link."}
+
+    for cand_key in candidates:
+        try:
+            resp = http_requests.post(
+                f"https://api.razorpay.com/v1/payment_links/{link_id}/cancel",
+                auth=_auth(cand_key),
+                timeout=15,
+            )
+            if resp.status_code == 200:
+                return {"success": True, "data": resp.json(), "account_key": cand_key}
+            try:
+                detail = resp.json()
+            except Exception:
+                detail = resp.text
+            last_error = {"success": False, "error": "Failed to cancel payment link.", "detail": detail}
+            if resp.status_code not in (400, 404):
+                logger.error(f"Razorpay cancel_payment_link [{resp.status_code}]: {resp.text}")
+                return last_error
+        except Exception as exc:
+            logger.error(f"Razorpay cancel_payment_link exception: {exc}")
+            return {"success": False, "error": str(exc)}
+
+    logger.error(f"Razorpay cancel_payment_link failed across candidate accounts for {link_id}: {last_error}")
+    return last_error
 
 
 # ── Payments ──────────────────────────────────────────────────────────────────
 
-def fetch_payment(razorpay_payment_id: str) -> dict:
+def fetch_payment(razorpay_payment_id: str, account_key=None) -> dict:
     """
     Fetch full details of a specific Razorpay payment.
 
     Returns:
         { "success": True, "data": <razorpay payment object> }
     """
-    if not is_razorpay_enabled():
+    if not is_razorpay_enabled(account_key):
         return {"success": False, "error": "Razorpay is not configured."}
-    try:
-        resp = http_requests.get(
-            f"https://api.razorpay.com/v1/payments/{razorpay_payment_id}",
-            auth=_auth(),
-            timeout=15,
-        )
-        if resp.status_code == 200:
-            return {"success": True, "data": resp.json()}
-        logger.error(f"Razorpay fetch_payment [{resp.status_code}]: {resp.text}")
-        return {"success": False, "error": "Payment not found.", "detail": resp.json()}
-    except Exception as exc:
-        logger.error(f"Razorpay fetch_payment exception: {exc}")
-        return {"success": False, "error": str(exc)}
+
+    resolved_hint = account_key or resolve_account_key_for_payment(razorpay_payment_id)
+    candidates = [account_key] if account_key else _candidate_account_keys(resolved_hint)
+    last_error = {"success": False, "error": "Payment not found."}
+
+    for cand_key in candidates:
+        try:
+            resp = http_requests.get(
+                f"https://api.razorpay.com/v1/payments/{razorpay_payment_id}",
+                auth=_auth(cand_key),
+                timeout=15,
+            )
+            if resp.status_code == 200:
+                return {"success": True, "data": resp.json(), "account_key": cand_key}
+            try:
+                detail = resp.json()
+            except Exception:
+                detail = resp.text
+            last_error = {"success": False, "error": "Payment not found.", "detail": detail}
+            if resp.status_code not in (400, 404):
+                logger.error(f"Razorpay fetch_payment [{resp.status_code}]: {resp.text}")
+                return last_error
+        except Exception as exc:
+            logger.error(f"Razorpay fetch_payment exception: {exc}")
+            return {"success": False, "error": str(exc)}
+
+    logger.error(f"Razorpay fetch_payment failed across candidate accounts for {razorpay_payment_id}: {last_error}")
+    return last_error
 
 
 # ── Refunds ───────────────────────────────────────────────────────────────────
 
-def create_refund(*, payment_id: str, amount, reason: str = "") -> dict:
+def create_refund(*, payment_id: str, amount, reason: str = "", account_key=None) -> dict:
     """
     Trigger a refund for a Razorpay payment.
 
@@ -249,29 +531,45 @@ def create_refund(*, payment_id: str, amount, reason: str = "") -> dict:
         payment_id  – Razorpay payment ID (e.g. "pay_xxx").
         amount      – Amount to refund in INR.
         reason      – Human-readable reason string (stored in notes).
+        account_key – Optional Razorpay account alias.
 
     Returns:
         { "success": True, "data": <razorpay refund object> }
     """
-    if not is_razorpay_enabled():
+    if not is_razorpay_enabled(account_key):
         return {"success": False, "error": "Razorpay is not configured."}
-    try:
-        resp = http_requests.post(
-            f"https://api.razorpay.com/v1/payments/{payment_id}/refund",
-            json={
-                "amount": _to_paise(amount),
-                "notes": {"reason": reason},
-            },
-            auth=_auth(),
-            timeout=15,
-        )
-        if resp.status_code in (200, 201):
-            return {"success": True, "data": resp.json()}
-        logger.error(f"Razorpay create_refund [{resp.status_code}]: {resp.text}")
-        return {"success": False, "error": "Razorpay refund failed.", "detail": resp.json()}
-    except Exception as exc:
-        logger.error(f"Razorpay create_refund exception: {exc}")
-        return {"success": False, "error": str(exc)}
+
+    resolved_hint = account_key or resolve_account_key_for_payment(payment_id)
+    candidates = [account_key] if account_key else _candidate_account_keys(resolved_hint)
+    last_error = {"success": False, "error": "Razorpay refund failed."}
+
+    for cand_key in candidates:
+        try:
+            resp = http_requests.post(
+                f"https://api.razorpay.com/v1/payments/{payment_id}/refund",
+                json={
+                    "amount": _to_paise(amount),
+                    "notes": {"reason": reason},
+                },
+                auth=_auth(cand_key),
+                timeout=15,
+            )
+            if resp.status_code in (200, 201):
+                return {"success": True, "data": resp.json(), "account_key": cand_key}
+            try:
+                detail = resp.json()
+            except Exception:
+                detail = resp.text
+            last_error = {"success": False, "error": "Razorpay refund failed.", "detail": detail}
+            if resp.status_code not in (400, 404):
+                logger.error(f"Razorpay create_refund [{resp.status_code}]: {resp.text}")
+                return last_error
+        except Exception as exc:
+            logger.error(f"Razorpay create_refund exception: {exc}")
+            return {"success": False, "error": str(exc)}
+
+    logger.error(f"Razorpay create_refund failed across candidate accounts for {payment_id}: {last_error}")
+    return last_error
 
 
 # ── Webhook ───────────────────────────────────────────────────────────────────
@@ -280,22 +578,45 @@ def verify_webhook_signature(body: bytes, signature: str) -> bool:
     """
     Verify a Razorpay webhook signature using HMAC-SHA256.
 
+    Supports:
+      - A single shared secret in RAZORPAY_WEBHOOK_SECRET (recommended when all
+        accounts share one webhook secret), AND/OR
+      - Multiple secrets in RAZORPAY_WEBHOOK_SECRETS or per-account RAZORPAY_ACCOUNTS.
+
     Args:
         body       – Raw request body bytes.
         signature  – Value of the X-Razorpay-Signature header.
 
-    Returns True if the signature matches, False otherwise.
-    If RAZORPAY_WEBHOOK_SECRET is not set, returns True (no verification).
+    Returns True if the signature matches any configured secret, False otherwise.
+    If no webhook secret is configured at all, returns True (no verification).
     """
-    secret = getattr(settings, 'RAZORPAY_WEBHOOK_SECRET', '')
-    if not secret:
+    secrets = []
+    primary = str(getattr(settings, 'RAZORPAY_WEBHOOK_SECRET', '') or '').strip()
+    if primary:
+        secrets.append(primary)
+    for extra in (getattr(settings, 'RAZORPAY_WEBHOOK_SECRETS', None) or []):
+        s = str(extra or '').strip()
+        if s and s not in secrets:
+            secrets.append(s)
+    for creds in get_configured_razorpay_accounts().values():
+        s = str(creds.get('webhook_secret') or '').strip()
+        if s and s not in secrets:
+            secrets.append(s)
+
+    if not secrets:
         return True  # No secret configured — skip verification (not recommended in prod)
-    expected = hmac.new(
-        secret.encode('utf-8'),
-        body,
-        hashlib.sha256,
-    ).hexdigest()
-    return hmac.compare_digest(expected, signature)
+    if not signature:
+        return False
+
+    for secret in secrets:
+        expected = hmac.new(
+            secret.encode('utf-8'),
+            body,
+            hashlib.sha256,
+        ).hexdigest()
+        if hmac.compare_digest(expected, signature):
+            return True
+    return False
 
 
 def send_admission_payment_notification(
@@ -667,9 +988,16 @@ def _dispatch_sf_post_payment_tasks(payment_id, sf_id, rp_payment_id, amount_pai
             if student_email:
                 try:
                     from onboarding.models import Admission
-                    admission = Admission.objects.filter(email=student_email).order_by('-submitted_at').first()
-                    if admission and admission.bank_account and admission.bank_account.razorpay_account_id:
-                        transfer_payment_to_linked_account(rp_payment_id, amount_paid, admission.bank_account.razorpay_account_id)
+                    target_bank = getattr(payment, 'deposit_bank_account', None) if payment else None
+                    if target_bank is None:
+                        admission = Admission.objects.filter(email=student_email).order_by('-submitted_at').first()
+                        target_bank = getattr(admission, 'bank_account', None) if admission else None
+                    if (
+                        target_bank
+                        and target_bank.razorpay_account_id
+                        and not (target_bank.razorpay_account_key or '').strip()
+                    ):
+                        transfer_payment_to_linked_account(rp_payment_id, amount_paid, target_bank.razorpay_account_id)
                 except Exception as e:
                     logger.error(f"[Razorpay Route Async] Transfer failed for SF {sf_id}: {e}")
         except Exception as outer_err:
@@ -1000,19 +1328,27 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
                             linked_installment_item = unpaid_items[0]
 
                 sf_admission = getattr(sf.student, 'admission', None) if sf.student else None
-                payment = Payment.objects.create(
-                    student          = sf.student,
-                    admission        = sf_admission,
-                    student_fee      = sf,
-                    installment_item = linked_installment_item,
-                    amount           = amount_paid,
-                    payment_mode     = 'online',
-                    transaction_ref  = rp_payment_id,
-                    status           = 'verified',
-                    verified_at      = now_ts,
-                    payment_date     = now_ts.date(),
-                    note             = f"Auto-verified via Razorpay webhook. Link: {link_entity.get('id')}",
+                sf_target_bank = _resolve_bank_account_for_webhook(
+                    notes=notes,
+                    link_id=link_entity.get('id') or '',
+                    admission=sf_admission,
                 )
+                payment = Payment.objects.create(
+                    student              = sf.student,
+                    admission            = sf_admission,
+                    student_fee          = sf,
+                    installment_item     = linked_installment_item,
+                    deposit_bank_account = sf_target_bank,
+                    amount               = amount_paid,
+                    payment_mode         = 'online',
+                    transaction_ref      = rp_payment_id,
+                    status               = 'verified',
+                    verified_at          = now_ts,
+                    payment_date         = now_ts.date(),
+                    note                 = f"Auto-verified via Razorpay webhook. Link: {link_entity.get('id')}",
+                )
+                if sf_target_bank is not None:
+                    _credit_bank_account_for_razorpay_payment(sf_target_bank, amount_paid)
             update_student_fee_status(sf.id)
             logger.info(f"[Razorpay] StudentFee {sf_id} verified. Payment: {payment.id}")
 
@@ -1100,9 +1436,16 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
 
                 try:
                     from onboarding.models import Admission
-                    admission = Admission.objects.filter(email=student_email).order_by('-submitted_at').first() if student_email else None
-                    if admission and admission.bank_account and admission.bank_account.razorpay_account_id:
-                        transfer_payment_to_linked_account(rp_payment_id, amount_paid, admission.bank_account.razorpay_account_id)
+                    target_bank = getattr(payment, 'deposit_bank_account', None)
+                    if target_bank is None:
+                        admission = Admission.objects.filter(email=student_email).order_by('-submitted_at').first() if student_email else None
+                        target_bank = getattr(admission, 'bank_account', None) if admission else None
+                    if (
+                        target_bank
+                        and target_bank.razorpay_account_id
+                        and not (target_bank.razorpay_account_key or '').strip()
+                    ):
+                        transfer_payment_to_linked_account(rp_payment_id, amount_paid, target_bank.razorpay_account_id)
                 except Exception as e:
                     logger.error(f"[Razorpay Route] Transfer failed for SF {sf_id}: {e}")
 
@@ -1158,6 +1501,10 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
                     transaction_ref=rp_payment_id,
                 ).first()
                 is_new_transaction = existing_payment is None
+                was_already_verified = bool(
+                    existing_payment is not None
+                    and existing_payment.status in FINAL_APPROVED_PAYMENT_STATUSES
+                )
                 if existing_payment is None:
                     existing_payment = Payment.objects.filter(
                         admission=admission,
@@ -1165,6 +1512,11 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
                         payment_mode='online',
                         transaction_ref='',
                     ).order_by('-created_at').first()
+                adm_target_bank = _resolve_bank_account_for_webhook(
+                    notes=notes,
+                    link_id=link_entity.get('id') or getattr(admission, 'razorpay_payment_link_id', '') or '',
+                    admission=admission,
+                )
                 previous_total = Payment.objects.filter(
                     admission=admission,
                     status__in=FINAL_APPROVED_PAYMENT_STATUSES,
@@ -1215,6 +1567,7 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
                     payment = Payment.objects.create(
                         admission=admission,
                         student=student,
+                        deposit_bank_account=adm_target_bank,
                         amount=transaction_amount,
                         payment_mode='online',
                         transaction_ref=rp_payment_id,
@@ -1226,6 +1579,8 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
                 else:
                     payment.admission = payment.admission or admission
                     payment.student = student or payment.student
+                    if adm_target_bank and not payment.deposit_bank_account_id:
+                        payment.deposit_bank_account = adm_target_bank
                     payment.amount = transaction_amount
                     payment.payment_mode = 'online'
                     payment.transaction_ref = rp_payment_id
@@ -1234,6 +1589,9 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
                     payment.payment_date = now.date()
                     payment.note = f"Auto-verified via Razorpay: {rp_payment_id}"
                     payment.save()
+
+                if not was_already_verified and adm_target_bank is not None:
+                    _credit_bank_account_for_razorpay_payment(adm_target_bank, transaction_amount)
 
                 if not is_partial:
                     if admission.status != 'enrolled':
@@ -1383,9 +1741,14 @@ def process_payment_link_paid_event(payload: dict, async_dispatch: bool = True) 
             # Payment is verified regardless of profile creation status; the student
             # and parent must still receive their receipt email & WhatsApp.
             if is_new_transaction:
+                route_bank = adm_target_bank or getattr(admission, 'bank_account', None)
                 bank_account_rp_id = (
-                    admission.bank_account.razorpay_account_id
-                    if (admission.bank_account and admission.bank_account.razorpay_account_id)
+                    route_bank.razorpay_account_id
+                    if (
+                        route_bank
+                        and route_bank.razorpay_account_id
+                        and not (route_bank.razorpay_account_key or '').strip()
+                    )
                     else None
                 )
                 if async_dispatch:
@@ -1814,14 +2177,14 @@ def process_payment_link_cancelled_event(payload: dict) -> dict:
         return {"success": False, "error": str(exc)}
 
 
-def sync_payment_link_status(link_id: str, reference_id_fallback: str = "", async_dispatch: bool = True) -> dict:
+def sync_payment_link_status(link_id: str, reference_id_fallback: str = "", async_dispatch: bool = True, account_key=None) -> dict:
     """
     Fetch live status of a Razorpay payment link from Razorpay API and, if paid or
     partially_paid, automatically trigger `process_payment_link_paid_event` so the
     local Payment and Admission/StudentFee records are auto-approved even if the
     webhook was missed or delayed.
     """
-    res = fetch_payment_link(link_id)
+    res = fetch_payment_link(link_id, account_key=account_key) if account_key else fetch_payment_link(link_id)
     if not res.get("success"):
         return res
 
@@ -1944,11 +2307,14 @@ def sync_student_fee_razorpay_links(student_fee, async_dispatch: bool = True) ->
     synced_any = False
     for link_id, entry in pending_links:
         try:
-            res = sync_payment_link_status(
-                link_id,
-                reference_id_fallback=f"SF_{sf_id_str}",
-                async_dispatch=async_dispatch,
-            )
+            entry_account_key = entry.get("razorpay_account_key")
+            sync_kwargs = {
+                "reference_id_fallback": f"SF_{sf_id_str}",
+                "async_dispatch": async_dispatch,
+            }
+            if entry_account_key:
+                sync_kwargs["account_key"] = entry_account_key
+            res = sync_payment_link_status(link_id, **sync_kwargs)
             auto_proc = res.get("auto_processed") or {}
             if auto_proc.get("success") and auto_proc.get("processed") == "SF":
                 synced_any = True
@@ -1988,11 +2354,22 @@ def sync_admission_razorpay_status(admission, async_dispatch: bool = True) -> bo
         return False
 
     try:
-        res = sync_payment_link_status(
-            link_id,
-            reference_id_fallback=f"ADM_{admission.id}",
-            async_dispatch=async_dispatch,
-        )
+        adm_account_key = None
+        for entry in reversed(getattr(admission, "payment_history", None) or []):
+            if isinstance(entry, dict) and entry.get("razorpay_payment_link_id") == link_id:
+                if entry.get("razorpay_account_key"):
+                    adm_account_key = entry.get("razorpay_account_key")
+                break
+        if not adm_account_key and getattr(admission, "bank_account", None):
+            adm_account_key = getattr(admission.bank_account, "razorpay_account_key", None) or None
+
+        sync_kwargs = {
+            "reference_id_fallback": f"ADM_{admission.id}",
+            "async_dispatch": async_dispatch,
+        }
+        if adm_account_key:
+            sync_kwargs["account_key"] = adm_account_key
+        res = sync_payment_link_status(link_id, **sync_kwargs)
         if res.get("auto_processed", {}).get("success"):
             admission.refresh_from_db()
             return True

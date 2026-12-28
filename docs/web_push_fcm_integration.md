@@ -53,6 +53,7 @@ All endpoints require `Authorization: Bearer <access_token>` and are bypassed fr
 | `POST` | `/api/auth/fcm-token/web/` | Register or refresh a browser FCM token | `{ "token": "<fcm_web_token>", "browser": "Chrome", "device_name": "Chrome on Windows" }` (`fcm_token` also accepted) |
 | `DELETE` | `/api/auth/fcm-token/web/` | Unregister a browser token (e.g. on logout) | Query `?token=<fcm_web_token>` or JSON body `{ "token": "<fcm_web_token>" }` (or `all=true` to clear all browsers) |
 | `POST` | `/api/auth/fcm-token/web/unregister/` | Convenience POST unregister (safe behind proxies that drop `DELETE` bodies) | `{ "token": "<fcm_web_token>" }` (or `{ "all": true }`) |
+| `POST` | `/api/auth/logout/` | Unified logout — unregisters browser FCM token (or mobile token when `platform: "mobile"`) so notifications stop immediately after logout | `{ "token": "<fcm_web_token>" }` (or `{}` / `{ "all_web": true }` / `{ "platform": "mobile" }`) |
 | `POST` | `/api/auth/test-notification/` | Trigger a test push (works for mobile, web-only, or both) | `{ "title": "Test", "body": "Hello from Insight!" }` |
 
 > Existing mobile endpoint `/api/auth/fcm-token/` (`GET` / `POST` / `DELETE`) is **unchanged**.
@@ -474,12 +475,29 @@ export function useWebPushNotifications({ accessToken, onToast, onRefreshUnread 
 
 ### Step 3.7: Logout Wiring Example
 
-```js
-import { unregisterWebPushNotifications } from "./services/webPushService";
+Call `POST /api/auth/logout/` **before** clearing the JWT from `localStorage` so the backend removes that browser's FCM token and stops desktop notifications immediately:
 
+```js
 async function handleLogout() {
   const accessToken = localStorage.getItem("access_token");
-  await unregisterWebPushNotifications({ accessToken });
+  const webToken = localStorage.getItem("insight_web_fcm_token");
+
+  if (accessToken) {
+    try {
+      await fetch(`${import.meta.env.VITE_API_BASE_URL.replace(/\/$/, "")}/api/auth/logout/`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify(webToken ? { token: webToken } : {}),
+      });
+    } catch (err) {
+      console.warn("Logout API call failed:", err);
+    }
+  }
+
+  localStorage.removeItem("insight_web_fcm_token");
   localStorage.removeItem("access_token");
   localStorage.removeItem("refresh_token");
   window.location.href = "/login";

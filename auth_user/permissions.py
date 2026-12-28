@@ -271,6 +271,7 @@ URL_MODULE_MAP = [
 # Paths that are always allowed regardless of role/module
 BYPASS_PATHS = [
     r'^api/auth/login',
+    r'^api/auth/logout',
     r'^api/auth/register',
     r'^api/auth/verify-otp',
     r'^api/auth/forgot-password',

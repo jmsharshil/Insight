@@ -328,28 +328,134 @@ def create_installment_plan_from_fee_structure(
     return plan, created_items
 
 
-def select_bank_accounts_for_payment(amount, limit=None, require_razorpay_linked_account=False):
+def select_bank_accounts_for_payment(
+    amount,
+    limit=None,
+    require_razorpay_linked_account=False,
+    require_razorpay_account_key=False,
+    auto_reset_if_exhausted=False,
+):
     """Return a shuffled list of active BankAccount objects that either have no limit
     enabled (has_limit=False / max_payment_amount is None) or whose max_payment_amount
-    is greater than or equal to the total payments received in the current financial year
+    is greater than or equal to the total payments received in the current cycle
     plus the given amount.
 
     Args:
         amount (Decimal): The payment amount to compare against thresholds.
         limit (int, optional): Maximum number of accounts to return. If None, returns all.
         require_razorpay_linked_account (bool): Only include accounts configured for
-            Razorpay Route transfers.
+            Razorpay Route transfers (acc_...).
+        require_razorpay_account_key (bool): Only include accounts mapped to a configured
+            multi-account Razorpay key in settings.RAZORPAY_ACCOUNTS.
+        auto_reset_if_exhausted (bool): When True and no eligible account is available,
+            automatically reset exhausted limited accounts for a new cycle and re-evaluate.
     Returns:
         list[BankAccount]: Shuffled list of eligible bank accounts.
     """
-    bank_accounts = BankAccount.objects.filter(is_active=True)
-    if require_razorpay_linked_account:
-        bank_accounts = bank_accounts.filter(razorpay_account_id__startswith='acc_')
-    eligible_accounts = [acc for acc in bank_accounts if acc.is_under_threshold(amount)]
+    from django.db import transaction
+
+    def _query_pool():
+        qs = BankAccount.objects.filter(is_active=True)
+        if require_razorpay_linked_account:
+            qs = qs.filter(razorpay_account_id__startswith='acc_')
+        accounts = list(qs)
+        if require_razorpay_account_key:
+            from .razorpay_service import get_configured_razorpay_accounts
+            configured_keys = set(get_configured_razorpay_accounts().keys())
+            accounts = [
+                acc for acc in accounts
+                if (acc.razorpay_account_key or '').strip().lower() in configured_keys
+            ]
+        return accounts
+
+    pool = _query_pool()
+    eligible_accounts = [acc for acc in pool if acc.is_under_threshold(amount)]
+
+    if not eligible_accounts and auto_reset_if_exhausted and pool:
+        with transaction.atomic():
+            # First try exact exhaustion reset
+            reset_done = BankAccount.reset_all_limited_accounts_if_exhausted()
+            if not reset_done:
+                # If all limited accounts in this pool have some usage and none can fit
+                # `amount`, start a fresh cycle when at least one account's full limit can fit `amount`.
+                pool_limited_ids = [
+                    acc.id for acc in pool
+                    if acc.has_limit and acc.max_payment_amount is not None
+                ]
+                if pool_limited_ids:
+                    locked_limited = list(
+                        BankAccount.objects.select_for_update().filter(
+                            id__in=pool_limited_ids,
+                            is_active=True,
+                            has_limit=True,
+                            max_payment_amount__isnull=False,
+                        )
+                    )
+                    any_used = any(Decimal(str(acc.credited_amount or 0)) > Decimal('0') for acc in locked_limited)
+                    can_fit_after_reset = any(
+                        Decimal(str(acc.max_payment_amount)) >= Decimal(str(amount))
+                        for acc in locked_limited
+                    )
+                    if locked_limited and any_used and can_fit_after_reset:
+                        now = timezone.now()
+                        for acc in locked_limited:
+                            acc.credited_amount = Decimal('0.00')
+                            acc.remaining_capacity = acc.max_payment_amount
+                            acc.last_reset_at = now
+                            acc.save(update_fields=['credited_amount', 'remaining_capacity', 'last_reset_at'])
+                        reset_done = True
+            if reset_done:
+                pool = _query_pool()
+                eligible_accounts = [acc for acc in pool if acc.is_under_threshold(amount)]
+
     random.shuffle(eligible_accounts)
     if limit is not None:
         return eligible_accounts[:limit]
     return eligible_accounts
+
+
+def select_razorpay_bank_account(amount):
+    """
+    Pick a random eligible BankAccount for a new Razorpay payment link (for both
+    Admission and StudentFee flows) with automatic cycle reset when all limited
+    accounts reach their limit.
+
+    - If any active BankAccount has a `razorpay_account_key` matching a configured
+      account in `settings.RAZORPAY_ACCOUNTS`, rotates exclusively among those
+      configured multi-account BankAccounts.
+    - Otherwise falls back to regular active eligible BankAccounts using the default
+      Razorpay credentials (`account_key=None`).
+
+    Returns:
+        tuple[BankAccount | None, str | None]: (selected_bank_account, razorpay_account_key)
+    """
+    from .razorpay_service import get_configured_razorpay_accounts
+
+    configured_keys = set(get_configured_razorpay_accounts().keys())
+    has_multi_accounts = bool(configured_keys) and any(
+        (acc.razorpay_account_key or '').strip().lower() in configured_keys
+        for acc in BankAccount.objects.filter(is_active=True).only('id', 'razorpay_account_key')
+    )
+
+    if has_multi_accounts:
+        eligible = select_bank_accounts_for_payment(
+            amount,
+            require_razorpay_account_key=True,
+            auto_reset_if_exhausted=True,
+        )
+        if eligible:
+            chosen = eligible[0]
+            return chosen, (chosen.razorpay_account_key or '').strip().lower() or None
+        return None, None
+
+    eligible = select_bank_accounts_for_payment(
+        amount,
+        auto_reset_if_exhausted=True,
+    )
+    if eligible:
+        chosen = eligible[0]
+        return chosen, (chosen.razorpay_account_key or '').strip().lower() or None
+    return None, None
 
 
 def is_sc_st_category(category):

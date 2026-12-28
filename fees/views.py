@@ -4062,7 +4062,12 @@ class MyFeesAPIView(APIView):
                 )
                 if pending_entry:
                     old_link_id = pending_entry.get('razorpay_payment_link_id')
-                    live = fetch_payment_link(old_link_id)
+                    old_account_key = pending_entry.get('razorpay_account_key') or None
+                    live = (
+                        fetch_payment_link(old_link_id, account_key=old_account_key)
+                        if old_account_key
+                        else fetch_payment_link(old_link_id)
+                    )
                     live_status = (live.get('data') or {}).get('status') if live.get('success') else None
                     try:
                         pending_amount = Decimal(str(pending_entry.get('amount') or 0))
@@ -4108,7 +4113,10 @@ class MyFeesAPIView(APIView):
                     elif live_status == 'paid' and same_target:
                         try:
                             from .razorpay_service import sync_payment_link_status as _sync_rzp_link
-                            _sync_rzp_link(old_link_id, reference_id_fallback=f"SF_{student_fee.id}")
+                            if old_account_key:
+                                _sync_rzp_link(old_link_id, reference_id_fallback=f"SF_{student_fee.id}", account_key=old_account_key)
+                            else:
+                                _sync_rzp_link(old_link_id, reference_id_fallback=f"SF_{student_fee.id}")
                         except Exception as sync_err:
                             logger.warning(f"[MyFees] Failed auto-syncing paid link {old_link_id}: {sync_err}")
                         return Response({
@@ -4132,7 +4140,10 @@ class MyFeesAPIView(APIView):
                         }, status=status.HTTP_409_CONFLICT)
                     elif live_status != 'paid':
                         # Amount or target installment changed since the old link was made -> cancel old link.
-                        cancel_payment_link(old_link_id)
+                        if old_account_key:
+                            cancel_payment_link(old_link_id, account_key=old_account_key)
+                        else:
+                            cancel_payment_link(old_link_id)
                         pending_entry['status'] = 'cancelled'
                         pending_entry['note'] = 'Link cancelled: payment target or amount changed.'
                         admission.payment_history = history
@@ -4182,16 +4193,27 @@ class MyFeesAPIView(APIView):
                 target_amount = Decimal(str(student_fee.amount_due))
                 notes['fee_tier'] = link_expiry_info['fee_tier']
 
-            result = create_payment_link(
-                amount=float(target_amount),
-                reference_id=unique_ref,
-                customer_name=student.full_name,
-                customer_email=student.email or '',
-                customer_contact=clean_phone,
-                description=description,
-                notes=notes,
-                expire_by=link_expiry_info['expire_by'],
-            )
+            from .utils import select_razorpay_bank_account
+            selected_bank, selected_account_key = select_razorpay_bank_account(target_amount)
+            if selected_bank is not None:
+                notes['bank_account_id'] = str(selected_bank.id)
+            if selected_account_key:
+                notes['razorpay_account_key'] = selected_account_key
+
+            sf_link_kwargs = {
+                'amount': float(target_amount),
+                'reference_id': unique_ref,
+                'customer_name': student.full_name,
+                'customer_email': student.email or '',
+                'customer_contact': clean_phone,
+                'description': description,
+                'notes': notes,
+                'expire_by': link_expiry_info['expire_by'],
+            }
+            if selected_account_key:
+                sf_link_kwargs['account_key'] = selected_account_key
+
+            result = create_payment_link(**sf_link_kwargs)
 
             if not result.get('success'):
                 return Response({
@@ -4232,18 +4254,25 @@ class MyFeesAPIView(APIView):
                         else f"Remaining fee payment link generated via Razorpay (expires in {link_expiry_info['expiry_label']})."
                     ),
                 }
+                if selected_bank is not None:
+                    history_payload['bank_account_id'] = str(selected_bank.id)
+                if selected_account_key:
+                    history_payload['razorpay_account_key'] = selected_account_key
                 if installment_item is not None:
                     history_payload['installment_item_id'] = str(installment_item.id)
                     history_payload['installment_label'] = installment_label
                 student.admission.add_payment_history_entry('payment_link_created', history_payload)
                 try:
                     from .tasks import schedule_payment_link_expiry_check
-                    schedule_payment_link_expiry_check(
-                        link_id=link_id,
-                        expire_by=effective_expire_by,
-                        admission_id=student.admission.id,
-                        student_fee_id=student_fee.id,
-                    )
+                    sched_kwargs = {
+                        'link_id': link_id,
+                        'expire_by': effective_expire_by,
+                        'admission_id': student.admission.id,
+                        'student_fee_id': student_fee.id,
+                    }
+                    if selected_account_key:
+                        sched_kwargs['account_key'] = selected_account_key
+                    schedule_payment_link_expiry_check(**sched_kwargs)
                 except Exception as sched_err:
                     logger.warning(f"[MyFees] Failed scheduling expiry check for {link_id}: {sched_err}")
 
@@ -4563,16 +4592,32 @@ class RazorpayGeneratePaymentLinkView(APIView):
             gen_expire_by = gen_expiry_info['expire_by']
             expires_at_dt = gen_expiry_info['expires_at']
 
-        result = create_payment_link(
-            amount               = amount,
-            reference_id         = ref_id,
-            customer_name        = student.full_name,
-            customer_email       = student.email or '',
-            customer_contact     = student.phone or '',
-            description          = f"Fee Payment — {fee_structure.name if fee_structure else 'Insight Institute'}",
-            notes                = notes,
-            expire_by            = gen_expire_by,
-        )
+        from .utils import select_razorpay_bank_account
+        selected_bank, selected_account_key = select_razorpay_bank_account(Decimal(str(amount)))
+        if selected_bank is not None:
+            notes['bank_account_id'] = str(selected_bank.id)
+        if selected_account_key:
+            notes['razorpay_account_key'] = selected_account_key
+
+        gen_link_kwargs = {
+            'amount': amount,
+            'reference_id': ref_id,
+            'customer_name': student.full_name,
+            'customer_email': student.email or '',
+            'customer_contact': (
+                getattr(student, 'phone_student', None)
+                or getattr(student, 'phone', None)
+                or (getattr(admission, 'phone_student', None) if admission else None)
+                or ''
+            ),
+            'description': f"Fee Payment — {fee_structure.name if fee_structure else 'Insight Institute'}",
+            'notes': notes,
+            'expire_by': gen_expire_by,
+        }
+        if selected_account_key:
+            gen_link_kwargs['account_key'] = selected_account_key
+
+        result = create_payment_link(**gen_link_kwargs)
 
         if not result['success']:
             return Response({'success': False, 'message': result['error'], 'detail': result.get('detail')}, status=502)
@@ -4602,17 +4647,24 @@ class RazorpayGeneratePaymentLinkView(APIView):
                     'date': timezone.now().date().isoformat(),
                     'note': 'Payment link generated via Razorpay.',
                 }
+                if selected_bank is not None:
+                    gen_hist_payload['bank_account_id'] = str(selected_bank.id)
+                if selected_account_key:
+                    gen_hist_payload['razorpay_account_key'] = selected_account_key
                 if installment_item is not None:
                     gen_hist_payload['installment_item_id'] = str(installment_item.id)
                     gen_hist_payload['installment_label'] = _get_installment_item_label(installment_item)
                 admission.add_payment_history_entry('payment_link_created', gen_hist_payload)
                 from .tasks import schedule_payment_link_expiry_check
-                schedule_payment_link_expiry_check(
-                    link_id=rp.get('id', ''),
-                    expire_by=effective_gen_expire_by,
-                    admission_id=admission.id,
-                    student_fee_id=sf.id,
-                )
+                sched_kwargs = {
+                    'link_id': rp.get('id', ''),
+                    'expire_by': effective_gen_expire_by,
+                    'admission_id': admission.id,
+                    'student_fee_id': sf.id,
+                }
+                if selected_account_key:
+                    sched_kwargs['account_key'] = selected_account_key
+                schedule_payment_link_expiry_check(**sched_kwargs)
         except Exception:
             pass
 
@@ -4697,15 +4749,29 @@ class RazorpayDirectPaymentLinkView(APIView):
             }, status=400)
             
 
-        result = create_payment_link(
-            amount=amount,
-            reference_id=reference_id,
-            customer_name=customer_name,
-            customer_email=request.data.get('customer_email', ''),
-            customer_contact=customer_contact or '',
-            description=request.data.get('description', 'Direct Payment'),
-            upi_id=request.data.get('upi_id')
-        )
+        from .utils import select_razorpay_bank_account
+        selected_bank, selected_account_key = select_razorpay_bank_account(Decimal(str(amount)))
+        direct_notes = {}
+        if selected_bank is not None:
+            direct_notes['bank_account_id'] = str(selected_bank.id)
+        if selected_account_key:
+            direct_notes['razorpay_account_key'] = selected_account_key
+
+        direct_kwargs = {
+            'amount': amount,
+            'reference_id': reference_id,
+            'customer_name': customer_name,
+            'customer_email': request.data.get('customer_email', ''),
+            'customer_contact': customer_contact or '',
+            'description': request.data.get('description', 'Direct Payment'),
+            'upi_id': request.data.get('upi_id'),
+        }
+        if direct_notes:
+            direct_kwargs['notes'] = direct_notes
+        if selected_account_key:
+            direct_kwargs['account_key'] = selected_account_key
+
+        result = create_payment_link(**direct_kwargs)
         
         if not result['success']:
             return Response({'success': False, 'message': result['error'], 'detail': result.get('detail')}, status=502)

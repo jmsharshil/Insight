@@ -1,12 +1,13 @@
 from django.urls import path
 from rest_framework_simplejwt.views import TokenRefreshView
-from .views import (RegisterAPIView,VerifyOTPAPIView,LoginAPIView,ForgotPasswordAPIView,ResetPasswordAPIView,ParentStudentProfileAPIView,UpdateUserAPIView,DeleteUserAPIView,UserListAPIView,UserProfileAPIView,PasswordSetAPIView,AddUserAPIView,OrganizationCreateAPIView,OrganizationDetailAPIView,ChangePasswordAPIView,RegisterFCMTokenView,RegisterWebFCMTokenView,UnregisterWebFCMTokenView,ToggleUserStatusAPIView,TestNotificationAPIView,NotificationHistoryAPIView,LoginVerifyOTPAPIView,ResendLoginOTPAPIView,PopupNotificationAPIView
+from .views import (RegisterAPIView,VerifyOTPAPIView,LoginAPIView,LogoutAPIView,ForgotPasswordAPIView,ResetPasswordAPIView,ParentStudentProfileAPIView,UpdateUserAPIView,DeleteUserAPIView,UserListAPIView,UserProfileAPIView,PasswordSetAPIView,AddUserAPIView,OrganizationCreateAPIView,OrganizationDetailAPIView,ChangePasswordAPIView,RegisterFCMTokenView,RegisterWebFCMTokenView,UnregisterWebFCMTokenView,ToggleUserStatusAPIView,TestNotificationAPIView,NotificationHistoryAPIView,LoginVerifyOTPAPIView,ResendLoginOTPAPIView,PopupNotificationAPIView
 )
 
 urlpatterns = [
     path('register/',RegisterAPIView.as_view(),name='register'),
     path('verify-otp/',VerifyOTPAPIView.as_view(),name='verify-otp'),
     path('login/',LoginAPIView.as_view(),name='login'),
+    path('logout/',LogoutAPIView.as_view(),name='logout'),
     path('login/verify-otp/', LoginVerifyOTPAPIView.as_view(), name='login-verify-otp'),
     path('login/resend-otp/', ResendLoginOTPAPIView.as_view(), name='login-resend-otp'),
     path('token/refresh/',TokenRefreshView.as_view(),name='refresh-token'),
