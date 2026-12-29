@@ -42,14 +42,32 @@ Given: `Institute Fee = ₹50,000`, `ICSI Fees = ₹5,000` (`₹3,000 reg + ₹2
 | `CSEET_JUNE_27_2M` | `2` | ₹25,500 | ₹51,000 | ₹55,000 | ₹550 | **₹56,650** | ₹28,325 |
 | `CSEET_JUNE_27_4M` | `4` | ₹13,000 | ₹52,000 | ₹55,000 | ₹550 | **₹57,750** | ₹14,438 |
 
-### 1.4 Syncing Month-Wise Courses to SchoFee (One API Call)
+### 1.4 Syncing Month-Wise Courses to SchoFee (`POST /v1/courses`)
 - **Auto-sync on create/update:** `POST /api/v1/fee-structures/` and `PATCH /api/v1/fee-structures/<uuid>/` rebuild `month_plans` and invoke `sync_fee_structure_courses_to_schofee()`.
 - **Manual / On-demand batch sync:**
-  - `GET /api/v1/fee-structures/<uuid>/sync-schofee-courses/` — inspect all active `month_plans[]` and their ready-to-send SchoFee payloads.
+  - `GET /api/v1/fee-structures/<uuid>/sync-schofee-courses/` — inspect all active `month_plans[]` and their exact SchoFee payloads.
   - `POST /api/v1/fee-structures/<uuid>/sync-schofee-courses/` — creates **1 SchoFee course per selected month** in one API call, stores each returned `schofee_course_id` on `FeeStructureMonthPlan`, and upserts `CourseMapping`.
-- **Feature flag (`.env` / `settings.py`):**
-  - `SCHOFEE_CREATE_COURSE_ENABLED=True` (default `False` until SchoFee enables their Create Course endpoint)
-  - `SCHOFEE_CREATE_COURSE_ENDPOINT=courses`
+- **Exact SchoFee `POST {{base_url}}/v1/courses` payload sent per month plan** (e.g. for `CSEET_JUNE_27_4M`):
+```json
+{
+  "courseName": "CSEET_JUNE_27_4M",
+  "courseShortDescription": "CSEET_JUNE_27 - 4 Months Installment Plan",
+  "courseTenure": 4,
+  "courseFees": 57750,
+  "courseType": 1,
+  "isItJobGuaranteed": false,
+  "isActive": true,
+  "numberOfEmis": [4]
+}
+```
+  - `courseShortDescription` uses `FeeStructure.description` if set, otherwise `"<FeeStructure.name> - <months> Months Installment Plan"`.
+  - `courseFees` is the rounded whole-rupee `schofee_total_amount` (includes Institute Fee + ICSI Fees + 1%/installment on base + 1% processing fee on base).
+  - `numberOfEmis` is locked to `[months]` for that month's course so the fee on SchoFee always matches the selected tenure.
+- **Settings / `.env` flags (`insight/settings.py`):**
+  - `SCHOFEE_CREATE_COURSE_ENABLED=True` (enabled by default; set `False` to stage payloads without calling SchoFee)
+  - `SCHOFEE_CREATE_COURSE_ENDPOINT=courses` (resolves to `POST {{base_url}}/v1/courses`)
+  - `SCHOFEE_DEFAULT_COURSE_TYPE=1`
+  - `SCHOFEE_IS_JOB_GUARANTEED=False`
 
 ---
 

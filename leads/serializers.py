@@ -602,13 +602,16 @@ class SalesDailyPlanSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'user', 'user_name', 'plan_date', 'date', 'type',
             'start_time', 'end_time', 'place', 'description', 'status', 'self_vehicle',
+            'contact_approval_status', 'contact_responded_at', 'contact_rejection_reason',
             'photos', 'attendance', 'is_checked_in', 'check_in_method', 'check_in_required',
             'reminder_two_days_before_sent',
             'reminder_one_day_before_sent', 'reminder_day_of_event_sent',
             'activities', 'custom_reminders', 'created_at', 'updated_at',
         ]
         read_only_fields = [
-            'id', 'user', 'user_name', 'photos', 'attendance', 'is_checked_in', 'check_in_method', 'check_in_required', 'activities',
+            'id', 'user', 'user_name', 'contact_approval_status', 'contact_responded_at',
+            'contact_rejection_reason',
+            'photos', 'attendance', 'is_checked_in', 'check_in_method', 'check_in_required', 'activities',
             'reminder_two_days_before_sent',
             'reminder_one_day_before_sent', 'reminder_day_of_event_sent',
             'created_at', 'updated_at'

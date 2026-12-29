@@ -482,6 +482,35 @@ class SalesDailyPlanView(APIView):
         if isinstance(self_vehicle, str):
             self_vehicle = self_vehicle.lower() in ('true', 'yes', '1')
 
+        # Extract nested activities early so we can check target_name/target_number
+        # whether sent at top-level or inside `activities`
+        raw_activities = request.data.get('activities')
+        activities_list = []
+        if isinstance(raw_activities, list) and raw_activities:
+            activities_list = [a for a in raw_activities if isinstance(a, dict)]
+        elif isinstance(raw_activities, dict):
+            activities_list = [raw_activities]
+        first_act_data = activities_list[0] if activities_list else {}
+
+        def _pick_target(field_name, fallback=''):
+            for source in (first_act_data, request.data):
+                if field_name in source and source.get(field_name) not in (None, 'null', 'undefined'):
+                    return str(source.get(field_name)).strip()
+            return fallback
+
+        existing_first_act = existing_plan.activities.first() if existing_plan else None
+        old_target_number = (existing_first_act.target_number if existing_first_act else '') or ''
+        resolved_target_name = _pick_target(
+            'target_name',
+            fallback=(existing_first_act.target_name if existing_first_act else '') or '',
+        )
+        resolved_target_number = _pick_target(
+            'target_number',
+            fallback=old_target_number,
+        )
+        resend_flag = str(request.data.get('resend_confirmation', '')).strip().lower() in ('1', 'true', 'yes')
+        should_send_contact_whatsapp = False
+
         if existing_plan:
             plan = existing_plan
             plan.plan_date = plan_date
@@ -492,9 +521,25 @@ class SalesDailyPlanView(APIView):
             plan.place = place
             plan.status = plan_status
             plan.self_vehicle = self_vehicle
+            if (
+                resolved_target_number
+                and plan.status not in ('cancelled', 'completed', 'rejected')
+                and (resolved_target_number != old_target_number or resend_flag)
+            ):
+                plan.status = 'pending_approval'
+                plan.contact_approval_status = 'pending'
+                plan.contact_responded_at = None
+                plan.contact_rejection_reason = ''
+                should_send_contact_whatsapp = True
             plan.save()
             created = False
         else:
+            initial_contact_approval = 'not_required'
+            if resolved_target_number and plan_status not in ('cancelled', 'completed', 'rejected'):
+                plan_status = 'pending_approval'
+                initial_contact_approval = 'pending'
+                should_send_contact_whatsapp = True
+
             plan = SalesDailyPlan.objects.create(
                 user=request.user,
                 plan_date=plan_date,
@@ -505,19 +550,12 @@ class SalesDailyPlanView(APIView):
                 place=place,
                 status=plan_status,
                 self_vehicle=self_vehicle,
+                contact_approval_status=initial_contact_approval,
             )
             created = True
 
         # Link day's activity container to the plan (create default activity only for new plans
         # or if none exists for this plan; supports multiple activities per day via name)
-        
-        # Extract nested activities if provided (supports list of dicts, or single dict)
-        raw_activities = request.data.get('activities')
-        activities_list = []
-        if isinstance(raw_activities, list) and raw_activities:
-            activities_list = [a for a in raw_activities if isinstance(a, dict)]
-        elif isinstance(raw_activities, dict):
-            activities_list = [raw_activities]
 
         if created or not plan.activities.exists():
             payloads = activities_list if activities_list else [{}]
@@ -669,12 +707,19 @@ class SalesDailyPlanView(APIView):
                 if has_inv and isinstance(inv_items, list):
                     handle_inventory_allocations(activity, inv_items)
 
-        # Cascade plan status if plan was created/updated as cancelled
-        if plan.status == 'cancelled':
+        # Cascade plan status if plan was created/updated as cancelled or rejected
+        if plan.status in ('cancelled', 'rejected'):
             plan.activities.exclude(status='cancelled').update(status='cancelled')
 
         # Refresh from DB to include newly created nested activity in response
         plan = SalesDailyPlan.objects.prefetch_related('activities', 'activities__photos', 'activities__odometer_reading').get(pk=plan.pk)
+
+        if should_send_contact_whatsapp:
+            try:
+                from .utils import send_sales_plan_contact_approval_whatsapp
+                send_sales_plan_contact_approval_whatsapp(plan, activity=plan.activities.first())
+            except Exception as exc:
+                logger.error("Failed sending sales plan contact approval WhatsApp for plan %s: %s", plan.id, exc)
 
         from .utils import notify_sales_event_change
         event_action = 'created' if created else ('cancelled' if plan.status == 'cancelled' else 'updated')
@@ -719,12 +764,15 @@ class SalesDailyPlanDetailView(APIView):
         if not plan:
             return Response({'detail': 'Sales plan not found or permission denied.'}, status=status.HTTP_404_NOT_FOUND)
 
+        existing_activity = plan.activities.first()
+        old_target_number = (existing_activity.target_number if existing_activity else '') or ''
+
         serializer = SalesDailyPlanSerializer(plan, data=request.data, partial=True, context={'request': request})
         serializer.is_valid(raise_exception=True)
         updated_plan = serializer.save()
 
-        # Cascade plan cancellation to all activities
-        if updated_plan.status == 'cancelled' or request.data.get('status') == 'cancelled':
+        # Cascade plan cancellation/rejection to all activities
+        if updated_plan.status in ('cancelled', 'rejected') or request.data.get('status') in ('cancelled', 'rejected'):
             updated_plan.activities.exclude(status='cancelled').update(status='cancelled')
 
         raw_acts = request.data.get('activities')
@@ -740,6 +788,29 @@ class SalesDailyPlanDetailView(APIView):
             if f_name in request.data:
                 return True, request.data[f_name]
             return False, None
+
+        resend_flag = str(request.data.get('resend_confirmation', '')).strip().lower() in ('1', 'true', 'yes')
+        should_send_contact_whatsapp = False
+        has_tnum, tnum_val = get_patch_val('target_number')
+        new_target_number = (
+            ('' if tnum_val in (None, 'null', 'undefined') else str(tnum_val).strip())
+            if has_tnum
+            else old_target_number.strip()
+        )
+        if (
+            new_target_number
+            and updated_plan.status not in ('cancelled', 'completed', 'rejected')
+            and (new_target_number != old_target_number.strip() or resend_flag)
+        ):
+            updated_plan.status = 'pending_approval'
+            updated_plan.contact_approval_status = 'pending'
+            updated_plan.contact_responded_at = None
+            updated_plan.contact_rejection_reason = ''
+            updated_plan.save(update_fields=[
+                'status', 'contact_approval_status', 'contact_responded_at',
+                'contact_rejection_reason', 'updated_at',
+            ])
+            should_send_contact_whatsapp = True
         
         activity = updated_plan.activities.first()
         if activity:
@@ -799,6 +870,12 @@ class SalesDailyPlanDetailView(APIView):
 
         # Refresh to include updated nested activity in response
         updated_plan = self.get_object(updated_plan.pk, request.user)
+        if should_send_contact_whatsapp and updated_plan:
+            try:
+                from .utils import send_sales_plan_contact_approval_whatsapp
+                send_sales_plan_contact_approval_whatsapp(updated_plan, activity=updated_plan.activities.first())
+            except Exception as exc:
+                logger.error("Failed sending sales plan contact approval WhatsApp on patch for plan %s: %s", updated_plan.id, exc)
         from .utils import notify_sales_event_change
         event_action = 'cancelled' if updated_plan.status == 'cancelled' else 'updated'
         notify_sales_event_change(plan=updated_plan, action=event_action, actor=request.user)
@@ -3485,27 +3562,56 @@ def _build_restricted_calendar_event(
     return payload
 
 
+def _user_has_calendar_module(user):
+    """
+    Returns True if the user has access to the `calendar` RBAC module:
+      - Superusers & super_admin always have access.
+      - If `user.accessible_modules` is explicitly set (e.g., ticked/unticked on
+        Add User / Update User), honors `'calendar' in user.accessible_modules`.
+      - Otherwise falls back to merged default modules for primary + additional roles.
+    """
+    if getattr(user, 'is_superuser', False):
+        return True
+    roles = _get_user_all_roles(user)
+    if 'super_admin' in roles:
+        return True
+
+    from auth_user.permissions import get_user_modules, merge_modules_from_roles
+    if getattr(user, 'accessible_modules', None) is not None:
+        return 'calendar' in get_user_modules(user)
+
+    merged = merge_modules_from_roles(
+        getattr(user, 'role', ''),
+        getattr(user, 'additional_roles', None) or [],
+    )
+    return 'calendar' in merged
+
+
 def _get_scoped_sales_calendar_querysets(request, window_start, window_end):
     """
     Returns (plans_qs, standalone_activities_qs, can_view_details, error_response).
 
     Visibility rules:
-      - All sales roles & managers can view the FULL organization calendar,
+      - Access requires the `'calendar'` module (default for sales roles +
+        `super_admin`, `cmo`, `branch_manager`, or explicitly ticked in
+        `accessible_modules` during Add User / Update User).
+      - All authorized calendar users see the FULL organization calendar,
         including events created by other salespersons.
       - Only `super_admin`, `cmo`, and `branch_manager` (plus superusers) have
-        `can_view_details = True` to view full event details; all other sales
-        roles only receive event name + timing (restricted summary).
+        `can_view_details = True` to view full event details; all other roles
+        only receive event name + timing (restricted summary).
     """
     user = request.user
     roles = _get_user_all_roles(user)
     is_superuser = bool(getattr(user, 'is_superuser', False))
-    can_view_details = is_superuser or bool(roles & SALES_CALENDAR_DETAIL_ROLES)
 
-    if not (can_view_details or bool(roles & SALES_CALENDAR_VIEWER_ROLES)):
+    if not _user_has_calendar_module(user):
         return None, None, False, Response(
-            {'detail': 'Only sales staff and managers can access the sales events calendar.'},
+            {'detail': 'Access denied. You do not have access to the calendar module.'},
             status=status.HTTP_403_FORBIDDEN,
         )
+
+    can_view_details = is_superuser or bool(roles & SALES_CALENDAR_DETAIL_ROLES)
 
     plans_qs = SalesDailyPlan.objects.select_related('user', 'user__branch').prefetch_related(
         'activities',
@@ -3563,8 +3669,8 @@ def _get_scoped_sales_calendar_querysets(request, window_start, window_end):
         plans_qs = plans_qs.filter(Q(status__iexact=status_param) | Q(activities__status__iexact=status_param))
         activities_qs = activities_qs.filter(status__iexact=status_param)
     elif not include_cancelled:
-        plans_qs = plans_qs.exclude(status='cancelled')
-        activities_qs = activities_qs.exclude(status='cancelled')
+        plans_qs = plans_qs.exclude(status__in=['cancelled', 'rejected'])
+        activities_qs = activities_qs.exclude(status__in=['cancelled', 'rejected'])
 
     search = (request.query_params.get('search') or '').strip()
     if search:
@@ -3756,6 +3862,9 @@ class SalesEventsCalendarView(APIView):
                     'seminar_given_by': (primary_activity.seminar_given_by or '') if primary_activity else '',
                     'seminar_reference_by': (primary_activity.seminar_reference_by or '') if primary_activity else '',
                     'target_name': (primary_activity.target_name or '') if primary_activity else '',
+                    'target_number': (primary_activity.target_number or '') if primary_activity else '',
+                    'contact_approval_status': plan.contact_approval_status,
+                    'contact_responded_at': plan.contact_responded_at.isoformat() if plan.contact_responded_at else None,
                     'can_view_details': True,
                     'created_at': plan.created_at.isoformat() if plan.created_at else None,
                 })

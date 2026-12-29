@@ -40,24 +40,35 @@ def _resolve_local_course_slug(fee_structure) -> str:
 
 
 def build_schofee_course_payload(month_plan: FeeStructureMonthPlan) -> Dict[str, Any]:
-    """Build the standardized SchoFee Create Course payload for a single month sub-structure."""
+    """
+    Build the exact SchoFee `POST /v1/courses` payload for a single month sub-structure:
+      {
+        "courseName": "...",
+        "courseShortDescription": "...",
+        "courseTenure": <months>,
+        "courseFees": <rounded schofee_total_amount>,
+        "courseType": 1,
+        "isItJobGuaranteed": false,
+        "isActive": true,
+        "numberOfEmis": [<months>]
+      }
+    """
+    fs = month_plan.fee_structure
+    raw_desc = (getattr(fs, "description", "") or "").strip() if fs else ""
+    short_desc = raw_desc or f"{getattr(fs, 'name', '') or month_plan.name} - {month_plan.months} Months Installment Plan"
+    course_type = int(getattr(settings, "SCHOFEE_DEFAULT_COURSE_TYPE", 1))
+    is_job_guaranteed = bool(getattr(settings, "SCHOFEE_IS_JOB_GUARANTEED", False))
+    is_active = bool(month_plan.is_active and (fs.is_active if fs else True))
+
     return {
-        "month_plan_id": str(month_plan.id),
-        "months": int(month_plan.months),
         "courseName": month_plan.name,
-        "courseCode": month_plan.course_code,
-        "courseFees": float(month_plan.schofee_total_amount),
-        "maxEmiMonths": int(month_plan.months),
-        "breakdown": {
-            "institute_base_amount": float(month_plan.institute_base_amount),
-            "icsi_fees_amount": float(month_plan.icsi_fees_amount),
-            "schofee_base_amount": float(month_plan.schofee_base_amount),
-            "installment_charge_percent": float(month_plan.installment_charge_percent),
-            "schofee_processing_fee_percent": float(month_plan.schofee_processing_fee_percent),
-            "schofee_processing_fee_amount": float(month_plan.schofee_processing_fee_amount),
-            "schofee_per_installment_amount": float(month_plan.schofee_per_installment_amount),
-            "schofee_total_amount": float(month_plan.schofee_total_amount),
-        },
+        "courseShortDescription": short_desc[:250],
+        "courseTenure": int(month_plan.months),
+        "courseFees": int(round(float(month_plan.schofee_total_amount))),
+        "courseType": course_type,
+        "isItJobGuaranteed": is_job_guaranteed,
+        "isActive": is_active,
+        "numberOfEmis": [int(month_plan.months)],
     }
 
 
@@ -136,30 +147,45 @@ def sync_fee_structure_courses_to_schofee(
             continue
 
         idempotency_key = f"course-{fee_structure.id.hex[:12]}-{plan.months}m"
+        req_payload = build_schofee_course_payload(plan)
         try:
             resp = sf_client.create_course(
-                course_name=plan.name,
-                course_code=plan.course_code,
-                course_fees=float(plan.schofee_total_amount),
-                max_emi_months=int(plan.months),
+                course_name=req_payload["courseName"],
+                course_short_description=req_payload["courseShortDescription"],
+                course_tenure=req_payload["courseTenure"],
+                course_fees=req_payload["courseFees"],
+                number_of_emis=req_payload["numberOfEmis"],
+                course_type=req_payload["courseType"],
+                is_it_job_guaranteed=req_payload["isItJobGuaranteed"],
+                is_active=req_payload["isActive"],
                 idempotency_key=idempotency_key,
             )
+            nested_course = resp.get("course") if isinstance(resp.get("course"), dict) else {}
             course_id = str(
                 resp.get("id")
                 or resp.get("courseId")
                 or resp.get("courseID")
+                or nested_course.get("id")
+                or nested_course.get("courseId")
                 or ""
             ).strip()
             if not course_id:
                 raise ValueError(f"SchoFee Create Course response did not return a course id: {resp}")
 
+            returned_code = str(
+                resp.get("courseCode") or nested_course.get("courseCode") or plan.course_code or ""
+            ).strip()
+
             now_ts = timezone.now()
             plan.schofee_course_id = course_id
+            if returned_code:
+                plan.course_code = returned_code[:100]
             plan.schofee_sync_status = "synced"
             plan.schofee_synced_at = now_ts
             plan.schofee_sync_error = ""
             plan.save(update_fields=[
                 "schofee_course_id",
+                "course_code",
                 "schofee_sync_status",
                 "schofee_synced_at",
                 "schofee_sync_error",
@@ -188,6 +214,7 @@ def sync_fee_structure_courses_to_schofee(
                 "schofee_total_amount": float(plan.schofee_total_amount),
                 "status": "synced",
                 "schofee_course_id": course_id,
+                "payload": req_payload,
             })
         except Exception as exc:
             logger.error(

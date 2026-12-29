@@ -225,7 +225,9 @@ def auto_start_sales_activities():
         activity_date=today,
         status='pending',
         plan__isnull=False,
-        plan__start_time__lte=current_time
+        plan__start_time__lte=current_time,
+    ).exclude(
+        plan__status__in=['pending_approval', 'rejected', 'cancelled']
     )
     
     count = 0
