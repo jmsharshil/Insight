@@ -1420,9 +1420,25 @@ class FinanceCoursesListView(APIView):
 
 def _get_finance_app_or_404(identifier: Any) -> Optional[FinanceApplication]:
     """
-    Resolves FinanceApplication by ID, admission_id, schofee_loan_app_id, or schofee_student_id.
+    Resolves FinanceApplication by ID, admission_id, admission_code (e.g. IIPS-000315),
+    schofee_loan_app_id, schofee_student_id, or external_application_ref.
     """
     ident_str = str(identifier).strip()
+    if not ident_str:
+        return None
+
+    # 1. Support admission_code format (e.g. 'IIPS-000315') directly
+    if ident_str.upper().startswith("IIPS-"):
+        adm = Admission.objects.filter(admission_code__iexact=ident_str).first()
+        if not adm:
+            num_part = ident_str.split("-")[-1].lstrip("0")
+            if num_part.isdigit():
+                adm = Admission.objects.filter(id=int(num_part)).first()
+        if adm:
+            app = FinanceApplication.objects.filter(admission=adm).order_by("-id").first()
+            if app:
+                return app
+
     if ident_str.isdigit():
         num = int(ident_str)
         app = FinanceApplication.objects.filter(id=num).first()
