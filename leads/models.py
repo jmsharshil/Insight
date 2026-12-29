@@ -316,6 +316,23 @@ class LeadTransferRequest(models.Model):
     def __str__(self):
         return f"Transfer Request for {self.lead} by {self.requested_by}"
 
+SALES_PLAN_STATUS_CHOICES = [
+    ('pending_approval', 'Pending Approval'),
+    ('scheduled', 'Scheduled'),
+    ('confirmed', 'Confirmed'),
+    ('completed', 'Completed'),
+    ('rejected', 'Rejected'),
+    ('cancelled', 'Cancelled'),
+]
+
+SALES_PLAN_CONTACT_APPROVAL_CHOICES = [
+    ('not_required', 'Not Required'),
+    ('pending', 'Pending'),
+    ('confirmed', 'Confirmed'),
+    ('rejected', 'Rejected'),
+]
+
+
 class SalesDailyPlan(models.Model):
     """
     Daily plan / scheduled event record created by a salesperson.
@@ -346,9 +363,25 @@ class SalesDailyPlan(models.Model):
     )
     status = models.CharField(
         max_length=20,
-        choices=[('scheduled', 'Scheduled'), ('completed', 'Completed'), ('cancelled', 'Cancelled')],
+        choices=SALES_PLAN_STATUS_CHOICES,
         default='scheduled',
         help_text="Status of the plan"
+    )
+    contact_approval_status = models.CharField(
+        max_length=20,
+        choices=SALES_PLAN_CONTACT_APPROVAL_CHOICES,
+        default='not_required',
+        help_text="Approval status from the contact person via WhatsApp"
+    )
+    contact_responded_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="Timestamp when the contact person approved/confirmed or rejected the plan"
+    )
+    contact_rejection_reason = models.TextField(
+        blank=True,
+        default='',
+        help_text="Optional rejection reason or remark from the contact person"
     )
     self_vehicle = models.BooleanField(default=False, help_text="Whether the user is using their own vehicle")
     reminder_two_days_before_sent = models.BooleanField(
@@ -391,7 +424,7 @@ class SalesDailyPlan(models.Model):
                 raise ValidationError(
                     "end_time must be after start_time."
                 )
-            if self.status == 'cancelled':
+            if self.status in ('cancelled', 'rejected'):
                 return
             conflicting_qs = SalesDailyPlan.objects.filter(
                 user_id=self.user_id,
@@ -400,7 +433,7 @@ class SalesDailyPlan(models.Model):
                 end_time__isnull=False,
                 start_time__lt=self.end_time,
                 end_time__gt=self.start_time,
-            ).exclude(status='cancelled')
+            ).exclude(status__in=['cancelled', 'rejected'])
             if self.pk:
                 conflicting_qs = conflicting_qs.exclude(pk=self.pk)
             if conflicting_qs.exists():
@@ -518,18 +551,7 @@ class SalesDailyActivity(models.Model):
         return f"{self.user.name} - {self.activity_date}{name_str}"
 
     def save(self, *args, **kwargs):
-        is_new = self.pk is None
         super().save(*args, **kwargs)
-        
-        if self.target_number:
-            from chat.notifications import send_whatsapp_text
-            action = "scheduled" if is_new else "updated"
-            message = (
-                f"Hello {self.target_name or 'there'},\n"
-                f"An activity '{self.name}' has been {action} for {self.activity_date.strftime('%d %b %Y')} "
-                f"by {self.user.name or 'our team'}."
-            )
-            send_whatsapp_text(to=self.target_number, body=message)
 
 
 class SalesDailyActivityTiming(models.Model):

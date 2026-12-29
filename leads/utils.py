@@ -1731,3 +1731,452 @@ def handle_inquiry_feedback_flow_response(
     )
     return feedback
 
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Sales Plan Contact Confirmation Workflow (WhatsApp Approve / Reject)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+SALES_PLAN_CONFIRMATION_TEMPLATE = "sales_plan_confirmation"
+SALES_PLAN_CONFIRMATION_LANG = "en"
+
+
+def _normalize_phone_digits(phone: str) -> str:
+    import re
+    return re.sub(r'\D+', '', str(phone or ''))
+
+
+def _phones_match(phone_a: str, phone_b: str) -> bool:
+    a = _normalize_phone_digits(phone_a)
+    b = _normalize_phone_digits(phone_b)
+    if not a or not b or len(a) < 7 or len(b) < 7:
+        return False
+    if a == b:
+        return True
+    if len(a) >= 10 and len(b) >= 10 and a[-10:] == b[-10:]:
+        return True
+    return False
+
+
+def _format_plan_schedule_for_whatsapp(plan, activity=None):
+    """Build clean human-readable schedule details for WhatsApp confirmation."""
+    event_label = (
+        getattr(plan, 'type', '')
+        or (getattr(activity, 'name', '') if activity else '')
+        or 'Meeting / Seminar'
+    ).strip()
+
+    from_date = getattr(activity, 'from_date', None) if activity else None
+    to_date = getattr(activity, 'to_date', None) if activity else None
+    if from_date and to_date and to_date > from_date:
+        date_str = f"{from_date.strftime('%d %b %Y')} to {to_date.strftime('%d %b %Y')}"
+    elif getattr(plan, 'plan_date', None):
+        date_str = plan.plan_date.strftime('%d %b %Y')
+    elif activity and getattr(activity, 'activity_date', None):
+        date_str = activity.activity_date.strftime('%d %b %Y')
+    else:
+        date_str = "Scheduled Date"
+
+    start_time = getattr(plan, 'start_time', None)
+    end_time = getattr(plan, 'end_time', None)
+    if start_time and end_time:
+        time_str = f"{start_time.strftime('%I:%M %p').lstrip('0')} - {end_time.strftime('%I:%M %p').lstrip('0')}"
+    elif start_time:
+        time_str = start_time.strftime('%I:%M %p').lstrip('0')
+    else:
+        time_str = "As discussed"
+
+    place_str = (getattr(plan, 'place', '') or '').strip() or "As discussed"
+    salesperson_name = (
+        getattr(getattr(plan, 'user', None), 'name', None)
+        or getattr(getattr(plan, 'user', None), 'email', None)
+        or 'Insight Institute Team'
+    )
+    return event_label, date_str, time_str, place_str, salesperson_name
+
+
+def send_sales_plan_contact_approval_whatsapp(plan, activity=None):
+    """
+    Sends a WhatsApp confirmation request (Approve / Reject) to the contact person
+    entered on a SalesDailyPlan / SalesDailyActivity.
+
+    Delivery order:
+      1. Official Meta WhatsApp template (`SALES_PLAN_CONFIRMATION_TEMPLATE = "sales_plan_confirmation"`,
+         lang `"en"`) with 6 body variables and 2 Quick Reply buttons.
+      2. WhatsApp Interactive Buttons (`Confirm` / `Reject`) fallback.
+      3. Plain text message fallback instructing how to reply.
+    """
+    from chat.notifications import send_whatsapp_text
+
+    if activity is None:
+        activity = (
+            plan.activities.exclude(target_number='').first() or plan.activities.first()
+            if getattr(plan, 'pk', None)
+            else None
+        )
+
+    contact_number = (getattr(activity, 'target_number', '') if activity else '' or '').strip()
+    if not contact_number:
+        return False
+
+    contact_name = (
+        (getattr(activity, 'target_name', '') if activity else '') or 'Sir/Madam'
+    ).strip()
+
+    event_label, date_str, time_str, place_str, salesperson_name = _format_plan_schedule_for_whatsapp(
+        plan, activity=activity
+    )
+
+    body_text = (
+        f"Hello {contact_name},\n\n"
+        f"We have scheduled a *{event_label}* with you:\n"
+        f"Date: *{date_str}*\n"
+        f"Timing: *{time_str}*\n"
+        f"Venue: {place_str}\n"
+        f"Coordinator: {salesperson_name}\n\n"
+        f"Please tap Confirm to approve this schedule or Reject if it does not work for you."
+    )
+
+    approve_payload = f"sales_plan_approve:{plan.id}"
+    reject_payload = f"sales_plan_reject:{plan.id}"
+
+    template_name = SALES_PLAN_CONFIRMATION_TEMPLATE
+    template_lang = SALES_PLAN_CONFIRMATION_LANG
+
+    # 1. Try Meta WhatsApp template if configured
+    if template_name:
+        try:
+            from core.utils import _get_sender
+            sender = _get_sender()
+            components = [
+                {
+                    "type": "body",
+                    "parameters": [
+                        {"type": "text", "text": str(contact_name)[:60]},
+                        {"type": "text", "text": str(event_label)[:60]},
+                        {"type": "text", "text": str(date_str)[:60]},
+                        {"type": "text", "text": str(time_str)[:60]},
+                        {"type": "text", "text": str(place_str)[:60]},
+                        {"type": "text", "text": str(salesperson_name)[:60]},
+                    ],
+                },
+                {
+                    "type": "button",
+                    "sub_type": "quick_reply",
+                    "index": "0",
+                    "parameters": [{"type": "payload", "payload": approve_payload}],
+                },
+                {
+                    "type": "button",
+                    "sub_type": "quick_reply",
+                    "index": "1",
+                    "parameters": [{"type": "payload", "payload": reject_payload}],
+                },
+            ]
+            sender.send_template(
+                to=contact_number,
+                template_name=template_name,
+                language_code=template_lang,
+                components=components,
+            )
+            logger.info(
+                "[WA SALES PLAN] Sent template '%s' confirmation for plan %s to %s",
+                template_name, plan.id, contact_number,
+            )
+            return True
+        except Exception as exc:
+            logger.warning(
+                "[WA SALES PLAN] Template '%s' failed for plan %s (%s) — falling back to interactive buttons.",
+                template_name, plan.id, exc,
+            )
+
+    # 2. Fallback to Interactive Quick-Reply Buttons
+    try:
+        from core.utils import _get_sender
+        sender = _get_sender()
+        sender.send_interactive_buttons(
+            to=contact_number,
+            body_text=body_text,
+            buttons=[
+                {"id": approve_payload, "title": "Confirm"},
+                {"id": reject_payload, "title": "Reject"},
+            ],
+            footer_text="Insight Institute of Professional Studies",
+        )
+        logger.info(
+            "[WA SALES PLAN] Sent interactive buttons confirmation for plan %s to %s",
+            plan.id, contact_number,
+        )
+        return True
+    except Exception as exc:
+        logger.warning(
+            "[WA SALES PLAN] Interactive buttons failed for plan %s (%s) — falling back to text.",
+            plan.id, exc,
+        )
+
+    # 3. Fallback to plain text message
+    try:
+        text_fallback = (
+            f"{body_text}\n\n"
+            f"Reply 'Confirm' to approve or 'Reject' to decline."
+        )
+        send_whatsapp_text(to=contact_number, body=text_fallback)
+        logger.info(
+            "[WA SALES PLAN] Sent text confirmation fallback for plan %s to %s",
+            plan.id, contact_number,
+        )
+        return True
+    except Exception as exc:
+        logger.error(
+            "[WA SALES PLAN] Failed all WhatsApp sends for plan %s to %s: %s",
+            plan.id, contact_number, exc,
+        )
+        return False
+
+
+def parse_sales_plan_approval_payload(payload_str, text_str=""):
+    """
+    Parse WhatsApp button payload or text reply for a SalesDailyPlan approval.
+    Returns:
+      - (action, plan_uuid_str) when payload carries an explicit plan UUID
+      - (action, None) when a simple static quick-reply ('Confirm', 'Approve', 'Reject') is sent
+      - (None, None) when the message is unrelated
+    """
+    import uuid
+
+    candidates = [str(payload_str or "").strip(), str(text_str or "").strip()]
+    action = None
+    plan_id = None
+
+    approve_prefixes = (
+        "sales_plan_approve:",
+        "sales_plan_confirm:",
+        "sales_plan_approve_",
+        "sales_plan_confirm_",
+        "approve_sales_plan_",
+        "confirm_sales_plan_",
+    )
+    reject_prefixes = (
+        "sales_plan_reject:",
+        "sales_plan_decline:",
+        "sales_plan_reject_",
+        "sales_plan_decline_",
+        "reject_sales_plan_",
+        "decline_sales_plan_",
+    )
+
+    for s in candidates:
+        if not s:
+            continue
+        s_lower = s.lower()
+        for pref in approve_prefixes:
+            if s_lower.startswith(pref):
+                action = "confirm"
+                plan_id = s[len(pref):].strip()
+                break
+        if action:
+            break
+        for pref in reject_prefixes:
+            if s_lower.startswith(pref):
+                action = "reject"
+                plan_id = s[len(pref):].strip()
+                break
+        if action:
+            break
+
+    if plan_id:
+        try:
+            plan_id = str(uuid.UUID(plan_id))
+        except (ValueError, TypeError):
+            return None, None
+        return action, plan_id
+
+    # Support simple static Quick-Reply button labels / plain-text replies
+    for s in candidates:
+        if not s:
+            continue
+        cleaned = s.strip().lower()
+        if cleaned in ("confirm", "confirmed", "approve", "approved", "confirm schedule", "approve plan", "yes"):
+            return "confirm", None
+        if cleaned in ("reject", "rejected", "decline", "declined", "reject schedule", "reject plan", "no"):
+            return "reject", None
+
+    return None, None
+
+
+def apply_sales_plan_contact_decision(plan, action: str, reason: str = "", sender_wa_id: str = ""):
+    """
+    Applies a contact person's 'confirm' or 'reject' decision to a SalesDailyPlan,
+    updates linked activities, sends WhatsApp confirmation back to the contact person,
+    and notifies the salesperson (in-app + WhatsApp).
+    """
+    from django.utils import timezone
+    from chat.notifications import send_system_notification, send_whatsapp_text
+
+    if plan.status in ('confirmed', 'rejected', 'cancelled', 'completed'):
+        return False, f"This schedule is already {plan.get_status_display().lower()}."
+
+    now = timezone.now()
+    activity = plan.activities.exclude(target_number='').first() or plan.activities.first()
+    event_label, date_str, time_str, place_str, salesperson_name = _format_plan_schedule_for_whatsapp(
+        plan, activity=activity
+    )
+    contact_name = (activity.target_name if activity and activity.target_name else '') or 'Contact Person'
+
+    if action == 'confirm':
+        plan.status = 'confirmed'
+        plan.contact_approval_status = 'confirmed'
+        plan.contact_responded_at = now
+        plan.save(update_fields=['status', 'contact_approval_status', 'contact_responded_at', 'updated_at'])
+
+        contact_reply = (
+            f"Thank you, {contact_name}! Your *{event_label}* on *{date_str}* "
+            f"({time_str}) at {place_str} has been *Confirmed*."
+        )
+        notif_title = f"Plan Confirmed: {event_label}"
+        notif_body = (
+            f"{contact_name} has CONFIRMED the {event_label} scheduled for "
+            f"{date_str} ({time_str}) at {place_str}."
+        )
+        sales_wa_body = (
+            f"Hello {salesperson_name},\n\n"
+            f"Good news! *{contact_name}* has *CONFIRMED* your scheduled *{event_label}*:\n"
+            f"Date: {date_str}\n"
+            f"Timing: {time_str}\n"
+            f"Venue: {place_str}"
+        )
+        result_msg = "Plan confirmed successfully."
+    else:
+        plan.status = 'rejected'
+        plan.contact_approval_status = 'rejected'
+        plan.contact_responded_at = now
+        if reason:
+            plan.contact_rejection_reason = reason
+        plan.save(update_fields=[
+            'status', 'contact_approval_status', 'contact_responded_at',
+            'contact_rejection_reason', 'updated_at',
+        ])
+        # Mark linked activities cancelled so they do not auto-start or show as active
+        plan.activities.exclude(status='cancelled').update(status='cancelled')
+
+        contact_reply = (
+            f"Thank you for letting us know, {contact_name}. The *{event_label}* on "
+            f"*{date_str}* ({time_str}) has been marked as *Rejected*. "
+            f"Our team ({salesperson_name}) will reach out to reschedule if needed."
+        )
+        notif_title = f"Plan Rejected: {event_label}"
+        notif_body = (
+            f"{contact_name} has REJECTED the {event_label} scheduled for "
+            f"{date_str} ({time_str}) at {place_str}."
+        )
+        sales_wa_body = (
+            f"Hello {salesperson_name},\n\n"
+            f"*{contact_name}* has *REJECTED* your scheduled *{event_label}*:\n"
+            f"Date: {date_str}\n"
+            f"Timing: {time_str}\n"
+            f"Venue: {place_str}\n\n"
+            f"Please follow up to reschedule."
+        )
+        result_msg = "Plan rejected."
+
+    reply_to_phone = sender_wa_id or (activity.target_number if activity else '')
+    if reply_to_phone:
+        try:
+            send_whatsapp_text(to=reply_to_phone, body=contact_reply)
+        except Exception as exc:
+            logger.error("[WA SALES PLAN] Failed sending confirmation reply to %s: %s", reply_to_phone, exc)
+
+    if plan.user_id:
+        try:
+            send_system_notification(
+                user_id=str(plan.user_id),
+                title=notif_title,
+                body=notif_body,
+                metadata={
+                    'module': 'sales',
+                    'type': f'sales_plan_{plan.status}',
+                    'plan_id': str(plan.id),
+                    'status': plan.status,
+                    'contact_name': contact_name,
+                    'plan_date': str(plan.plan_date),
+                    'skip_whatsapp': True,
+                },
+                notification_type='sales',
+            )
+        except Exception as exc:
+            logger.error("[WA SALES PLAN] Failed sending in-app notification to %s: %s", plan.user_id, exc)
+
+        if getattr(plan.user, 'phone', None):
+            try:
+                send_whatsapp_text(to=plan.user.phone, body=sales_wa_body, user_id=str(plan.user_id))
+            except Exception as exc:
+                logger.error("[WA SALES PLAN] Failed sending WhatsApp update to salesperson %s: %s", plan.user_id, exc)
+
+    return True, result_msg
+
+
+def handle_sales_plan_whatsapp_approval(sender_wa_id, payload_str, text_str=""):
+    """
+    WhatsApp webhook handler for contact person Confirm / Reject replies
+    on scheduled SalesDailyPlan events (seminars, meetings, school visits, etc.).
+    Returns True if the incoming message was handled as a sales plan response,
+    False otherwise so other handlers can process it.
+    """
+    from chat.notifications import send_whatsapp_text
+    from .models import SalesDailyPlan
+
+    action, plan_id = parse_sales_plan_approval_payload(payload_str, text_str)
+    if not action:
+        return False
+
+    plan = None
+    if plan_id:
+        try:
+            plan = SalesDailyPlan.objects.select_related('user').prefetch_related('activities').get(id=plan_id)
+        except (SalesDailyPlan.DoesNotExist, ValueError, TypeError):
+            logger.warning("[WA SALES PLAN] SalesDailyPlan id=%s not found.", plan_id)
+            send_whatsapp_text(to=sender_wa_id, body="Scheduled plan not found.")
+            return True
+
+        # Verify sender phone matches the linked activity's target_number
+        allowed_numbers = [act.target_number for act in plan.activities.all() if act.target_number]
+
+        if allowed_numbers and not any(_phones_match(sender_wa_id, num) for num in allowed_numbers):
+            logger.warning(
+                "[WA SALES PLAN] Unauthorized sender %s tried to %s plan %s (expected %s)",
+                sender_wa_id, action, plan.id, allowed_numbers,
+            )
+            send_whatsapp_text(
+                to=sender_wa_id,
+                body="Sorry, your phone number does not match the contact registered for this scheduled event.",
+            )
+            return True
+    else:
+        # Static button text ('Confirm'/'Reject') without UUID — look up latest pending_approval
+        # plan whose linked activity target_number matches sender_wa_id.
+        pending_plans = (
+            SalesDailyPlan.objects.filter(status='pending_approval')
+            .select_related('user')
+            .prefetch_related('activities')
+            .order_by('-created_at')
+        )
+        for candidate in pending_plans:
+            candidate_numbers = [act.target_number for act in candidate.activities.all() if act.target_number]
+            if any(_phones_match(sender_wa_id, num) for num in candidate_numbers):
+                plan = candidate
+                break
+
+        if plan is None:
+            # Not a pending sales plan for this sender — let other webhook handlers try
+            return False
+
+    if plan.status in ('confirmed', 'rejected', 'cancelled', 'completed'):
+        send_whatsapp_text(
+            to=sender_wa_id,
+            body=f"This scheduled event has already been marked as {plan.get_status_display().lower()}.",
+        )
+        return True
+
+    apply_sales_plan_contact_decision(plan, action=action, sender_wa_id=sender_wa_id)
+    return True
+
+

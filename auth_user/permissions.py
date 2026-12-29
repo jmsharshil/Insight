@@ -33,7 +33,7 @@ import re
 ROLE_PERMISSIONS = {
     'super_admin': {
         'default_modules': ['support', 
-            'crm', 'students', 'courses_batches', 'timetable', 'attendance',
+            'crm', 'calendar', 'students', 'courses_batches', 'timetable', 'attendance',
             'fees', 'exams', 'results', 'faculty', 'leave', 'chat',
             'inventory', 'notifications', 'audit_logs', 'payroll',
             'settings', 'users', 'reimbursements', 'incentives',
@@ -43,7 +43,7 @@ ROLE_PERMISSIONS = {
     },
     'branch_manager': {
         'default_modules': ['support', 
-            'crm', 'students', 'courses_batches', 'timetable', 'attendance',
+            'crm', 'calendar', 'students', 'courses_batches', 'timetable', 'attendance',
             'fees', 'exams', 'results', 'faculty', 'payroll', 'leave',
             'chat', 'notifications', 'audit_logs', 'settings', 'reimbursements', 'incentives',
         ],
@@ -68,27 +68,27 @@ ROLE_PERMISSIONS = {
         'canExport': False,
     },
     'front_desk': {
-        'default_modules': ['support', 'crm', 'fees', 'payroll', 'settings', 'attendance', 'notifications', 'leave', 'reimbursements', 'incentives'],
+        'default_modules': ['support', 'crm', 'calendar', 'fees', 'payroll', 'settings', 'attendance', 'notifications', 'leave', 'reimbursements', 'incentives'],
         'canDelete': False,
         'canExport': False,
     },
     'counsellor': {
-        'default_modules': ['support', 'crm', 'students', 'payroll', 'settings', 'attendance', 'notifications', 'leave', 'reimbursements', 'incentives'],
+        'default_modules': ['support', 'crm', 'calendar', 'students', 'payroll', 'settings', 'attendance', 'notifications', 'leave', 'reimbursements', 'incentives'],
         'canDelete': False,
         'canExport': False,
     },
     'tele_caller': {
-        'default_modules': ['support', 'crm', 'payroll', 'settings', 'attendance', 'notifications', 'leave', 'reimbursements', 'inventory', 'incentives'],
+        'default_modules': ['support', 'crm', 'calendar', 'payroll', 'settings', 'attendance', 'notifications', 'leave', 'reimbursements', 'inventory', 'incentives'],
         'canDelete': False,
         'canExport': False,
     },
     'sales_senior_executive': {
-        'default_modules': ['support', 'crm', 'payroll', 'settings', 'attendance', 'notifications', 'leave', 'reimbursements', 'inventory', 'incentives'],
+        'default_modules': ['support', 'crm', 'calendar', 'payroll', 'settings', 'attendance', 'notifications', 'leave', 'reimbursements', 'inventory', 'incentives'],
         'canDelete': False,
         'canExport': True,
     },
     'sales_executive': {
-        'default_modules': ['support', 'crm', 'payroll', 'settings', 'attendance', 'notifications', 'leave', 'reimbursements', 'inventory', 'incentives'],
+        'default_modules': ['support', 'crm', 'calendar', 'payroll', 'settings', 'attendance', 'notifications', 'leave', 'reimbursements', 'inventory', 'incentives'],
         'canDelete': False,
         'canExport': False,
     },
@@ -102,13 +102,13 @@ ROLE_PERMISSIONS = {
         'canExport': True,
     },
     'senior_tele_caller': {
-        'default_modules': ['support', 'crm', 'payroll', 'settings', 'attendance', 'notifications', 'leave', 'reimbursements', 'inventory', 'incentives'],
+        'default_modules': ['support', 'crm', 'calendar', 'payroll', 'settings', 'attendance', 'notifications', 'leave', 'reimbursements', 'inventory', 'incentives'],
         'canDelete': False,
         'canExport': True,
     },
     'cmo': {
         'default_modules': ['support', 
-            'crm', 'students', 'courses_batches', 'timetable', 'attendance',
+            'crm', 'calendar', 'students', 'courses_batches', 'timetable', 'attendance',
             'fees', 'exams', 'results', 'reports', 'dashboard', 'notifications',
             'settings', 'leave', 'reimbursements', 'incentives',
         ],
@@ -116,7 +116,7 @@ ROLE_PERMISSIONS = {
         'canExport': True,
     },
     'associate_bdm': {
-        'default_modules': ['support', 'crm', 'payroll', 'settings', 'attendance', 'notifications', 'leave', 'reimbursements', 'inventory', 'incentives'],
+        'default_modules': ['support', 'crm', 'calendar', 'payroll', 'settings', 'attendance', 'notifications', 'leave', 'reimbursements', 'inventory', 'incentives'],
         'canDelete': False,
         'canExport': True,
     },
@@ -196,6 +196,8 @@ ROLE_PERMISSIONS = {
 
 URL_MODULE_MAP = [
     # Auth endpoints — always allowed (handled by bypass list)
+    # Sales Calendar
+    (r'^api/v1/sales/calendar/', 'calendar'),
     # CRM / Leads
     (r'^api/v1/leads/', 'crm'),
     (r'^api/v1/admissions/', 'crm'),

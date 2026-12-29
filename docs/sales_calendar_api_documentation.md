@@ -6,13 +6,21 @@
 
 ---
 
-## Role-Based Visibility Rules
+## Role-Based Visibility & RBAC Module (`calendar`)
+
+- **RBAC Module Key:** `calendar` (mapped to `^api/v1/sales/calendar/` in `auth_user/permissions.py`)
+- **Default Roles with `calendar` access:**
+  - Full-detail viewers: `super_admin`, `cmo`, `branch_manager`
+  - Restricted sales viewers: `sales_senior_executive`, `sales_executive`, `tele_caller`, `senior_tele_caller`, `associate_bdm`, `counsellor`, `front_desk`
+- **Add User / Update User (`accessible_modules`):**
+  - Ticking `"calendar"` in `accessible_modules` for **any** user (e.g. `faculty`, `accountant`, `admin_executive`) immediately grants them access to the calendar endpoints (restricted name + timing view, unless their role is `super_admin`, `cmo`, or `branch_manager`).
+  - Unticking `"calendar"` from a user's `accessible_modules` revokes access (`403 Forbidden`).
 
 | Role Group | Roles | Calendar Scope | `can_view_details` | What They See |
 | :--- | :--- | :--- | :---: | :--- |
-| **Full Detail Viewers** | `super_admin`, `cmo`, `branch_manager` (and superusers) | Full organization calendar (all salespersons' events) | `true` | Complete event details on both monthly and date-click endpoints (venue, description, seminar details, target contact, photos, odometer, reminders, attendance, etc.) |
-| **Restricted Sales Viewers** | `sales_executive`, `sales_senior_executive`, `counsellor`, `tele_caller`, `senior_tele_caller`, `telecaller`, `associate_bdm`, `front_desk`, `receptionist`, `sales`, `accountant`, `admin_senior_executive`, `admin_executive` | Full organization calendar (including events created by **other** salespersons) | `false` | **Only event name/type, timing, dates, status, and creator name** on both monthly and date-click endpoints. All sensitive details are omitted. |
-| **Other Roles** | Roles outside sales/management | — | — | `403 Forbidden` |
+| **Full Detail Viewers** | `super_admin`, `cmo`, `branch_manager` (and superusers) | Full organization calendar (all salespersons' events) | `true` | Complete event details on both monthly and date-click endpoints (venue, description, seminar details, contact name/number & approval status, photos, odometer, reminders, attendance, etc.) |
+| **Restricted Viewers** | Sales roles (`sales_executive`, `sales_senior_executive`, `counsellor`, `tele_caller`, `senior_tele_caller`, `associate_bdm`, `front_desk`) + any user with `"calendar"` ticked in `accessible_modules` | Full organization calendar (including events created by **other** salespersons) | `false` | **Only event name/type, timing, dates, status, and creator name** on both monthly and date-click endpoints. All sensitive details are omitted. |
+| **Without `calendar` Module** | Any role without `"calendar"` in `accessible_modules` / default modules | — | — | `403 Forbidden` |
 
 > **Frontend Tip:** Use the top-level or per-event `can_view_details` boolean to decide whether to show the full event detail drawer/modal or a read-only timing/name card when a user clicks a calendar date.
 
@@ -23,7 +31,7 @@
 Returns all scheduled events, seminars, education fairs/exhibitions, school visits, and standalone sales activities for a given month, grouped by date.
 
 - **Endpoint:** `GET /api/v1/sales/calendar/`
-- **Default behavior:** If `year` and `month` are omitted, returns the **current month**. Cancelled events are excluded by default unless `include_cancelled=true` or `status=cancelled` is passed. Auto-generated `"Daily Field Operations"` check-in containers are always excluded.
+- **Default behavior:** If `year` and `month` are omitted, returns the **current month**. Both `cancelled` and `rejected` events are excluded by default unless `include_cancelled=true` or `status=cancelled` / `status=rejected` is passed. Auto-generated `"Daily Field Operations"` check-in containers are always excluded.
 - **Multi-day events:** Events with `from_date`–`to_date` or per-day `SalesDailyActivityTiming` entries appear on every day they span within the requested month (clamped to `[start_date, end_date]`), using each day's specific `start_time`/`end_time` when configured.
 
 ### Query Parameters
@@ -33,7 +41,7 @@ Returns all scheduled events, seminars, education fairs/exhibitions, school visi
 | `month` | string / int | No | Accepts `YYYY-MM` (e.g. `2026-12`) **or** month number `1`–`12` (paired with `year`). Defaults to current month. |
 | `year` | int | No | 4-digit year (e.g. `2026`). Defaults to current year. Ignored if `month` is in `YYYY-MM` format. |
 | `type` | string | No | Case-insensitive substring filter on event type or activity name (e.g. `seminar`, `fair`, `exhibition`, `school`). |
-| `status` | string | No | Filter by status (`scheduled`, `completed`, `cancelled`, `pending`, `ongoing`). |
+| `status` | string | No | Filter by status (`pending_approval`, `scheduled`, `confirmed`, `completed`, `rejected`, `cancelled`, `pending`, `ongoing`). |
 | `include_cancelled` | boolean | No | Pass `true` / `1` / `yes` to include cancelled events. Default: `false`. |
 | `user_id` | UUID | No | Filter events created by a specific salesperson. |
 | `branch_id` | UUID | No | Filter events by the salesperson's branch. |
@@ -503,10 +511,57 @@ Returns `200 OK` with all events scheduled on that date across the organization,
 }
 ```
 
-### `403 Forbidden` — Unauthorized Role
+### `403 Forbidden` — Unauthorized Role / Missing `calendar` Module
 
 ```json
 {
-  "detail": "Only sales staff and managers can access the sales events calendar."
+  "detail": "Access denied. You do not have access to the calendar module."
 }
 ```
+
+---
+
+## 3. Contact Person WhatsApp Approval Workflow (Plan Confirmation)
+
+When a salesperson creates a plan (`POST /api/v1/sales/plans/`) or updates it (`PATCH /api/v1/sales/plans/<uuid>/`) with the existing **`target_name`** and **`target_number`** fields (either at top-level or inside `activities`):
+
+1. **Initial Status:**
+   - If `target_number` is provided → `status = "pending_approval"`, `contact_approval_status = "pending"`, and a WhatsApp message with **Confirm** / **Reject** buttons is sent to `target_number`.
+   - If `target_number` is not provided → `status = "scheduled"`, `contact_approval_status = "not_required"`.
+2. **When the Contact Person Replies on WhatsApp:**
+   - **Tap Confirm / Approve** → `status = "confirmed"`, `contact_approval_status = "confirmed"`, `contact_responded_at` is recorded, confirmation WhatsApp is sent back, and the salesperson receives an in-app + WhatsApp notification.
+   - **Tap Reject** → `status = "rejected"`, `contact_approval_status = "rejected"`, linked activities are marked `cancelled` (so they do not auto-start or block rescheduling the time slot), and the salesperson receives an in-app + WhatsApp notification. Rejected plans are hidden from the calendar by default.
+
+### Meta WhatsApp Template Setup Guide
+
+Create the following **Utility** template in **Meta Business Manager → WhatsApp Manager → Message Templates → Create Template**:
+
+- **Category:** `Utility`
+- **Template Name:** `sales_plan_confirmation`
+- **Language:** `English` (`en`)
+- **Header:** None *(optional: Text header `Schedule Confirmation`)*
+- **Body Text (exact 6 variables):**
+  ```text
+  Hello {{1}},
+
+  We have scheduled a {{2}} with you:
+  Date: {{3}}
+  Timing: {{4}}
+  Venue: {{5}}
+  Coordinator: {{6}}
+
+  Please confirm or reject this schedule using the buttons below.
+  ```
+- **Sample Values for Meta Review:**
+  - `{{1}}` → `Principal Desai` *(Contact Name)*
+  - `{{2}}` → `Seminar` *(Event Type / Name)*
+  - `{{3}}` → `10 Dec 2026` *(Date / Date Range)*
+  - `{{4}}` → `10:00 AM - 12:00 PM` *(Timing)*
+  - `{{5}}` → `St. Xavier High School` *(Venue / Place)*
+  - `{{6}}` → `Rahul Sharma` *(Salesperson Name)*
+- **Buttons (2 Quick Reply Buttons):**
+  1. Button 1 (Quick Reply): **`Confirm`**
+  2. Button 2 (Quick Reply): **`Reject`**
+- **Code Configuration (no `.env` needed):**
+  - `SALES_PLAN_CONFIRMATION_TEMPLATE = "sales_plan_confirmation"` and `SALES_PLAN_CONFIRMATION_LANG = "en"` are configured directly in `leads/utils.py`.
+  - If the template is not yet approved on Meta, the backend automatically falls back to WhatsApp Interactive Confirm/Reject buttons, and to plain-text fallback if needed.

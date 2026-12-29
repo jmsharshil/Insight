@@ -380,29 +380,47 @@ class SchoFeeClient:
         self,
         *,
         course_name: str,
-        course_code: str,
+        course_short_description: str,
+        course_tenure: int,
         course_fees: Union[int, float],
-        max_emi_months: int,
+        number_of_emis: List[int],
+        course_type: int = 1,
+        is_it_job_guaranteed: bool = False,
+        is_active: bool = True,
         idempotency_key: Optional[str] = None,
         extra_payload: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         POST /v1/courses (configurable via settings.SCHOFEE_CREATE_COURSE_ENDPOINT)
-        Creates a month-wise course on SchoFee for a FeeStructureMonthPlan.
+        Creates a month-wise course on SchoFee matching SchoFee's B2B payload:
+          {
+            "courseName": "...",
+            "courseShortDescription": "...",
+            "courseTenure": 6,
+            "courseFees": 30000,
+            "courseType": 1,
+            "isItJobGuaranteed": false,
+            "isActive": true,
+            "numberOfEmis": [6]
+          }
         """
         endpoint = getattr(settings, "SCHOFEE_CREATE_COURSE_ENDPOINT", "courses")
         payload: Dict[str, Any] = {
-            "courseName": course_name,
-            "courseCode": course_code,
-            "courseFees": float(course_fees),
-            "maxEmiMonths": int(max_emi_months),
+            "courseName": str(course_name),
+            "courseShortDescription": str(course_short_description),
+            "courseTenure": int(course_tenure),
+            "courseFees": int(round(float(course_fees))),
+            "courseType": int(course_type),
+            "isItJobGuaranteed": bool(is_it_job_guaranteed),
+            "isActive": bool(is_active),
+            "numberOfEmis": [int(m) for m in number_of_emis],
         }
         if extra_payload:
             payload.update(extra_payload)
         return self._request(
             "POST",
             endpoint,
-            json_body=payload,
+            json_data=payload,
             idempotency_key=idempotency_key,
         )
 
