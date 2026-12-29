@@ -304,8 +304,13 @@ class WhatsAppWebhookView(View):
         )
 
     def _on_interactive_reply(self, sender_wa_id, sender_name, interactive_data, msg_id):
-        """Handle interactive message replies (button_reply or list_reply)."""
-        reply_type = interactive_data.get('type')  # "button_reply" or "list_reply"
+        """Handle interactive message replies (button_reply, list_reply, or nfm_reply for Flows)."""
+        reply_type = interactive_data.get('type')  # "button_reply", "list_reply", or "nfm_reply"
+
+        if reply_type == 'nfm_reply':
+            self._on_flow_reply(sender_wa_id, sender_name, interactive_data.get('nfm_reply', {}), msg_id)
+            return
+
         reply_data = interactive_data.get(reply_type, {})
         reply_id = reply_data.get('id', '')
         reply_title = reply_data.get('title', '')
@@ -340,6 +345,51 @@ class WhatsAppWebhookView(View):
                 handled = handle_admission_payment_whatsapp_approval(sender_wa_id, reply_id, reply_title)
         except Exception as e:
             logger.error("[WHATSAPP WEBHOOK] Error in interactive approval handler: %s", e)
+
+    def _on_flow_reply(self, sender_wa_id, sender_name, nfm_reply, msg_id):
+        """Handle WhatsApp Flows submission (`interactive.type == 'nfm_reply'`)."""
+        raw_json = nfm_reply.get('response_json', '{}')
+        if isinstance(raw_json, dict):
+            response_data = raw_json
+        else:
+            try:
+                response_data = json.loads(raw_json or '{}')
+            except (json.JSONDecodeError, TypeError, ValueError):
+                logger.warning(
+                    "[WHATSAPP WEBHOOK] Could not parse nfm_reply response_json from %s: %r",
+                    sender_wa_id, raw_json,
+                )
+                response_data = {}
+
+        logger.info(
+            "[WHATSAPP] Flow reply from %s (%s): payload=%s",
+            sender_wa_id, sender_name, response_data,
+        )
+
+        self._log_whatsapp_message(
+            sender_wa_id=sender_wa_id,
+            sender_name=sender_name,
+            msg_type='interactive',
+            content=f"[Flow] {json.dumps(response_data, ensure_ascii=False)}",
+            msg_id=msg_id,
+            extra_data={
+                'reply_type': 'nfm_reply',
+                'name': nfm_reply.get('name', ''),
+                'body': nfm_reply.get('body', ''),
+                'response_json': response_data,
+            },
+        )
+
+        try:
+            from leads.utils import handle_inquiry_feedback_flow_response
+            handle_inquiry_feedback_flow_response(
+                sender_wa_id=sender_wa_id,
+                sender_name=sender_name,
+                response_data=response_data,
+                msg_id=msg_id,
+            )
+        except Exception as e:
+            logger.error("[WHATSAPP WEBHOOK] Error in flow feedback handler: %s", e)
 
     def _on_button_reply(self, sender_wa_id, sender_name, button_data, msg_id):
         """Handle template quick-reply button responses."""

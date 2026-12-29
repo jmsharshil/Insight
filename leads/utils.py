@@ -51,7 +51,7 @@ class LeadService:
             form_type = validated_data.get('form_type')
             # Inquiry forms start in 'visited' status; an Admission is still
             # auto-created below so the student receives the admission-form link
-            # along with the brochure and video WhatsApp messages.
+            # along with the brochure, video, and feedback WhatsApp messages.
             initial_stage = 'visited' if form_type == 'inquiry' else STAGE_NEW
             validated_data['current_stage'] = initial_stage
 
@@ -140,6 +140,13 @@ class LeadService:
                 except Exception as _exc:
                     logger.error(
                         f"send_contact_form_video_whatsapp failed for inquiry lead {lead.id}: {_exc}"
+                    )
+                    # Non-fatal — the lead was created successfully.
+                try:
+                    LeadService.send_inquiry_feedback_whatsapp(lead, delay_seconds=9)
+                except Exception as _exc:
+                    logger.error(
+                        f"send_inquiry_feedback_whatsapp failed for inquiry lead {lead.id}: {_exc}"
                     )
                     # Non-fatal — the lead was created successfully.
             elif form_type == 'contact':
@@ -282,6 +289,63 @@ class LeadService:
         )
         logger.info(
             f"Queued contact video WhatsApp template 'contact_form_video_' "
+            f"for lead {lead.id} ({phone}) with {delay_seconds}s delay, task={task_id}"
+        )
+        return task_id
+
+    @staticmethod
+    def send_inquiry_feedback_whatsapp(lead, delay_seconds: int = 9):
+        """
+        Send the Meta WhatsApp Flow feedback template (`customer_feedback_rating`)
+        after an inquiry form is submitted so the student can rate their experience.
+        """
+        phone = (getattr(lead, 'phone_student', None) or '').strip()
+        if not phone:
+            logger.info(f"Lead {lead.id} has no phone_student; skipping inquiry feedback WhatsApp.")
+            return None
+
+        from chat.notifications import send_whatsapp_with_fallback
+
+        components = [
+            {
+                "type": "button",
+                "sub_type": "flow",
+                "index": "0",
+                "parameters": [
+                    {
+                        "type": "action",
+                        "action": {
+                            "flow_token": f"lead_feedback_{lead.id}",
+                        },
+                    }
+                ],
+            }
+        ]
+
+        fallback_body = (
+            "Hello,\n\n"
+            "Thank you for your recent interaction with us.\n\n"
+            "We would appreciate your feedback regarding your experience. "
+            "Your feedback will help us understand your experience and maintain our service quality.\n\n"
+            "Thank you."
+        )
+
+        task_id = send_whatsapp_with_fallback(
+            to=phone,
+            template_name="customer_feedback_rating",
+            language_code="en",
+            components=components,
+            delay_seconds=delay_seconds,
+            fallback_body=fallback_body,
+            notification_type='leads',
+            metadata={
+                'type': 'inquiry_feedback_rating',
+                'lead_id': str(lead.id),
+                'form_type': lead.form_type,
+            },
+        )
+        logger.info(
+            f"Queued inquiry feedback WhatsApp Flow template 'customer_feedback_rating' "
             f"for lead {lead.id} ({phone}) with {delay_seconds}s delay, task={task_id}"
         )
         return task_id
@@ -1560,3 +1624,110 @@ def handle_sales_attendance_whatsapp_approval(sender_wa_id, payload_str, text_st
         return True
 
     return False
+
+
+def handle_inquiry_feedback_flow_response(
+    *,
+    sender_wa_id: str,
+    sender_name: str,
+    response_data: dict,
+    msg_id: str = None,
+):
+    """
+    Persist a submitted WhatsApp Flow feedback response (`customer_feedback_rating`)
+    into `LeadFeedback`.
+
+    Resolves the linked `Lead` by:
+      1. `flow_token` (e.g. `lead_feedback_<lead_id>`)
+      2. Fallback: latest Lead matching `sender_wa_id` (preferring `form_type='inquiry'`)
+
+    Returns the saved `LeadFeedback` instance if this payload looks like a feedback
+    submission, or `None` otherwise.
+    """
+    import re
+    from django.db.models import Q
+    from core.utils import normalize_wa_phone
+    from .models import LeadFeedback
+
+    if not isinstance(response_data, dict):
+        return None
+
+    flow_token = str(response_data.get('flow_token') or '').strip()
+    is_feedback_flow = flow_token.startswith('lead_feedback_') or any(
+        key in response_data for key in ('rating', 'recommend', 'suggestion')
+    )
+    if not is_feedback_flow:
+        return None
+
+    # 1. Resolve Lead via flow_token ("lead_feedback_<id>")
+    lead = None
+    token_match = re.match(r'^lead_feedback_(\d+)$', flow_token)
+    if token_match:
+        lead = Lead.objects.filter(id=int(token_match.group(1))).first()
+
+    # 2. Fallback: match most recent Lead by sender phone number (inquiry first)
+    if lead is None and sender_wa_id:
+        digits, phone_10 = normalize_wa_phone(sender_wa_id)
+        if digits:
+            phone_q = (
+                Q(phone_student=sender_wa_id)
+                | Q(phone_student=digits)
+                | Q(phone_student=f'+{digits}')
+            )
+            if phone_10:
+                phone_q |= (
+                    Q(phone_student=phone_10)
+                    | Q(phone_student=f'0{phone_10}')
+                    | Q(phone_student=f'91{phone_10}')
+                    | Q(phone_student=f'+91{phone_10}')
+                    | Q(phone_student__endswith=phone_10)
+                )
+            lead = (
+                Lead.objects.filter(phone_q, form_type='inquiry').order_by('-created_at').first()
+                or Lead.objects.filter(phone_q).order_by('-created_at').first()
+            )
+
+    # 3. Parse recommend / rating / suggestion cleanly
+    raw_recommend = str(response_data.get('recommend') or '').strip().lower()
+    recommend = raw_recommend if raw_recommend in ('yes', 'no') else ''
+
+    rating = None
+    raw_rating = response_data.get('rating')
+    if raw_rating is not None and str(raw_rating).strip() != '':
+        rating_match = re.search(r'[1-5]', str(raw_rating))
+        if rating_match:
+            rating = int(rating_match.group(0))
+
+    suggestion = str(response_data.get('suggestion') or '').strip()
+
+    defaults = {
+        'lead': lead,
+        'sender_wa_id': str(sender_wa_id or '').strip(),
+        'sender_name': str(sender_name or '').strip(),
+        'flow_token': flow_token,
+        'recommend': recommend,
+        'rating': rating,
+        'suggestion': suggestion,
+        'raw_response': response_data,
+    }
+
+    if msg_id:
+        feedback, created = LeadFeedback.objects.get_or_create(
+            wa_message_id=msg_id,
+            defaults=defaults,
+        )
+    else:
+        feedback = LeadFeedback.objects.create(**defaults)
+        created = True
+
+    logger.info(
+        "[WA FEEDBACK] %s LeadFeedback id=%s lead=%s rating=%s recommend=%s from=%s",
+        "Saved" if created else "Duplicate skipped",
+        feedback.id,
+        feedback.lead_id,
+        feedback.rating,
+        feedback.recommend,
+        sender_wa_id,
+    )
+    return feedback
+

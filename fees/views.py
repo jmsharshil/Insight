@@ -23,6 +23,7 @@ from .models import (
 )
 from .serializers import (
     FeeStructureListSerializer, FeeStructureDetailSerializer, FeeStructureCreateUpdateSerializer,
+    FeeStructureMonthPlanSerializer,
     StudentFeeListSerializer, StudentFeeDetailSerializer, StudentFeeCreateUpdateSerializer,
     InstallmentPlanListSerializer, InstallmentPlanCreateSerializer, InstallmentPlanApproveSerializer,
     InstallmentItemSerializer,
@@ -61,7 +62,7 @@ class FeeStructureListView(APIView):
         return super().get_permissions()
 
     def get(self, request):
-        queryset = FeeStructure.objects.select_related('course', 'batch', 'level', 'syllabus').prefetch_related('student_fees', 'syllabus__modules').all()
+        queryset = FeeStructure.objects.select_related('course', 'batch', 'level', 'syllabus').prefetch_related('student_fees', 'syllabus__modules', 'month_plans').all()
         if getattr(request.user, 'organization', None):
             queryset = queryset.filter(
                 Q(course__organization=request.user.organization) |
@@ -115,7 +116,7 @@ class FeeStructureDetailView(APIView):
 
     def _get(self, request, pk):
         try:
-            queryset = FeeStructure.objects.select_related('course', 'batch', 'level', 'syllabus').prefetch_related('syllabus__modules').all()
+            queryset = FeeStructure.objects.select_related('course', 'batch', 'level', 'syllabus').prefetch_related('syllabus__modules', 'month_plans').all()
             if getattr(request.user, 'organization', None):
                 queryset = queryset.filter(
                     Q(course__organization=request.user.organization) |
@@ -148,6 +149,71 @@ class FeeStructureDetailView(APIView):
             return Response({'success': False, 'message': 'Fee structure not found.'}, status=status.HTTP_404_NOT_FOUND)
         obj.delete()
         return Response({'success': True, 'message': 'Fee structure deleted.'})
+
+
+class FeeStructureSyncSchoFeeCoursesView(APIView):
+    """
+    GET  /api/v1/fee-structures/<uuid>/sync-schofee-courses/
+         Returns month-wise sub fee structures and their ready-to-send SchoFee course payloads.
+    POST /api/v1/fee-structures/<uuid>/sync-schofee-courses/
+         Rebuilds month-wise sub fee structures from `installment_months` and syncs all N
+         month-wise courses to SchoFee in a single API call.
+    """
+
+    def _get(self, request, pk):
+        try:
+            queryset = FeeStructure.objects.select_related('course', 'batch', 'level', 'syllabus').prefetch_related('month_plans').all()
+            if getattr(request.user, 'organization', None):
+                queryset = queryset.filter(
+                    Q(course__organization=request.user.organization) |
+                    Q(batch__organization=request.user.organization)
+                )
+            return queryset.get(pk=pk)
+        except FeeStructure.DoesNotExist:
+            return None
+
+    def get(self, request, pk):
+        obj = self._get(request, pk)
+        if obj is None:
+            return Response({'success': False, 'message': 'Fee structure not found.'}, status=status.HTTP_404_NOT_FOUND)
+        from .utils import sync_fee_structure_month_plans
+        from schofee_finance.services.course_sync import build_schofee_course_payload
+        plans = sync_fee_structure_month_plans(obj)
+        return Response({
+            'success': True,
+            'data': {
+                'fee_structure_id': str(obj.id),
+                'fee_structure_name': obj.name,
+                'installment_months': obj.installment_months,
+                'month_plans': FeeStructureMonthPlanSerializer(plans, many=True).data,
+                'schofee_course_payloads': [build_schofee_course_payload(p) for p in plans],
+            },
+        })
+
+    def post(self, request, pk):
+        obj = self._get(request, pk)
+        if obj is None:
+            return Response({'success': False, 'message': 'Fee structure not found.'}, status=status.HTTP_404_NOT_FOUND)
+        from .utils import sync_fee_structure_month_plans
+        from schofee_finance.services.course_sync import sync_fee_structure_courses_to_schofee
+        sync_fee_structure_month_plans(obj)
+        force = bool(request.data.get('force', False))
+        sync_summary = sync_fee_structure_courses_to_schofee(obj, force=force)
+        plans = obj.month_plans.filter(is_active=True).order_by('months')
+        return Response({
+            'success': True,
+            'message': (
+                f"Synced {sync_summary['synced_count']} of {sync_summary['total_plans']} month-wise course(s) to SchoFee."
+                if sync_summary['enabled']
+                else f"Generated {sync_summary['total_plans']} month-wise sub fee structure(s). SchoFee Create Course API is not yet enabled."
+            ),
+            'data': {
+                'fee_structure_id': str(obj.id),
+                'fee_structure_name': obj.name,
+                'sync_summary': sync_summary,
+                'month_plans': FeeStructureMonthPlanSerializer(plans, many=True).data,
+            },
+        })
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

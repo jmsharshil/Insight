@@ -376,6 +376,36 @@ class SchoFeeClient:
             params["courseName"] = course_name
         return self._request("GET", "courses", params=params)
 
+    def create_course(
+        self,
+        *,
+        course_name: str,
+        course_code: str,
+        course_fees: Union[int, float],
+        max_emi_months: int,
+        idempotency_key: Optional[str] = None,
+        extra_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        POST /v1/courses (configurable via settings.SCHOFEE_CREATE_COURSE_ENDPOINT)
+        Creates a month-wise course on SchoFee for a FeeStructureMonthPlan.
+        """
+        endpoint = getattr(settings, "SCHOFEE_CREATE_COURSE_ENDPOINT", "courses")
+        payload: Dict[str, Any] = {
+            "courseName": course_name,
+            "courseCode": course_code,
+            "courseFees": float(course_fees),
+            "maxEmiMonths": int(max_emi_months),
+        }
+        if extra_payload:
+            payload.update(extra_payload)
+        return self._request(
+            "POST",
+            endpoint,
+            json_body=payload,
+            idempotency_key=idempotency_key,
+        )
+
     def list_banks(self) -> Dict[str, Any]:
         """
         GET /v1/banks

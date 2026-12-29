@@ -3,8 +3,15 @@ from django.test import TestCase
 from rest_framework.test import APIRequestFactory, force_authenticate
 
 from auth_user.models import Organization, User
-from leads.models import Lead, SalesDailyPlan
-from leads.views import LeadListView, LeadStatusUpdateView, SalesDailyPlanDetailView, SalesDailyPlanView
+from leads.models import Lead, LeadFeedback, SalesDailyPlan
+from leads.views import (
+    LeadDetailView,
+    LeadFeedbackListView,
+    LeadListView,
+    LeadStatusUpdateView,
+    SalesDailyPlanDetailView,
+    SalesDailyPlanView,
+)
 from leads.serializers import InquirySerializer
 
 
@@ -308,14 +315,39 @@ class ContactFormBrochureWhatsAppTests(TestCase):
             call.kwargs for call in mock_wa.call_args_list
             if call.kwargs.get('to') == '9876543215'
         ]
-        self.assertEqual(len(student_calls), 3)
+        self.assertEqual(len(student_calls), 4)
         self.assertEqual(
             [c['template_name'] for c in student_calls],
-            ['admission_process', 'contact_form_brochure__', 'contact_form_video_'],
+            [
+                'admission_process',
+                'contact_form_brochure__',
+                'contact_form_video_',
+                'customer_feedback_rating',
+            ],
         )
         self.assertEqual(student_calls[0].get('delay_seconds', 0), 0)
         self.assertEqual(student_calls[1]['delay_seconds'], 3)
         self.assertEqual(student_calls[2]['delay_seconds'], 6)
+        self.assertEqual(student_calls[3]['delay_seconds'], 9)
+        self.assertEqual(student_calls[3]['language_code'], 'en')
+        self.assertEqual(
+            student_calls[3]['components'],
+            [
+                {
+                    'type': 'button',
+                    'sub_type': 'flow',
+                    'index': '0',
+                    'parameters': [
+                        {
+                            'type': 'action',
+                            'action': {
+                                'flow_token': f'lead_feedback_{lead.id}',
+                            },
+                        }
+                    ],
+                }
+            ],
+        )
 
     def test_lead_status_change_to_converted_sends_no_whatsapp(self):
         from unittest.mock import patch
@@ -409,3 +441,155 @@ class ContactFormBrochureWhatsAppTests(TestCase):
         self.assertEqual(contact_lead.current_stage, 'converted')
         self.assertIsNotNone(contact_lead.converted_at)
         mock_wa2.assert_not_called()
+
+
+class LeadFeedbackWebhookAndAPITests(TestCase):
+    @staticmethod
+    def _meta_flow_payload(*, sender_from, sender_name, msg_id, response_dict):
+        import json
+        return {
+            "object": "whatsapp_business_account",
+            "entry": [
+                {
+                    "id": "1578699527177983",
+                    "changes": [
+                        {
+                            "field": "messages",
+                            "value": {
+                                "messaging_product": "whatsapp",
+                                "metadata": {
+                                    "display_phone_number": "918487996373",
+                                    "phone_number_id": "1168578376348442",
+                                },
+                                "contacts": [
+                                    {
+                                        "profile": {"name": sender_name},
+                                        "wa_id": sender_from,
+                                    }
+                                ],
+                                "messages": [
+                                    {
+                                        "from": sender_from,
+                                        "id": msg_id,
+                                        "timestamp": "1798461500",
+                                        "type": "interactive",
+                                        "interactive": {
+                                            "type": "nfm_reply",
+                                            "nfm_reply": {
+                                                "response_json": json.dumps(response_dict),
+                                                "body": "Sent",
+                                                "name": "flow",
+                                            },
+                                        },
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+
+    def test_webhook_stores_flow_feedback_idempotently_and_exposes_via_api(self):
+        import json
+        from unittest.mock import patch
+        from django.test import Client, override_settings
+
+        organization = Organization.objects.create(name='Feedback Org')
+        admin = User.objects.create_user(
+            username='fb-admin',
+            email='fb-admin@example.com',
+            password='password',
+            role='super_admin',
+            organization=organization,
+        )
+        lead = Lead.objects.create(
+            form_type='inquiry',
+            first_name='Karan',
+            surname='Joshi',
+            phone_student='9876543299',
+            course='cseet',
+            consent=True,
+        )
+
+        payload = self._meta_flow_payload(
+            sender_from='919876543299',
+            sender_name='Karan Joshi',
+            msg_id='wamid.feedback.001',
+            response_dict={
+                'recommend': 'yes',
+                'suggestion': 'Very helpful counsellors!',
+                'rating': '5',
+                'flow_token': f'lead_feedback_{lead.id}',
+            },
+        )
+
+        client = Client()
+        with override_settings(WHATSAPP_CRM_WEBHOOK_URL=''), \
+             patch('chat.webhook.WhatsAppWebhookView._mark_as_read'):
+            resp1 = client.post(
+                '/api/v1/whatsapp/webhook/',
+                data=json.dumps(payload),
+                content_type='application/json',
+            )
+            # Meta webhook retry with same wamid must be idempotent
+            resp2 = client.post(
+                '/api/v1/whatsapp/webhook/',
+                data=json.dumps(payload),
+                content_type='application/json',
+            )
+
+        self.assertEqual(resp1.status_code, 200)
+        self.assertEqual(resp2.status_code, 200)
+        self.assertEqual(LeadFeedback.objects.count(), 1)
+
+        fb = LeadFeedback.objects.first()
+        self.assertEqual(fb.lead_id, lead.id)
+        self.assertEqual(fb.rating, 5)
+        self.assertEqual(fb.recommend, 'yes')
+        self.assertEqual(fb.suggestion, 'Very helpful counsellors!')
+        self.assertEqual(fb.flow_token, f'lead_feedback_{lead.id}')
+
+        # Fallback phone matching when flow_token is "unused" and suggestion is omitted
+        payload_fallback = self._meta_flow_payload(
+            sender_from='919876543299',
+            sender_name='Karan Joshi',
+            msg_id='wamid.feedback.002',
+            response_dict={
+                'recommend': 'no',
+                'rating': '3',
+                'flow_token': 'unused',
+            },
+        )
+        with override_settings(WHATSAPP_CRM_WEBHOOK_URL=''), \
+             patch('chat.webhook.WhatsAppWebhookView._mark_as_read'):
+            resp3 = client.post(
+                '/api/v1/whatsapp/webhook/',
+                data=json.dumps(payload_fallback),
+                content_type='application/json',
+            )
+        self.assertEqual(resp3.status_code, 200)
+        self.assertEqual(LeadFeedback.objects.count(), 2)
+        fb2 = LeadFeedback.objects.get(wa_message_id='wamid.feedback.002')
+        self.assertEqual(fb2.lead_id, lead.id)
+        self.assertEqual(fb2.rating, 3)
+        self.assertEqual(fb2.recommend, 'no')
+        self.assertEqual(fb2.suggestion, '')
+
+        # Verify GET /api/v1/leads/feedbacks/
+        list_req = APIRequestFactory().get('/api/v1/leads/feedbacks/')
+        force_authenticate(list_req, user=admin)
+        list_resp = LeadFeedbackListView.as_view()(list_req)
+        self.assertEqual(list_resp.status_code, 200)
+        self.assertEqual(list_resp.data['summary']['total_count'], 2)
+        self.assertEqual(list_resp.data['summary']['average_rating'], 4.0)
+        self.assertEqual(list_resp.data['summary']['recommend_yes'], 1)
+        self.assertEqual(list_resp.data['summary']['recommend_no'], 1)
+
+        # Verify LeadDetailView includes feedbacks
+        detail_req = APIRequestFactory().get(f'/api/v1/leads/{lead.id}/')
+        force_authenticate(detail_req, user=admin)
+        detail_resp = LeadDetailView.as_view()(detail_req, lead_id=lead.id)
+        self.assertEqual(detail_resp.status_code, 200)
+        self.assertEqual(len(detail_resp.data['data']['feedbacks']), 2)
+

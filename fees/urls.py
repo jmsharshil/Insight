@@ -1,6 +1,6 @@
 from django.urls import path
 from .views import (
-    FeeStructureListView, FeeStructureDetailView,
+    FeeStructureListView, FeeStructureDetailView, FeeStructureSyncSchoFeeCoursesView,
     StudentFeeListView, StudentFeeDetailView, StudentFeeByStudentView,
     InstallmentPlanListView, InstallmentPlanCreateView, InstallmentPlanApproveView,
     PaymentListView, StudentPaymentDetailView, PaymentDetailView, PaymentVerifyView, PaymentReceiptRegenerateView,
@@ -24,6 +24,7 @@ urlpatterns = [
     # ── Fee Structures ─────────────────────────────────────────────────────
     path('fee-structures/', FeeStructureListView.as_view(), name='fee-structure-list'),
     path('fee-structures/<uuid:pk>/', FeeStructureDetailView.as_view(), name='fee-structure-detail'),
+    path('fee-structures/<uuid:pk>/sync-schofee-courses/', FeeStructureSyncSchoFeeCoursesView.as_view(), name='fee-structure-sync-schofee-courses'),
 
     # ── Student Fees ───────────────────────────────────────────────────────
     path('student-fees/', StudentFeeListView.as_view(), name='student-fee-list'),

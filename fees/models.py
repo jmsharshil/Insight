@@ -153,7 +153,12 @@ class FeeStructure(models.Model):
     installment_charge_percent = models.DecimalField(
         max_digits=5, decimal_places=2, default=Decimal('1.00'),
         verbose_name='Per-Installment Charge (%)',
-        help_text='Percentage charge added per installment (default 1.00%).',
+        help_text='Percentage charge of base amount added per installment (default 1.00%).',
+    )
+    schofee_processing_fee_percent = models.DecimalField(
+        max_digits=5, decimal_places=2, default=Decimal('1.00'),
+        verbose_name='SchoFee Processing Fee (%)',
+        help_text='Overall SchoFee processing fee percentage applied on base (Institute Fee + ICSI Fees). Default 1.00%.',
     )
     description = models.TextField(blank=True)
     is_active   = models.BooleanField(default=True)
@@ -298,6 +303,89 @@ class FeeStructure(models.Model):
             self.name = candidate_name
 
         super().save(*args, **kwargs)
+
+
+SCHOFEE_COURSE_SYNC_STATUS_CHOICES = [
+    ('pending', 'Pending Sync'),
+    ('synced', 'Synced to SchoFee'),
+    ('failed', 'Sync Failed'),
+]
+
+
+class FeeStructureMonthPlan(models.Model):
+    """
+    Auto-generated month-wise sub fee structure for each month selected in
+    `FeeStructure.installment_months` (e.g. [2, 4] -> 2 sub-structures: 2M and 4M).
+
+    Stores both:
+      - Institute installment totals (based on institute fee only)
+      - SchoFee course totals (based on institute fee + ICSI fees + 1% per installment
+        on base + 1% overall processing fee on base)
+      - SchoFee course creation / sync metadata so each selected month creates its
+        corresponding course on SchoFee via a single sync call.
+    """
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    fee_structure = models.ForeignKey(
+        FeeStructure,
+        on_delete=models.CASCADE,
+        related_name='month_plans',
+    )
+    months = models.PositiveSmallIntegerField(
+        help_text='Installment tenure in months (e.g. 2, 4, 6).',
+    )
+    name = models.CharField(
+        max_length=240,
+        blank=True,
+        help_text='Auto-generated month-wise sub-structure / SchoFee course name (e.g. CSEET_JUNE_27_2M).',
+    )
+    course_code = models.CharField(
+        max_length=100,
+        blank=True,
+        help_text='Course code used when creating this month-wise course on SchoFee.',
+    )
+
+    # Institute installment breakdown (institute fee only, ICSI kept separate)
+    institute_base_amount = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'))
+    installment_charge_percent = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal('1.00'))
+    institute_per_installment_amount = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'))
+    institute_total_amount = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'))
+
+    # SchoFee breakdown (includes ICSI fees + 1% per installment on base + 1% processing fee on base)
+    icsi_fees_amount = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'))
+    schofee_base_amount = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'))
+    schofee_processing_fee_percent = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal('1.00'))
+    schofee_processing_fee_amount = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'))
+    schofee_per_installment_amount = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'))
+    schofee_total_amount = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'))
+
+    # SchoFee Create Course sync state
+    schofee_course_id = models.CharField(
+        max_length=64, blank=True, null=True, db_index=True,
+        help_text='Course UUID returned by SchoFee Create Course API.',
+    )
+    schofee_sync_status = models.CharField(
+        max_length=20,
+        choices=SCHOFEE_COURSE_SYNC_STATUS_CHOICES,
+        default='pending',
+    )
+    schofee_synced_at = models.DateTimeField(null=True, blank=True)
+    schofee_sync_error = models.TextField(blank=True, default='')
+
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'fee_structure_month_plans'
+        ordering = ['months']
+        unique_together = ('fee_structure', 'months')
+        indexes = [
+            models.Index(fields=['fee_structure', 'is_active']),
+            models.Index(fields=['schofee_sync_status']),
+        ]
+
+    def __str__(self):
+        return f"{self.name or self.fee_structure.name} ({self.months}M) — SchoFee ₹{self.schofee_total_amount}"
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

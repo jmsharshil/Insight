@@ -1,7 +1,7 @@
 from rest_framework import serializers
 from students.models import Student
 from .models import (
-    FeeStructure, StudentFee,
+    FeeStructure, FeeStructureMonthPlan, StudentFee,
     InstallmentPlan, InstallmentItem,
     Payment, Refund, BankAccount,
     PAYMENT_MODE_CHOICES, PAYMENT_STATUS_CHOICES,
@@ -11,6 +11,7 @@ from .models import (
 from .utils import (
     get_installment_plan_status, get_refund_policy, get_applicable_icsi_fee,
     sync_student_fee_after_24_hours, normalize_installment_months,
+    sync_fee_structure_month_plans,
 )
 from decimal import Decimal
 
@@ -20,6 +21,27 @@ from decimal import Decimal
 #  Fee Structure
 # ═══════════════════════════════════════════════════════════════════════════════
 
+class FeeStructureMonthPlanSerializer(serializers.ModelSerializer):
+    schofee_sync_status_display = serializers.CharField(
+        source='get_schofee_sync_status_display', read_only=True
+    )
+
+    class Meta:
+        model = FeeStructureMonthPlan
+        fields = [
+            'id', 'months', 'name', 'course_code',
+            'institute_base_amount', 'installment_charge_percent',
+            'institute_per_installment_amount', 'institute_total_amount',
+            'icsi_fees_amount', 'schofee_base_amount',
+            'schofee_processing_fee_percent', 'schofee_processing_fee_amount',
+            'schofee_per_installment_amount', 'schofee_total_amount',
+            'schofee_course_id', 'schofee_sync_status', 'schofee_sync_status_display',
+            'schofee_synced_at', 'schofee_sync_error',
+            'is_active', 'created_at', 'updated_at',
+        ]
+        read_only_fields = fields
+
+
 class FeeStructureListSerializer(serializers.ModelSerializer):
     course_name = serializers.CharField(source='course.name', read_only=True, default=None)
     batch_name = serializers.CharField(source='batch.name', read_only=True, default=None)
@@ -27,6 +49,7 @@ class FeeStructureListSerializer(serializers.ModelSerializer):
     syllabus_name = serializers.CharField(source='syllabus.name', read_only=True, default=None)
     modules_count = serializers.IntegerField(read_only=True)
     modules = serializers.SerializerMethodField(read_only=True)
+    month_plans = serializers.SerializerMethodField(read_only=True)
     attempt_display = serializers.CharField(source='get_attempt_display', read_only=True)
 
     class Meta:
@@ -41,10 +64,15 @@ class FeeStructureListSerializer(serializers.ModelSerializer):
                   'institute_fees_module_5',
                   'after_24_hours_till_15_days_amount',
                   'installment_months', 'installment_charge_percent',
+                  'schofee_processing_fee_percent', 'month_plans',
                   'is_active', 'is_combo', 'created_at']
 
     def get_modules(self, obj):
         return obj.syllabus_modules
+
+    def get_month_plans(self, obj):
+        qs = obj.month_plans.filter(is_active=True).order_by('months')
+        return FeeStructureMonthPlanSerializer(qs, many=True).data
 
 
 class FeeStructureDetailSerializer(serializers.ModelSerializer):
@@ -54,6 +82,7 @@ class FeeStructureDetailSerializer(serializers.ModelSerializer):
     syllabus_name = serializers.CharField(source='syllabus.name', read_only=True, default=None)
     modules_count = serializers.IntegerField(read_only=True)
     modules = serializers.SerializerMethodField(read_only=True)
+    month_plans = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
         model = FeeStructure
@@ -62,11 +91,18 @@ class FeeStructureDetailSerializer(serializers.ModelSerializer):
     def get_modules(self, obj):
         return obj.syllabus_modules
 
+    def get_month_plans(self, obj):
+        qs = obj.month_plans.filter(is_active=True).order_by('months')
+        return FeeStructureMonthPlanSerializer(qs, many=True).data
+
 
 class FeeStructureCreateUpdateSerializer(serializers.ModelSerializer):
     name = serializers.CharField(max_length=200, required=False, allow_blank=True)
     installment_months = serializers.JSONField(required=False, allow_null=True)
     installment_charge_percent = serializers.DecimalField(
+        max_digits=5, decimal_places=2, required=False, default=Decimal('1.00')
+    )
+    schofee_processing_fee_percent = serializers.DecimalField(
         max_digits=5, decimal_places=2, required=False, default=Decimal('1.00')
     )
 
@@ -80,6 +116,7 @@ class FeeStructureCreateUpdateSerializer(serializers.ModelSerializer):
                   'institute_fees_module_5',
                   'after_24_hours_till_15_days_amount',
                   'installment_months', 'installment_charge_percent',
+                  'schofee_processing_fee_percent',
                   'description', 'is_active', 'is_combo']
 
     def validate_installment_months(self, value):
@@ -149,6 +186,9 @@ class FeeStructureCreateUpdateSerializer(serializers.ModelSerializer):
         charge_pct = data.get('installment_charge_percent')
         if charge_pct is not None and charge_pct < 0:
             optional_errors['installment_charge_percent'] = 'Installment charge percent cannot be negative.'
+        proc_pct = data.get('schofee_processing_fee_percent')
+        if proc_pct is not None and proc_pct < 0:
+            optional_errors['schofee_processing_fee_percent'] = 'SchoFee processing fee percent cannot be negative.'
         if optional_errors:
             raise serializers.ValidationError(optional_errors)
 
@@ -161,6 +201,14 @@ class FeeStructureCreateUpdateSerializer(serializers.ModelSerializer):
         
         # Refresh to get final computed values
         fee_structure.refresh_from_db()
+
+        # Auto-generate month-wise sub fee structures (Institute + SchoFee calculations)
+        sync_fee_structure_month_plans(fee_structure)
+        try:
+            from schofee_finance.services.course_sync import sync_fee_structure_courses_to_schofee
+            sync_fee_structure_courses_to_schofee(fee_structure)
+        except Exception:
+            pass
         
         # Auto-assign the fee to students. Use level name mapping (CSEET, CSExecutive,
         # CS Professional) to match admission.course since course_type on levels is deprecated.
@@ -265,6 +313,17 @@ class FeeStructureCreateUpdateSerializer(serializers.ModelSerializer):
                     is_paid=False,
                 )
 
+        return fee_structure
+
+    def update(self, instance, validated_data):
+        fee_structure = super().update(instance, validated_data)
+        fee_structure.refresh_from_db()
+        sync_fee_structure_month_plans(fee_structure)
+        try:
+            from schofee_finance.services.course_sync import sync_fee_structure_courses_to_schofee
+            sync_fee_structure_courses_to_schofee(fee_structure)
+        except Exception:
+            pass
         return fee_structure
 
 

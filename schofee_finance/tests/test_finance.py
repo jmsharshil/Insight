@@ -490,3 +490,60 @@ class ViewsAndIDORTests(BaseFinanceTestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertTrue(len(response.data["data"]) >= 1)
         self.assertEqual(response.data["data"][0]["schofee_course_id"], "crs-uuid-12345")
+
+    @patch("schofee_finance.services.client.SchoFeeClient.get_required_actions", return_value={"items": []})
+    @patch("schofee_finance.services.client.SchoFeeClient.get_loan_application", return_value={"status": "ACTIVE", "loanStructure": {"emiAmount": 14438}})
+    @patch("schofee_finance.services.client.SchoFeeClient.create_loan_application", return_value={"loanAppID": "loan-4m-001", "customerID": "cust-001"})
+    def test_create_loan_auto_resolves_admission_fee_structure_month_plan(
+        self, mock_create_loan, _mock_get_loan, _mock_req_actions
+    ):
+        """
+        When admission has a FeeStructure with synced month_plans ([2, 4]),
+        POST /api/v1/finance/loans/ with number_of_emis=4 automatically selects
+        the 4M FeeStructureMonthPlan.schofee_course_id instead of the generic CourseMapping.
+        """
+        from decimal import Decimal
+        from fees.models import FeeStructure, FeeStructureMonthPlan
+        from fees.utils import sync_fee_structure_month_plans
+
+        fs = FeeStructure.objects.create(
+            name="CSEET_LOAN_LINK",
+            total_amount=Decimal("50000.00"),
+            icsi_registration_fees=Decimal("3000.00"),
+            icsi_exam_fees=Decimal("2000.00"),
+            installment_months=[2, 4],
+            installment_charge_percent=Decimal("1.00"),
+            schofee_processing_fee_percent=Decimal("1.00"),
+        )
+        sync_fee_structure_month_plans(fs)
+        FeeStructureMonthPlan.objects.filter(fee_structure=fs, months=2).update(
+            schofee_course_id="sf-course-2m-exact", schofee_sync_status="synced"
+        )
+        FeeStructureMonthPlan.objects.filter(fee_structure=fs, months=4).update(
+            schofee_course_id="sf-course-4m-exact", schofee_sync_status="synced"
+        )
+
+        self.admission.fee_structure = fs
+        self.admission.save(update_fields=["fee_structure"])
+        self.finance_app.schofee_student_id = "stu-schofee-001"
+        self.finance_app.schofee_loan_app_id = None
+        self.finance_app.status = FinanceApplicationStatus.STUDENT_CREATED
+        self.finance_app.save()
+
+        self.api_client.force_authenticate(user=self.student_user)
+        resp = self.api_client.post(
+            "/api/v1/finance/loans/",
+            {
+                "admission_id": self.admission.id,
+                "number_of_emis": 4,
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.data)
+        mock_create_loan.assert_called_once()
+        self.assertEqual(mock_create_loan.call_args.kwargs["course_id"], "sf-course-4m-exact")
+        self.assertEqual(mock_create_loan.call_args.kwargs["number_of_emis"], 4)
+        self.assertEqual(resp.data["data"]["schofee_course_id"], "sf-course-4m-exact")
+        self.assertEqual(resp.data["data"]["course_resolution_source"], "fee_structure_month_plan")
+        self.assertEqual(resp.data["data"]["matched_month_plan"]["months"], 4)
+        self.assertEqual(Decimal(str(resp.data["data"]["matched_month_plan"]["schofee_total_amount"])), Decimal("57750.00"))

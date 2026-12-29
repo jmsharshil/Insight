@@ -845,3 +845,53 @@ class SalesAttendanceApproval(models.Model):
     def __str__(self):
         return f"{self.user.name or self.user.email} - {self.approval_type} on {self.date} [{self.status}]"
 
+
+class LeadFeedback(models.Model):
+    """
+    Stores WhatsApp Flow feedback submitted by a student/prospect
+    via the `customer_feedback_rating` template.
+    """
+    RECOMMEND_CHOICES = [
+        ('yes', 'Yes'),
+        ('no', 'No'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    lead = models.ForeignKey(
+        Lead,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='feedbacks',
+        help_text="Linked Lead resolved from flow_token or sender phone.",
+    )
+    sender_wa_id = models.CharField(max_length=32, db_index=True)
+    sender_name = models.CharField(max_length=150, blank=True, default='')
+    wa_message_id = models.CharField(
+        max_length=255,
+        unique=True,
+        null=True,
+        blank=True,
+        help_text="Meta wamid for idempotency across webhook retries.",
+    )
+    flow_token = models.CharField(max_length=150, blank=True, default='', db_index=True)
+    recommend = models.CharField(max_length=10, choices=RECOMMEND_CHOICES, blank=True, default='')
+    rating = models.PositiveSmallIntegerField(null=True, blank=True, help_text="1 to 5 experience rating")
+    suggestion = models.TextField(blank=True, default='')
+    raw_response = models.JSONField(default=dict, blank=True)
+    submitted_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'lead_feedbacks'
+        ordering = ['-submitted_at']
+        indexes = [
+            models.Index(fields=['rating']),
+            models.Index(fields=['recommend']),
+            models.Index(fields=['submitted_at']),
+        ]
+
+    def __str__(self):
+        who = f"Lead #{self.lead_id}" if self.lead_id else self.sender_wa_id
+        return f"Feedback ({self.rating}/5, recommend={self.recommend or '-'}) - {who}"
+
+

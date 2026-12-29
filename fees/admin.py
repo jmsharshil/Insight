@@ -1,11 +1,23 @@
 from django.contrib import admin
 from fees.models import *
 
+class FeeStructureMonthPlanInline(admin.TabularInline):
+    model = FeeStructureMonthPlan
+    extra = 0
+    readonly_fields = (
+        'months', 'name', 'course_code',
+        'institute_base_amount', 'institute_per_installment_amount', 'institute_total_amount',
+        'icsi_fees_amount', 'schofee_base_amount', 'schofee_processing_fee_amount',
+        'schofee_per_installment_amount', 'schofee_total_amount',
+        'schofee_course_id', 'schofee_sync_status', 'schofee_synced_at', 'schofee_sync_error',
+    )
+
+
 @admin.register(FeeStructure)
 class FeeStructureAdmin(admin.ModelAdmin):
     list_display = ('id', 'name', 'course', 'level', 'syllabus', 'batch', 'total_amount', 'icsi_registration_fees',
                     'icsi_exam_fees', 'token_amount', 'after_24_hours_till_15_days_amount',
-                    'installment_months', 'installment_charge_percent',
+                    'installment_months', 'installment_charge_percent', 'schofee_processing_fee_percent',
                     'description', 'is_active',
                     'created_by', 'created_at',)
     search_fields = ('name', 'description')
@@ -13,6 +25,19 @@ class FeeStructureAdmin(admin.ModelAdmin):
     ordering = ['-created_at']
     list_editable = ('icsi_registration_fees', 'icsi_exam_fees', 'token_amount', 'is_active',)
     readonly_fields = ('total_amount',)
+    inlines = [FeeStructureMonthPlanInline]
+
+
+@admin.register(FeeStructureMonthPlan)
+class FeeStructureMonthPlanAdmin(admin.ModelAdmin):
+    list_display = (
+        'name', 'fee_structure', 'months', 'course_code',
+        'institute_total_amount', 'icsi_fees_amount', 'schofee_base_amount',
+        'schofee_processing_fee_amount', 'schofee_total_amount', 'schofee_per_installment_amount',
+        'schofee_course_id', 'schofee_sync_status', 'is_active',
+    )
+    list_filter = ('months', 'schofee_sync_status', 'is_active')
+    search_fields = ('name', 'course_code', 'fee_structure__name', 'schofee_course_id')
 
 
 @admin.register(StudentFee)
