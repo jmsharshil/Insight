@@ -2,6 +2,7 @@ from django.conf import settings
 from django.db import transaction
 from django.db.models import Q, Sum
 from .models import (
+    FeeStructureMonthPlan,
     StudentFee, Payment, InstallmentItem, Refund, InstallmentPlan, BankAccount,
     FeeTimingConfig,
     FINAL_APPROVED_PAYMENT_STATUSES, PENDING_PAYMENT_STATUSES,
@@ -122,6 +123,170 @@ def normalize_installment_months(value):
             months.append(m)
 
     return sorted(months)
+
+
+def get_fee_structure_icsi_total(fee_structure):
+    """
+    Compute total ICSI fees configured on a FeeStructure (registration + exam).
+    When both `icsi_registration_fees_via_cseet` and `icsi_registration_fees_direct`
+    are populated on the same structure, takes the higher value instead of double-counting.
+    """
+    if not fee_structure:
+        return Decimal('0.00')
+    zero = Decimal('0.00')
+    reg = Decimal(str(getattr(fee_structure, 'icsi_registration_fees', 0) or 0))
+    exam = Decimal(str(getattr(fee_structure, 'icsi_exam_fees', 0) or 0))
+    via_cseet = Decimal(str(getattr(fee_structure, 'icsi_registration_fees_via_cseet', 0) or 0))
+    direct = Decimal(str(getattr(fee_structure, 'icsi_registration_fees_direct', 0) or 0))
+    extra_reg = max(via_cseet, direct) if (via_cseet > zero and direct > zero) else (via_cseet + direct)
+    return (reg + extra_reg + exam).quantize(Decimal('0.01'))
+
+
+def calculate_fee_structure_month_plan_amounts(fee_structure, months):
+    """
+    Calculate Institute installment amounts AND SchoFee course amounts for a given
+    `fee_structure` and tenure `months` (N):
+      - Institute (no ICSI):
+          per_installment = round((institute_base / N) + (institute_base * charge_pct / 100))
+          total = per_installment * N
+      - SchoFee (includes ICSI fees):
+          schofee_base = institute_base + icsi_fees
+          per_inst_before_proc = round((schofee_base / N) + (schofee_base * charge_pct / 100))
+          processing_fee = round(schofee_base * processing_fee_pct / 100)
+          schofee_total = (per_inst_before_proc * N) + processing_fee
+          schofee_per_installment = round(schofee_total / N)
+    """
+    if not isinstance(months, int) or isinstance(months, bool) or months < 1:
+        raise ValueError("months must be a positive integer.")
+
+    months_dec = Decimal(months)
+    institute_base = max(Decimal('0.00'), Decimal(str(getattr(fee_structure, 'total_amount', 0) or 0))).quantize(Decimal('0.01'))
+    icsi_fees = get_fee_structure_icsi_total(fee_structure)
+
+    raw_charge = getattr(fee_structure, 'installment_charge_percent', None)
+    charge_pct = (Decimal(str(raw_charge)) if raw_charge is not None else Decimal('1.00')).quantize(Decimal('0.01'))
+
+    raw_proc = getattr(fee_structure, 'schofee_processing_fee_percent', None)
+    proc_pct = (Decimal(str(raw_proc)) if raw_proc is not None else Decimal('1.00')).quantize(Decimal('0.01'))
+
+    # Institute installment breakdown (institute fee only)
+    inst_per_inst = (
+        ((institute_base / months_dec) + (institute_base * charge_pct / Decimal('100')))
+        .quantize(Decimal('1'), rounding=ROUND_HALF_UP)
+        .quantize(Decimal('0.01'))
+    )
+    inst_total = (inst_per_inst * months_dec).quantize(Decimal('0.01'))
+
+    # SchoFee breakdown (base includes ICSI fees + charge_pct per installment on base + proc_pct overall on base)
+    schofee_base = (institute_base + icsi_fees).quantize(Decimal('0.01'))
+    schofee_per_inst_before_proc = (
+        ((schofee_base / months_dec) + (schofee_base * charge_pct / Decimal('100')))
+        .quantize(Decimal('1'), rounding=ROUND_HALF_UP)
+        .quantize(Decimal('0.01'))
+    )
+    schofee_proc_amt = (
+        (schofee_base * proc_pct / Decimal('100'))
+        .quantize(Decimal('1'), rounding=ROUND_HALF_UP)
+        .quantize(Decimal('0.01'))
+    )
+    schofee_total = ((schofee_per_inst_before_proc * months_dec) + schofee_proc_amt).quantize(Decimal('0.01'))
+    schofee_per_inst = (
+        (schofee_total / months_dec)
+        .quantize(Decimal('1'), rounding=ROUND_HALF_UP)
+        .quantize(Decimal('0.01'))
+    )
+
+    base_name = (getattr(fee_structure, 'name', '') or 'FEE').strip()
+    sub_name = f"{base_name}_{months}M"
+    # Course code safe for external SchoFee API (alphanumeric + underscore, <= 100 chars)
+    clean_code = ''.join(ch if ch.isalnum() or ch == '_' else '_' for ch in sub_name.upper()).strip('_')
+    course_code = clean_code[:100]
+
+    return {
+        'months': months,
+        'name': sub_name[:240],
+        'course_code': course_code,
+        'institute_base_amount': institute_base,
+        'installment_charge_percent': charge_pct,
+        'institute_per_installment_amount': inst_per_inst,
+        'institute_total_amount': inst_total,
+        'icsi_fees_amount': icsi_fees,
+        'schofee_base_amount': schofee_base,
+        'schofee_processing_fee_percent': proc_pct,
+        'schofee_processing_fee_amount': schofee_proc_amt,
+        'schofee_per_installment_amount': schofee_per_inst,
+        'schofee_total_amount': schofee_total,
+    }
+
+
+def sync_fee_structure_month_plans(fee_structure):
+    """
+    Create or update one `FeeStructureMonthPlan` sub-structure for each month
+    configured in `fee_structure.installment_months`.
+    Removes unsynced plans for deselected months and deactivates already-synced ones.
+    Returns the list of active `FeeStructureMonthPlan` instances ordered by `months`.
+    """
+    if not fee_structure or not getattr(fee_structure, 'pk', None):
+        return []
+
+    months_list = normalize_installment_months(getattr(fee_structure, 'installment_months', None))
+    months_set = set(months_list)
+
+    # Remove unsynced plans and deactivate synced plans that are no longer selected
+    removed_qs = FeeStructureMonthPlan.objects.filter(fee_structure=fee_structure).exclude(months__in=months_set)
+    for old_plan in removed_qs:
+        if old_plan.schofee_course_id:
+            if old_plan.is_active:
+                old_plan.is_active = False
+                old_plan.save(update_fields=['is_active', 'updated_at'])
+        else:
+            old_plan.delete()
+
+    active_plans = []
+    for m in months_list:
+        calc = calculate_fee_structure_month_plan_amounts(fee_structure, m)
+        existing = FeeStructureMonthPlan.objects.filter(fee_structure=fee_structure, months=m).first()
+        if existing is None:
+            plan = FeeStructureMonthPlan.objects.create(
+                fee_structure=fee_structure,
+                months=m,
+                name=calc['name'],
+                course_code=calc['course_code'],
+                institute_base_amount=calc['institute_base_amount'],
+                installment_charge_percent=calc['installment_charge_percent'],
+                institute_per_installment_amount=calc['institute_per_installment_amount'],
+                institute_total_amount=calc['institute_total_amount'],
+                icsi_fees_amount=calc['icsi_fees_amount'],
+                schofee_base_amount=calc['schofee_base_amount'],
+                schofee_processing_fee_percent=calc['schofee_processing_fee_percent'],
+                schofee_processing_fee_amount=calc['schofee_processing_fee_amount'],
+                schofee_per_installment_amount=calc['schofee_per_installment_amount'],
+                schofee_total_amount=calc['schofee_total_amount'],
+                is_active=True,
+            )
+        else:
+            amount_changed = existing.schofee_total_amount != calc['schofee_total_amount']
+            existing.name = calc['name']
+            existing.course_code = calc['course_code']
+            existing.institute_base_amount = calc['institute_base_amount']
+            existing.installment_charge_percent = calc['installment_charge_percent']
+            existing.institute_per_installment_amount = calc['institute_per_installment_amount']
+            existing.institute_total_amount = calc['institute_total_amount']
+            existing.icsi_fees_amount = calc['icsi_fees_amount']
+            existing.schofee_base_amount = calc['schofee_base_amount']
+            existing.schofee_processing_fee_percent = calc['schofee_processing_fee_percent']
+            existing.schofee_processing_fee_amount = calc['schofee_processing_fee_amount']
+            existing.schofee_per_installment_amount = calc['schofee_per_installment_amount']
+            existing.schofee_total_amount = calc['schofee_total_amount']
+            existing.is_active = True
+            if amount_changed and not existing.schofee_course_id:
+                existing.schofee_sync_status = 'pending'
+                existing.schofee_sync_error = ''
+            existing.save()
+            plan = existing
+        active_plans.append(plan)
+
+    return active_plans
 
 
 def get_student_fee_paid_token_amount(student_fee):

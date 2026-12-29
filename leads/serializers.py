@@ -2,7 +2,7 @@
 
 from decimal import Decimal
 from rest_framework import serializers
-from .models import (Lead, LeadAssignmentLog, LeadTransferRequest, SalesDailyPlan, SalesDailyActivity, SalesActivityPhoto, OdometerReading, SalesPlanReminder, SalesDailyActivityTiming, SalesAttendanceApproval, FORM_TYPE_CHOICES, COURSE_TYPE_CHOICES, GROUP_MODULE_CHOICES,
+from .models import (Lead, LeadAssignmentLog, LeadTransferRequest, LeadFeedback, SalesDailyPlan, SalesDailyActivity, SalesActivityPhoto, OdometerReading, SalesPlanReminder, SalesDailyActivityTiming, SalesAttendanceApproval, FORM_TYPE_CHOICES, COURSE_TYPE_CHOICES, GROUP_MODULE_CHOICES,
                      ATTEMPT_TYPE_CHOICES, STAGE_CHOICES, QUALIFICATION_TYPE_CHOICES,
                      BOARD_TYPE_CHOICES, REFERENCE_TYPE_CHOICES, MEDIUM_TYPE_CHOICES,)
 from auth_user.models import User
@@ -1265,6 +1265,29 @@ class LeadAssignmentLogSerializer(serializers.ModelSerializer):
         ]
 
 
+class LeadFeedbackSerializer(serializers.ModelSerializer):
+    lead_name = serializers.SerializerMethodField()
+    lead_phone = serializers.CharField(source='lead.phone_student', read_only=True, allow_null=True)
+    lead_course = serializers.CharField(source='lead.course', read_only=True, allow_null=True)
+    recommend_display = serializers.CharField(source='get_recommend_display', read_only=True)
+
+    def get_lead_name(self, obj):
+        if not obj.lead:
+            return None
+        name = f"{obj.lead.first_name} {obj.lead.surname or ''}".strip()
+        return name or f"Lead #{obj.lead_id}"
+
+    class Meta:
+        model = LeadFeedback
+        fields = [
+            'id', 'lead', 'lead_name', 'lead_phone', 'lead_course',
+            'sender_wa_id', 'sender_name', 'wa_message_id', 'flow_token',
+            'recommend', 'recommend_display', 'rating', 'suggestion',
+            'raw_response', 'submitted_at',
+        ]
+        read_only_fields = fields
+
+
 class LeadDetailSerializer(serializers.ModelSerializer):
     form_type_display = serializers.CharField(source='get_form_type_display', read_only=True)
     branch_name = serializers.CharField(source='branch.name', read_only=True)
@@ -1287,6 +1310,7 @@ class LeadDetailSerializer(serializers.ModelSerializer):
     assigned_counsellor = serializers.SerializerMethodField()
     assigned_telecaller = serializers.SerializerMethodField()
     assignment_history = LeadAssignmentLogSerializer(source='assignment_logs', many=True, read_only=True)
+    feedbacks = LeadFeedbackSerializer(many=True, read_only=True)
     can_edit         = serializers.SerializerMethodField()
 
     def get_school_name(self, obj):

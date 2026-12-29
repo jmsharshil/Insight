@@ -24,14 +24,14 @@ from django.conf import settings
 
 from .serializers import (
     get_lead_serializer, LeadStageUpdateSerializer, LeadListSerializer,
-    LeadDetailSerializer, LeadUpdateSerializer, LeadReassignSerializer,
+    LeadDetailSerializer, LeadUpdateSerializer, LeadReassignSerializer, LeadFeedbackSerializer,
     SalesDailyPlanSerializer, SalesDailyActivitySerializer, SalesActivityPhotoSerializer,
     OdometerReadingSerializer, OdometerApproveSerializer, OdometerRejectSerializer,
     MonthlyOdometerApproveSerializer, MonthlyOdometerRejectSerializer, SERIALIZER_MAP,
 )
 from .utils import LeadService
 from .models import (
-    Lead, LeadStage, LeadAssignmentLog, SalesDailyPlan, SalesDailyActivity, SalesActivityPhoto, SalesDailyActivityTiming,
+    Lead, LeadStage, LeadAssignmentLog, LeadFeedback, SalesDailyPlan, SalesDailyActivity, SalesActivityPhoto, SalesDailyActivityTiming,
     OdometerReading, FORM_TYPE_CHOICES, STAGE_CHOICES, COURSE_TYPE_CHOICES,
     GROUP_MODULE_CHOICES, ATTEMPT_TYPE_CHOICES,
 )
@@ -2084,6 +2084,86 @@ class LeadListView(APIView):
         return paginate_queryset(queryset, request, LeadListSerializer)
 
 
+class LeadFeedbackListView(APIView):
+    """
+    GET /api/v1/leads/feedbacks/
+    Lists stored WhatsApp Flow feedback responses (`customer_feedback_rating`)
+    scoped to leads visible to the authenticated user, with summary stats.
+    Supports query params: lead_id, rating, recommend, search, from_date, to_date.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from django.db.models import Avg
+
+        visible_leads = get_lead_queryset(request)
+        user_role = get_user_role(request.user)
+        if user_role in FULL_LEAD_ACCESS_ROLES or getattr(request.user, 'is_superuser', False):
+            qs = LeadFeedback.objects.filter(
+                Q(lead__in=visible_leads) | Q(lead__isnull=True)
+            )
+        else:
+            qs = LeadFeedback.objects.filter(lead__in=visible_leads)
+
+        qs = qs.select_related('lead').order_by('-submitted_at')
+
+        lead_id = request.query_params.get('lead_id')
+        if lead_id:
+            qs = qs.filter(lead_id=lead_id)
+
+        rating = request.query_params.get('rating')
+        if rating:
+            try:
+                qs = qs.filter(rating=int(rating))
+            except ValueError:
+                return Response({'detail': 'rating must be an integer between 1 and 5.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        recommend = request.query_params.get('recommend')
+        if recommend in ('yes', 'no'):
+            qs = qs.filter(recommend=recommend)
+
+        search = request.query_params.get('search')
+        if search:
+            qs = qs.filter(
+                Q(lead__first_name__icontains=search)
+                | Q(lead__surname__icontains=search)
+                | Q(sender_name__icontains=search)
+                | Q(sender_wa_id__icontains=search)
+                | Q(suggestion__icontains=search)
+            )
+
+        from_date = request.query_params.get('from_date')
+        if from_date:
+            try:
+                parsed_from = datetime.strptime(from_date, '%Y-%m-%d').date()
+                qs = qs.filter(submitted_at__date__gte=parsed_from)
+            except ValueError:
+                return Response({'detail': 'Invalid from_date format. Use YYYY-MM-DD.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        to_date = request.query_params.get('to_date')
+        if to_date:
+            try:
+                parsed_to = datetime.strptime(to_date, '%Y-%m-%d').date()
+                qs = qs.filter(submitted_at__date__lte=parsed_to)
+            except ValueError:
+                return Response({'detail': 'Invalid to_date format. Use YYYY-MM-DD.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        avg_rating = qs.aggregate(avg=Avg('rating'))['avg']
+        summary = {
+            'total_count': qs.count(),
+            'average_rating': round(float(avg_rating), 2) if avg_rating is not None else None,
+            'recommend_yes': qs.filter(recommend='yes').count(),
+            'recommend_no': qs.filter(recommend='no').count(),
+        }
+
+        serializer = LeadFeedbackSerializer(qs, many=True, context={'request': request})
+        return Response({
+            'success': True,
+            'summary': summary,
+            'data': serializer.data,
+        }, status=status.HTTP_200_OK)
+
+
 class LeadStatusUpdateView(APIView):
     permission_classes=[AllowAny]
     def patch(self, request, lead_id):
@@ -3172,6 +3252,7 @@ class SalesAttendanceApprovalApproveView(APIView):
         })
 
 
+
 class SalesAttendanceApprovalRejectView(APIView):
     """
     POST /api/v1/sales/attendance-approvals/<uuid:pk>/reject/
@@ -3215,4 +3296,732 @@ class SalesAttendanceApprovalRejectView(APIView):
             'success': True,
             'message': msg,
             'data': SalesAttendanceApprovalSerializer(approval, context={'request': request}).data
+        })
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Sales Events Calendar Views (Monthly Overview + Date Detail)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+SALES_CALENDAR_DETAIL_ROLES = {
+    'super_admin',
+    'cmo',
+    'branch_manager',
+}
+
+SALES_CALENDAR_VIEWER_ROLES = (
+    SALES_ROLES
+    | ODOMETER_APPROVER_ROLES
+    | SALES_CALENDAR_DETAIL_ROLES
+    | {'admin_senior_executive', 'admin_executive'}
+)
+
+
+def _get_user_all_roles(user):
+    roles = set()
+    primary = getattr(user, 'role', None)
+    if primary:
+        roles.add(primary)
+    additional = getattr(user, 'additional_roles', None) or []
+    for r in additional:
+        if r:
+            roles.add(r)
+    return roles
+
+
+def _iter_date_range(start_date, end_date, max_days=366):
+    from datetime import timedelta
+
+    if not start_date:
+        return
+    if not end_date or end_date < start_date:
+        yield start_date
+        return
+    total_days = min((end_date - start_date).days + 1, max_days)
+    for offset in range(total_days):
+        yield start_date + timedelta(days=offset)
+
+
+def _format_time_value(value):
+    if value is None:
+        return None
+    if hasattr(value, 'strftime'):
+        return value.strftime('%H:%M:%S')
+    return str(value)
+
+
+def _get_plan_occurrences(plan):
+    """
+    Resolve all calendar dates a SalesDailyPlan spans (single-day or multi-day via
+    linked activities' from_date/to_date or per-day timings) along with each day's
+    effective (start_time, end_time).
+    """
+    occurrences = {}
+    activities = list(plan.activities.all())
+
+    for act in activities:
+        timings = list(act.timings.all())
+        if timings:
+            for t in timings:
+                if t.date:
+                    occurrences[t.date] = (t.start_time, t.end_time)
+
+        if act.from_date or act.to_date:
+            rng_start = act.from_date or act.to_date
+            rng_end = act.to_date or act.from_date
+            for d in _iter_date_range(rng_start, rng_end):
+                occurrences.setdefault(d, (plan.start_time, plan.end_time))
+        elif not timings and act.activity_date:
+            occurrences.setdefault(act.activity_date, (plan.start_time, plan.end_time))
+
+    if plan.plan_date:
+        occurrences.setdefault(plan.plan_date, (plan.start_time, plan.end_time))
+
+    sorted_dates = sorted(occurrences.keys())
+    min_date = sorted_dates[0] if sorted_dates else plan.plan_date
+    max_date = sorted_dates[-1] if sorted_dates else plan.plan_date
+    return occurrences, min_date, max_date
+
+
+def _get_standalone_activity_occurrences(activity):
+    """
+    Resolve all calendar dates a standalone SalesDailyActivity (plan=None) spans.
+    """
+    occurrences = {}
+    timings = list(activity.timings.all())
+    if timings:
+        for t in timings:
+            if t.date:
+                occurrences[t.date] = (t.start_time, t.end_time)
+
+    if activity.from_date or activity.to_date:
+        rng_start = activity.from_date or activity.to_date
+        rng_end = activity.to_date or activity.from_date
+        for d in _iter_date_range(rng_start, rng_end):
+            occurrences.setdefault(d, (None, None))
+
+    if not occurrences and activity.activity_date:
+        occurrences[activity.activity_date] = (None, None)
+
+    sorted_dates = sorted(occurrences.keys())
+    min_date = sorted_dates[0] if sorted_dates else activity.activity_date
+    max_date = sorted_dates[-1] if sorted_dates else activity.activity_date
+    return occurrences, min_date, max_date
+
+
+def _extract_seminar_details(activity):
+    if not activity:
+        return None
+    return {
+        'standard': activity.standard,
+        'board': activity.board,
+        'medium': activity.medium,
+        'seminar_reference_by': activity.seminar_reference_by or '',
+        'seminar_given_by': activity.seminar_given_by or '',
+        'students_expected': activity.students_expected,
+        'students_attended': activity.students_attended,
+        'target_name': activity.target_name or '',
+        'target_number': activity.target_number or '',
+        'location_link': activity.location_link or '',
+        'notes': activity.notes or '',
+    }
+
+
+def _build_event_title(event_type, name, place, include_place=True):
+    primary = (event_type or name or 'Sales Event').strip()
+    if include_place:
+        place_clean = (place or '').strip()
+        if place_clean and place_clean.lower() not in primary.lower():
+            return f"{primary} - {place_clean}"
+    return primary
+
+
+def _build_restricted_calendar_event(
+    *,
+    event_id,
+    source,
+    event_type,
+    name,
+    date_key,
+    min_date,
+    max_date,
+    is_multi_day,
+    occ_start,
+    occ_end,
+    event_status,
+    user_id,
+    user_name,
+    created_at,
+    selected_date=None,
+):
+    """
+    Restricted event representation for sales roles who can view the full team
+    calendar (including events created by other salespersons) but cannot open
+    full event details — exposes only event name/type, timing, dates, status,
+    and creator name.
+    """
+    payload = {
+        'id': str(event_id),
+        'source': source,
+        'title': _build_event_title(event_type, name, '', include_place=False),
+        'type': event_type or '',
+        'name': name or (event_type or ''),
+        'date': date_key,
+        'from_date': min_date.isoformat() if min_date else None,
+        'to_date': max_date.isoformat() if max_date else None,
+        'is_multi_day': is_multi_day,
+        'start_time': _format_time_value(occ_start),
+        'end_time': _format_time_value(occ_end),
+        'status': event_status,
+        'user': str(user_id),
+        'user_name': user_name,
+        'can_view_details': False,
+        'created_at': created_at.isoformat() if created_at else None,
+    }
+    if selected_date is not None:
+        payload['selected_date'] = selected_date
+        payload['day_start_time'] = _format_time_value(occ_start)
+        payload['day_end_time'] = _format_time_value(occ_end)
+    return payload
+
+
+def _get_scoped_sales_calendar_querysets(request, window_start, window_end):
+    """
+    Returns (plans_qs, standalone_activities_qs, can_view_details, error_response).
+
+    Visibility rules:
+      - All sales roles & managers can view the FULL organization calendar,
+        including events created by other salespersons.
+      - Only `super_admin`, `cmo`, and `branch_manager` (plus superusers) have
+        `can_view_details = True` to view full event details; all other sales
+        roles only receive event name + timing (restricted summary).
+    """
+    user = request.user
+    roles = _get_user_all_roles(user)
+    is_superuser = bool(getattr(user, 'is_superuser', False))
+    can_view_details = is_superuser or bool(roles & SALES_CALENDAR_DETAIL_ROLES)
+
+    if not (can_view_details or bool(roles & SALES_CALENDAR_VIEWER_ROLES)):
+        return None, None, False, Response(
+            {'detail': 'Only sales staff and managers can access the sales events calendar.'},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    plans_qs = SalesDailyPlan.objects.select_related('user', 'user__branch').prefetch_related(
+        'activities',
+        'activities__timings',
+    )
+    activities_qs = SalesDailyActivity.objects.filter(
+        plan__isnull=True,
+    ).exclude(
+        name='Daily Field Operations',
+    ).select_related('user', 'user__branch').prefetch_related(
+        'timings',
+    )
+
+    if can_view_details:
+        plans_qs = plans_qs.prefetch_related(
+            'activities__photos',
+            'activities__odometer_reading',
+            'activities__inventory_allocations',
+            'activities__attendance_approvals',
+            'custom_reminders',
+        )
+        activities_qs = activities_qs.select_related('odometer_reading').prefetch_related(
+            'photos',
+            'inventory_allocations',
+            'attendance_approvals',
+        )
+
+    # ── Organization Scoping (Full Team Calendar) ────────────────────────────
+    org = getattr(user, 'organization', None)
+    if org and not is_superuser:
+        plans_qs = plans_qs.filter(Q(user__organization=org) | Q(user=user))
+        activities_qs = activities_qs.filter(Q(user__organization=org) | Q(user=user))
+
+    # ── Optional Filters ─────────────────────────────────────────────────────
+    user_id = request.query_params.get('user_id')
+    if user_id:
+        plans_qs = plans_qs.filter(user_id=user_id)
+        activities_qs = activities_qs.filter(user_id=user_id)
+
+    branch_id = request.query_params.get('branch_id')
+    if branch_id:
+        plans_qs = plans_qs.filter(user__branch_id=branch_id)
+        activities_qs = activities_qs.filter(user__branch_id=branch_id)
+
+    event_type = (request.query_params.get('type') or '').strip()
+    if event_type:
+        plans_qs = plans_qs.filter(
+            Q(type__icontains=event_type) | Q(activities__name__icontains=event_type)
+        )
+        activities_qs = activities_qs.filter(name__icontains=event_type)
+
+    status_param = (request.query_params.get('status') or '').strip().lower()
+    include_cancelled = (request.query_params.get('include_cancelled') or '').strip().lower() in ('1', 'true', 'yes')
+    if status_param:
+        plans_qs = plans_qs.filter(Q(status__iexact=status_param) | Q(activities__status__iexact=status_param))
+        activities_qs = activities_qs.filter(status__iexact=status_param)
+    elif not include_cancelled:
+        plans_qs = plans_qs.exclude(status='cancelled')
+        activities_qs = activities_qs.exclude(status='cancelled')
+
+    search = (request.query_params.get('search') or '').strip()
+    if search:
+        if can_view_details:
+            plans_qs = plans_qs.filter(
+                Q(type__icontains=search)
+                | Q(place__icontains=search)
+                | Q(description__icontains=search)
+                | Q(user__name__icontains=search)
+                | Q(user__email__icontains=search)
+                | Q(activities__name__icontains=search)
+                | Q(activities__target_name__icontains=search)
+                | Q(activities__seminar_given_by__icontains=search)
+                | Q(activities__seminar_reference_by__icontains=search)
+                | Q(activities__notes__icontains=search)
+            )
+            activities_qs = activities_qs.filter(
+                Q(name__icontains=search)
+                | Q(notes__icontains=search)
+                | Q(target_name__icontains=search)
+                | Q(seminar_given_by__icontains=search)
+                | Q(seminar_reference_by__icontains=search)
+                | Q(user__name__icontains=search)
+                | Q(user__email__icontains=search)
+            )
+        else:
+            # Restricted sales users can only search visible fields (name, type, creator name)
+            plans_qs = plans_qs.filter(
+                Q(type__icontains=search)
+                | Q(activities__name__icontains=search)
+                | Q(user__name__icontains=search)
+            )
+            activities_qs = activities_qs.filter(
+                Q(name__icontains=search)
+                | Q(user__name__icontains=search)
+            )
+
+    # ── Date Window Overlap Filter ───────────────────────────────────────────
+    plans_qs = plans_qs.filter(
+        Q(plan_date__range=(window_start, window_end))
+        | Q(activities__activity_date__range=(window_start, window_end))
+        | Q(activities__timings__date__range=(window_start, window_end))
+        | Q(activities__from_date__lte=window_end, activities__to_date__gte=window_start)
+        | Q(activities__from_date__range=(window_start, window_end), activities__to_date__isnull=True)
+        | Q(activities__to_date__range=(window_start, window_end), activities__from_date__isnull=True)
+    ).distinct()
+
+    activities_qs = activities_qs.filter(
+        Q(activity_date__range=(window_start, window_end))
+        | Q(timings__date__range=(window_start, window_end))
+        | Q(from_date__lte=window_end, to_date__gte=window_start)
+        | Q(from_date__range=(window_start, window_end), to_date__isnull=True)
+        | Q(to_date__range=(window_start, window_end), from_date__isnull=True)
+    ).distinct()
+
+    return plans_qs, activities_qs, can_view_details, None
+
+
+def _event_sort_key(item):
+    st = item.get('day_start_time') or item.get('start_time')
+    return (st is None, st or '99:99:99', str(item.get('created_at') or ''))
+
+
+class SalesEventsCalendarView(APIView):
+    """
+    GET /api/v1/sales/calendar/
+    Returns all scheduled sales events/seminars/activities for a given month,
+    grouped by date for rendering a monthly calendar view.
+
+    Query params:
+      - month: 'YYYY-MM' (e.g. '2026-12') OR integer 1..12 (paired with year)
+      - year: 4-digit year (defaults to current year)
+      - user_id: filter by salesperson UUID (managers or self)
+      - branch_id: filter by branch UUID (managers only)
+      - type: filter by event type / name (e.g. 'seminar', 'exhibition', 'school')
+      - status: filter by status ('scheduled', 'completed', 'cancelled', 'pending', 'ongoing')
+      - include_cancelled: 'true' to include cancelled events (excluded by default)
+      - search: free-text search across title, venue, speaker, target, salesperson
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        import calendar as py_calendar
+        from datetime import date as date_cls
+
+        today = timezone.localdate()
+        month_param = (request.query_params.get('month') or '').strip()
+        year_param = (request.query_params.get('year') or '').strip()
+
+        try:
+            if month_param and '-' in month_param:
+                parts = month_param.split('-')
+                if len(parts) != 2:
+                    raise ValueError('Invalid YYYY-MM format')
+                year = int(parts[0])
+                month = int(parts[1])
+            else:
+                year = int(year_param) if year_param else today.year
+                month = int(month_param) if month_param else today.month
+
+            if not (1 <= month <= 12) or not (1900 <= year <= 2200):
+                raise ValueError('Year or month out of range')
+        except ValueError:
+            return Response(
+                {'detail': 'Invalid month/year. Use ?year=2026&month=12 or ?month=2026-12.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        _, last_day = py_calendar.monthrange(year, month)
+        month_start = date_cls(year, month, 1)
+        month_end = date_cls(year, month, last_day)
+
+        plans_qs, activities_qs, can_view_details, err = _get_scoped_sales_calendar_querysets(
+            request, month_start, month_end
+        )
+        if err is not None:
+            return err
+
+        days_map = {}
+        unique_event_keys = set()
+
+        for plan in plans_qs:
+            occurrences, min_date, max_date = _get_plan_occurrences(plan)
+            primary_activity = next(iter(plan.activities.all()), None)
+            is_multi_day = bool(min_date and max_date and max_date > min_date)
+            user_name = getattr(plan.user, 'name', '') or getattr(plan.user, 'email', '')
+            activity_name = primary_activity.name if primary_activity else (plan.type or '')
+            event_title = _build_event_title(
+                plan.type,
+                primary_activity.name if primary_activity else '',
+                plan.place,
+                include_place=can_view_details,
+            )
+
+            for occ_date, (occ_start, occ_end) in occurrences.items():
+                if not (month_start <= occ_date <= month_end):
+                    continue
+                date_key = occ_date.isoformat()
+                unique_event_keys.add(('plan', str(plan.id)))
+
+                if not can_view_details:
+                    days_map.setdefault(date_key, []).append(
+                        _build_restricted_calendar_event(
+                            event_id=plan.id,
+                            source='plan',
+                            event_type=plan.type or '',
+                            name=activity_name,
+                            date_key=date_key,
+                            min_date=min_date,
+                            max_date=max_date,
+                            is_multi_day=is_multi_day,
+                            occ_start=occ_start,
+                            occ_end=occ_end,
+                            event_status=plan.status,
+                            user_id=plan.user_id,
+                            user_name=user_name,
+                            created_at=plan.created_at,
+                        )
+                    )
+                    continue
+
+                days_map.setdefault(date_key, []).append({
+                    'id': str(plan.id),
+                    'source': 'plan',
+                    'plan_id': str(plan.id),
+                    'activity_id': str(primary_activity.id) if primary_activity else None,
+                    'title': event_title,
+                    'type': plan.type or '',
+                    'name': activity_name,
+                    'date': date_key,
+                    'plan_date': plan.plan_date.isoformat() if plan.plan_date else None,
+                    'from_date': min_date.isoformat() if min_date else None,
+                    'to_date': max_date.isoformat() if max_date else None,
+                    'is_multi_day': is_multi_day,
+                    'start_time': _format_time_value(occ_start),
+                    'end_time': _format_time_value(occ_end),
+                    'place': plan.place or '',
+                    'location_link': (primary_activity.location_link or '') if primary_activity else '',
+                    'description': plan.description or '',
+                    'status': plan.status,
+                    'activity_status': primary_activity.status if primary_activity else None,
+                    'user': str(plan.user_id),
+                    'user_name': user_name,
+                    'students_expected': primary_activity.students_expected if primary_activity else None,
+                    'students_attended': primary_activity.students_attended if primary_activity else None,
+                    'standard': primary_activity.standard if primary_activity else None,
+                    'board': primary_activity.board if primary_activity else None,
+                    'medium': primary_activity.medium if primary_activity else None,
+                    'seminar_given_by': (primary_activity.seminar_given_by or '') if primary_activity else '',
+                    'seminar_reference_by': (primary_activity.seminar_reference_by or '') if primary_activity else '',
+                    'target_name': (primary_activity.target_name or '') if primary_activity else '',
+                    'can_view_details': True,
+                    'created_at': plan.created_at.isoformat() if plan.created_at else None,
+                })
+
+        for activity in activities_qs:
+            occurrences, min_date, max_date = _get_standalone_activity_occurrences(activity)
+            is_multi_day = bool(min_date and max_date and max_date > min_date)
+            user_name = getattr(activity.user, 'name', '') or getattr(activity.user, 'email', '')
+            event_title = _build_event_title('', activity.name, '', include_place=False)
+
+            for occ_date, (occ_start, occ_end) in occurrences.items():
+                if not (month_start <= occ_date <= month_end):
+                    continue
+                date_key = occ_date.isoformat()
+                unique_event_keys.add(('activity', str(activity.id)))
+
+                if not can_view_details:
+                    days_map.setdefault(date_key, []).append(
+                        _build_restricted_calendar_event(
+                            event_id=activity.id,
+                            source='activity',
+                            event_type=activity.name or 'Activity',
+                            name=activity.name or '',
+                            date_key=date_key,
+                            min_date=min_date,
+                            max_date=max_date,
+                            is_multi_day=is_multi_day,
+                            occ_start=occ_start,
+                            occ_end=occ_end,
+                            event_status=activity.status,
+                            user_id=activity.user_id,
+                            user_name=user_name,
+                            created_at=activity.created_at,
+                        )
+                    )
+                    continue
+
+                days_map.setdefault(date_key, []).append({
+                    'id': str(activity.id),
+                    'source': 'activity',
+                    'plan_id': None,
+                    'activity_id': str(activity.id),
+                    'title': event_title,
+                    'type': activity.name or 'Activity',
+                    'name': activity.name or '',
+                    'date': date_key,
+                    'plan_date': None,
+                    'from_date': min_date.isoformat() if min_date else None,
+                    'to_date': max_date.isoformat() if max_date else None,
+                    'is_multi_day': is_multi_day,
+                    'start_time': _format_time_value(occ_start),
+                    'end_time': _format_time_value(occ_end),
+                    'place': '',
+                    'location_link': activity.location_link or '',
+                    'description': activity.notes or '',
+                    'status': activity.status,
+                    'activity_status': activity.status,
+                    'user': str(activity.user_id),
+                    'user_name': user_name,
+                    'students_expected': activity.students_expected,
+                    'students_attended': activity.students_attended,
+                    'standard': activity.standard,
+                    'board': activity.board,
+                    'medium': activity.medium,
+                    'seminar_given_by': activity.seminar_given_by or '',
+                    'seminar_reference_by': activity.seminar_reference_by or '',
+                    'target_name': activity.target_name or '',
+                    'can_view_details': True,
+                    'created_at': activity.created_at.isoformat() if activity.created_at else None,
+                })
+
+        sorted_dates = sorted(days_map.keys())
+        calendar_list = []
+        days_dict = {}
+
+        for date_key in sorted_dates:
+            events_for_day = sorted(days_map[date_key], key=_event_sort_key)
+            day_entry = {
+                'date': date_key,
+                'event_count': len(events_for_day),
+                'events': events_for_day,
+            }
+            calendar_list.append(day_entry)
+            days_dict[date_key] = day_entry
+
+        return Response({
+            'year': year,
+            'month': month,
+            'month_name': py_calendar.month_name[month],
+            'start_date': month_start.isoformat(),
+            'end_date': month_end.isoformat(),
+            'can_view_details': can_view_details,
+            'total_events': len(unique_event_keys),
+            'total_event_days': len(sorted_dates),
+            'dates_with_events': sorted_dates,
+            'calendar': calendar_list,
+            'days': days_dict,
+        })
+
+
+class SalesEventsByDateView(APIView):
+    """
+    GET /api/v1/sales/calendar/<YYYY-MM-DD>/
+    GET /api/v1/sales/calendar/day/?date=YYYY-MM-DD
+
+    - For `super_admin`, `cmo`, and `branch_manager`: returns full detailed
+      information for every scheduled event, seminar, exhibition, or sales
+      activity occurring on the specified date.
+    - For all other sales roles: returns `200 OK` with all scheduled events for
+      that date (including events created by other salespersons) containing ONLY
+      non-sensitive schedule fields (event name/type, timing, dates, status,
+      creator name, and `can_view_details: false`).
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, date_str=None):
+        raw_date = (date_str or request.query_params.get('date') or 'today').strip()
+        if raw_date.lower() == 'today':
+            target_date = timezone.localdate()
+        else:
+            try:
+                target_date = datetime.strptime(raw_date, '%Y-%m-%d').date()
+            except ValueError:
+                return Response(
+                    {'detail': 'Invalid date format. Use YYYY-MM-DD or "today".'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        plans_qs, activities_qs, can_view_details, err = _get_scoped_sales_calendar_querysets(
+            request, target_date, target_date
+        )
+        if err is not None:
+            return err
+
+        detailed_events = []
+
+        for plan in plans_qs:
+            occurrences, min_date, max_date = _get_plan_occurrences(plan)
+            if target_date not in occurrences:
+                continue
+
+            occ_start, occ_end = occurrences[target_date]
+            primary_activity = next(iter(plan.activities.all()), None)
+            is_multi_day = bool(min_date and max_date and max_date > min_date)
+            user_name = getattr(plan.user, 'name', '') or getattr(plan.user, 'email', '')
+
+            if not can_view_details:
+                detailed_events.append(
+                    _build_restricted_calendar_event(
+                        event_id=plan.id,
+                        source='plan',
+                        event_type=plan.type or '',
+                        name=primary_activity.name if primary_activity else (plan.type or ''),
+                        date_key=target_date.isoformat(),
+                        min_date=min_date,
+                        max_date=max_date,
+                        is_multi_day=is_multi_day,
+                        occ_start=occ_start,
+                        occ_end=occ_end,
+                        event_status=plan.status,
+                        user_id=plan.user_id,
+                        user_name=user_name,
+                        created_at=plan.created_at,
+                        selected_date=target_date.isoformat(),
+                    )
+                )
+                continue
+
+            serialized = SalesDailyPlanSerializer(plan, context={'request': request}).data
+            serialized.update({
+                'source': 'plan',
+                'plan_id': str(plan.id),
+                'title': _build_event_title(
+                    plan.type,
+                    primary_activity.name if primary_activity else '',
+                    plan.place,
+                ),
+                'selected_date': target_date.isoformat(),
+                'day_start_time': _format_time_value(occ_start),
+                'day_end_time': _format_time_value(occ_end),
+                'from_date': min_date.isoformat() if min_date else None,
+                'to_date': max_date.isoformat() if max_date else None,
+                'is_multi_day': is_multi_day,
+                'user_email': getattr(plan.user, 'email', '') or '',
+                'user_phone': getattr(plan.user, 'phone', '') or '',
+                'seminar_details': _extract_seminar_details(primary_activity),
+                'can_view_details': True,
+            })
+            detailed_events.append(serialized)
+
+        for activity in activities_qs:
+            occurrences, min_date, max_date = _get_standalone_activity_occurrences(activity)
+            if target_date not in occurrences:
+                continue
+
+            occ_start, occ_end = occurrences[target_date]
+            is_multi_day = bool(min_date and max_date and max_date > min_date)
+            user_name = getattr(activity.user, 'name', '') or getattr(activity.user, 'email', '')
+
+            if not can_view_details:
+                detailed_events.append(
+                    _build_restricted_calendar_event(
+                        event_id=activity.id,
+                        source='activity',
+                        event_type=activity.name or 'Activity',
+                        name=activity.name or '',
+                        date_key=target_date.isoformat(),
+                        min_date=min_date,
+                        max_date=max_date,
+                        is_multi_day=is_multi_day,
+                        occ_start=occ_start,
+                        occ_end=occ_end,
+                        event_status=activity.status,
+                        user_id=activity.user_id,
+                        user_name=user_name,
+                        created_at=activity.created_at,
+                        selected_date=target_date.isoformat(),
+                    )
+                )
+                continue
+
+            act_data = SalesDailyActivitySerializer(activity, context={'request': request}).data
+            detailed_events.append({
+                'id': str(activity.id),
+                'source': 'activity',
+                'plan_id': None,
+                'activity_id': str(activity.id),
+                'title': _build_event_title('', activity.name, ''),
+                'type': activity.name or 'Activity',
+                'plan_date': None,
+                'date': activity.activity_date.isoformat() if activity.activity_date else None,
+                'selected_date': target_date.isoformat(),
+                'start_time': _format_time_value(occ_start),
+                'end_time': _format_time_value(occ_end),
+                'day_start_time': _format_time_value(occ_start),
+                'day_end_time': _format_time_value(occ_end),
+                'from_date': min_date.isoformat() if min_date else None,
+                'to_date': max_date.isoformat() if max_date else None,
+                'is_multi_day': is_multi_day,
+                'place': '',
+                'description': activity.notes or '',
+                'status': activity.status,
+                'self_vehicle': activity.self_vehicle,
+                'user': str(activity.user_id),
+                'user_name': act_data.get('user_name') or user_name,
+                'user_email': getattr(activity.user, 'email', '') or '',
+                'user_phone': getattr(activity.user, 'phone', '') or '',
+                'seminar_details': _extract_seminar_details(activity),
+                'activities': [act_data],
+                'custom_reminders': [],
+                'photos': act_data.get('photos', []),
+                'attendance': act_data.get('attendance'),
+                'is_checked_in': act_data.get('is_checked_in', False),
+                'check_in_method': act_data.get('check_in_method'),
+                'check_in_required': act_data.get('check_in_required', True),
+                'can_view_details': True,
+                'created_at': act_data.get('created_at'),
+                'updated_at': act_data.get('updated_at'),
+            })
+
+        detailed_events.sort(key=_event_sort_key)
+
+        return Response({
+            'date': target_date.isoformat(),
+            'day_of_week': target_date.strftime('%A'),
+            'can_view_details': can_view_details,
+            'total_events': len(detailed_events),
+            'events': detailed_events,
         })

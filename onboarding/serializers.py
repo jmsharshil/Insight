@@ -511,6 +511,7 @@ class AdmissionDetailSerializer(serializers.ModelSerializer):
         return obj.school_name_manual or None
     combo_future_batch_attempt = serializers.SerializerMethodField()
     combo_future_attempt_year = serializers.SerializerMethodField()
+    schofee_month_plans = serializers.SerializerMethodField()
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -526,6 +527,13 @@ class AdmissionDetailSerializer(serializers.ModelSerializer):
 
     def get_combo_future_attempt_year(self, obj):
         return obj.combo_future_batch.attempt_year if obj.combo_future_batch_id else None
+
+    def get_schofee_month_plans(self, obj):
+        if not obj.fee_structure_id or not obj.fee_structure:
+            return []
+        from fees.serializers import FeeStructureMonthPlanSerializer
+        qs = obj.fee_structure.month_plans.filter(is_active=True).order_by('months')
+        return FeeStructureMonthPlanSerializer(qs, many=True).data
 
     class Meta:
         model = Admission

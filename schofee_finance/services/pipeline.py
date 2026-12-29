@@ -580,15 +580,17 @@ class FinancePipelineService:
         """
         Call POST /v1/loan-applications with Idempotency-Key.
         """
+        emis = int(loan_terms.get("number_of_emis", 12))
         course_id = loan_terms.get("course_id") or finance_app.schofee_course_id
         if not course_id:
-            # Resolve from CourseMapping
-            mapping = CourseMapping.objects.filter(
-                local_course_slug=finance_app.admission.course, is_active=True
-            ).first()
-            if mapping:
-                course_id = mapping.schofee_course_id
-            else:
+            from schofee_finance.services.course_sync import resolve_schofee_course_for_admission
+            resolved = resolve_schofee_course_for_admission(
+                finance_app.admission,
+                number_of_emis=emis,
+                allow_any_fallback=False,
+            )
+            course_id = resolved.get("course_id")
+            if not course_id:
                 raise SchoFeeValidationError(
                     f"No SchoFee course ID provided or mapped for course '{finance_app.admission.course}'.",
                     status_code=400,
@@ -596,7 +598,6 @@ class FinancePipelineService:
                 )
 
         finance_app.schofee_course_id = course_id
-        emis = int(loan_terms.get("number_of_emis", 12))
         advance_emis = int(loan_terms.get("number_of_advance_emi", 0))
         downpayment = Decimal(str(loan_terms.get("downpayment_amount", 0)))
         disc_amt = loan_terms.get("discount_amount")

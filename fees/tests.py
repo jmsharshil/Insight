@@ -949,6 +949,111 @@ class FeeStructureAPITest(TestCase):
         self.assertIn('after_24_hours_till_15_days_amount', errors2)
         self.assertIn('installment_charge_percent', errors2)
 
+    def test_fee_structure_auto_generates_month_wise_sub_structures_and_syncs_to_schofee(self):
+        """
+        Creating a FeeStructure with installment_months=[2, 4], Institute Fee=50,000,
+        ICSI Registration=3,000 + Exam=2,000 (=5,000), charge=1%, SchoFee processing=1%:
+          - Auto-creates 2 FeeStructureMonthPlan sub-structures (2M and 4M):
+            * Institute (no ICSI):
+              - 2M: (50,000/2) + 500 = 25,500/mo -> Total 51,000
+              - 4M: (50,000/4) + 500 = 13,000/mo -> Total 52,000
+            * SchoFee (includes ICSI -> base 55,000; 1% per installment = 550; 1% processing = 550):
+              - 2M: ((55,000/2) + 550) * 2 + 550 = 56,650 -> 28,325/mo
+              - 4M: ((55,000/4) + 550) * 4 + 550 = 57,750 -> 14,438/mo
+          - Patching installment_months=[2, 6] removes 4M and creates 6M.
+          - Calling POST /api/v1/fee-structures/<id>/sync-schofee-courses/ with
+            SCHOFEE_CREATE_COURSE_ENABLED=True creates 2 courses on SchoFee in one API call.
+        """
+        from django.test import override_settings
+        from fees.models import FeeStructureMonthPlan
+        from schofee_finance.models import CourseMapping
+
+        res = self.client.post(
+            '/api/v1/fee-structures/',
+            data=json.dumps({
+                'name': 'CSEET_SCHOFEE_TEST',
+                'course': str(self.course.id),
+                'total_amount': 50000,
+                'icsi_registration_fees': 3000,
+                'icsi_exam_fees': 2000,
+                'installment_months': [2, 4],
+                'installment_charge_percent': '1.00',
+                'schofee_processing_fee_percent': '1.00',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(res.status_code, 201, res.json())
+        data = res.json()['data']
+        fs_id = data['id']
+        month_plans = data['month_plans']
+        self.assertEqual(len(month_plans), 2)
+
+        p2, p4 = month_plans[0], month_plans[1]
+        self.assertEqual(p2['months'], 2)
+        self.assertEqual(p2['name'], 'CSEET_SCHOFEE_TEST_2M')
+        self.assertEqual(Decimal(str(p2['institute_base_amount'])), Decimal('50000.00'))
+        self.assertEqual(Decimal(str(p2['institute_per_installment_amount'])), Decimal('25500.00'))
+        self.assertEqual(Decimal(str(p2['institute_total_amount'])), Decimal('51000.00'))
+        self.assertEqual(Decimal(str(p2['icsi_fees_amount'])), Decimal('5000.00'))
+        self.assertEqual(Decimal(str(p2['schofee_base_amount'])), Decimal('55000.00'))
+        self.assertEqual(Decimal(str(p2['schofee_processing_fee_amount'])), Decimal('550.00'))
+        self.assertEqual(Decimal(str(p2['schofee_total_amount'])), Decimal('56650.00'))
+        self.assertEqual(Decimal(str(p2['schofee_per_installment_amount'])), Decimal('28325.00'))
+        self.assertEqual(p2['schofee_sync_status'], 'pending')
+
+        self.assertEqual(p4['months'], 4)
+        self.assertEqual(p4['name'], 'CSEET_SCHOFEE_TEST_4M')
+        self.assertEqual(Decimal(str(p4['institute_per_installment_amount'])), Decimal('13000.00'))
+        self.assertEqual(Decimal(str(p4['institute_total_amount'])), Decimal('52000.00'))
+        self.assertEqual(Decimal(str(p4['schofee_base_amount'])), Decimal('55000.00'))
+        self.assertEqual(Decimal(str(p4['schofee_processing_fee_amount'])), Decimal('550.00'))
+        self.assertEqual(Decimal(str(p4['schofee_total_amount'])), Decimal('57750.00'))
+        self.assertEqual(Decimal(str(p4['schofee_per_installment_amount'])), Decimal('14438.00'))
+
+        # PATCH months from [2, 4] -> [2, 6] updates sub-structures automatically
+        patch_res = self.client.patch(
+            f'/api/v1/fee-structures/{fs_id}/',
+            data=json.dumps({'installment_months': [2, 6]}),
+            content_type='application/json',
+        )
+        self.assertEqual(patch_res.status_code, 200, patch_res.json())
+        patched_plans = patch_res.json()['data']['month_plans']
+        self.assertEqual([p['months'] for p in patched_plans], [2, 6])
+        self.assertEqual(FeeStructureMonthPlan.objects.filter(fee_structure_id=fs_id, is_active=True).count(), 2)
+
+        # Single sync API creates 2 courses on SchoFee (one per selected month: 2M and 6M)
+        with override_settings(SCHOFEE_CREATE_COURSE_ENABLED=True):
+            with patch('schofee_finance.services.client.SchoFeeClient.create_course') as mock_create_course:
+                mock_create_course.side_effect = [
+                    {'id': 'sf-course-uuid-2m'},
+                    {'id': 'sf-course-uuid-6m'},
+                ]
+                sync_res = self.client.post(
+                    f'/api/v1/fee-structures/{fs_id}/sync-schofee-courses/',
+                    data=json.dumps({}),
+                    content_type='application/json',
+                )
+                self.assertEqual(sync_res.status_code, 200, sync_res.json())
+                self.assertEqual(mock_create_course.call_count, 2)
+
+                call_2m = mock_create_course.call_args_list[0].kwargs
+                self.assertEqual(call_2m['course_name'], 'CSEET_SCHOFEE_TEST_2M')
+                self.assertEqual(call_2m['course_fees'], 56650.0)
+                self.assertEqual(call_2m['max_emi_months'], 2)
+
+                call_6m = mock_create_course.call_args_list[1].kwargs
+                self.assertEqual(call_6m['course_name'], 'CSEET_SCHOFEE_TEST_6M')
+                self.assertEqual(call_6m['max_emi_months'], 6)
+
+                sync_data = sync_res.json()['data']
+                self.assertEqual(sync_data['sync_summary']['synced_count'], 2)
+                self.assertEqual(
+                    [p['schofee_course_id'] for p in sync_data['month_plans']],
+                    ['sf-course-uuid-2m', 'sf-course-uuid-6m'],
+                )
+                self.assertTrue(CourseMapping.objects.filter(schofee_course_id='sf-course-uuid-2m').exists())
+                self.assertTrue(CourseMapping.objects.filter(schofee_course_id='sf-course-uuid-6m').exists())
+
     def test_fee_structure_with_syllabus_and_modules_count(self):
         from batches.models import CourseLevel, Syllabus, SyllabusModule
 

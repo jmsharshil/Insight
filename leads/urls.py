@@ -1,7 +1,7 @@
 from django.urls import path
 from .views import (
     LeadStatusUpdateView, LeadListView, LeadDetailView, LeadReassignView, LeadAssignView,
-    LeadTransferRequestListCreateView, LeadTransferRequestReviewView,
+    LeadTransferRequestListCreateView, LeadTransferRequestReviewView, LeadFeedbackListView,
     SalesDailyPlanView, SalesDailyPlanDetailView, TriggerSalesRemindersView,
     SalesDailyActivityView, SalesDailyActivityCompleteView, SalesActivityPhotoView,
     OdometerReadingListView, OdometerReadingDetailView,
@@ -11,10 +11,13 @@ from .views import (
     SalesAttendanceApprovalListView,
     SalesAttendanceApprovalApproveView,
     SalesAttendanceApprovalRejectView,
+    SalesEventsCalendarView,
+    SalesEventsByDateView,
 )
 
 urlpatterns = [
     path("leads/", LeadListView.as_view(), name="lead-list"),
+    path("leads/feedbacks/", LeadFeedbackListView.as_view(), name="lead-feedback-list"),
     path("leads/<int:lead_id>/", LeadDetailView.as_view(), name="lead-detail"),
     path("leads/<int:lead_id>/status/", LeadStatusUpdateView.as_view(), name="lead-status-update"),
     path("leads/<int:lead_id>/assign/", LeadAssignView.as_view(), name="lead-assign"),
@@ -40,6 +43,11 @@ urlpatterns = [
     path("sales/attendance-approvals/", SalesAttendanceApprovalListView.as_view(), name="sales-attendance-approvals-list"),
     path("sales/attendance-approvals/<uuid:pk>/approve/", SalesAttendanceApprovalApproveView.as_view(), name="sales-attendance-approvals-approve"),
     path("sales/attendance-approvals/<uuid:pk>/reject/", SalesAttendanceApprovalRejectView.as_view(), name="sales-attendance-approvals-reject"),
+
+    # Sales events calendar (monthly view & per-date full details)
+    path("sales/calendar/", SalesEventsCalendarView.as_view(), name="sales-events-calendar"),
+    path("sales/calendar/day/", SalesEventsByDateView.as_view(), name="sales-events-calendar-day"),
+    path("sales/calendar/<str:date_str>/", SalesEventsByDateView.as_view(), name="sales-events-calendar-date"),
 
     # User seminar & fair statistics
     path("sales/users/<uuid:user_id>/stats/", SalesUserActivityStatsView.as_view(), name="sales-user-activity-stats"),

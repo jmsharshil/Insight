@@ -1233,6 +1233,15 @@ class AdmissionListView(APIView):
                     'razorpay_payment_status': admission.razorpay_payment_status,
                     'razorpay_payment_link':   admission.razorpay_payment_link,
                     'payment_history':         admission.get_payment_history_list(),
+                    'schofee_month_plans': (
+                        __import__('fees.serializers', fromlist=['FeeStructureMonthPlanSerializer'])
+                        .FeeStructureMonthPlanSerializer(
+                            admission.fee_structure.month_plans.filter(is_active=True).order_by('months'),
+                            many=True,
+                        ).data
+                        if admission.fee_structure_id and admission.fee_structure
+                        else []
+                    ),
                     'assigned_counsellor':     counsellor_data,
                 },
             },

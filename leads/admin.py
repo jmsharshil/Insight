@@ -31,7 +31,14 @@ class SalesDailyActivityAdmin(admin.ModelAdmin):
     search_fields = ('user__name', 'user__email', 'notes',)
 
 
-from leads.models import LeadTransferRequest, SalesDailyActivityTiming, SalesActivityPhoto, OdometerReading, SalesPlanReminder
+from leads.models import LeadTransferRequest, LeadFeedback, SalesDailyActivityTiming, SalesActivityPhoto, OdometerReading, SalesPlanReminder
+
+@admin.register(LeadFeedback)
+class LeadFeedbackAdmin(admin.ModelAdmin):
+    list_display = ('id', 'lead', 'sender_name', 'sender_wa_id', 'rating', 'recommend', 'suggestion', 'submitted_at')
+    list_filter = ('rating', 'recommend', 'submitted_at')
+    search_fields = ('lead__first_name', 'lead__surname', 'sender_wa_id', 'sender_name', 'suggestion', 'flow_token')
+    readonly_fields = ('submitted_at', 'raw_response')
 
 @admin.register(LeadTransferRequest)
 class LeadTransferRequestAdmin(admin.ModelAdmin):

@@ -387,15 +387,16 @@ def _resolve_admission_and_auto_populate(payload: Dict[str, Any]) -> Tuple[Optio
             "downpayment_amount": Decimal("0"),
         }
 
-    # Resolve course_id from CourseMapping
+    # Resolve course_id from admission.fee_structure month plan first, then CourseMapping
     if not loan_terms.get("course_id"):
-        mapping = CourseMapping.objects.filter(local_course_slug=admission.course, is_active=True).first()
-        if mapping:
-            loan_terms["course_id"] = mapping.schofee_course_id
-        else:
-            default_map = CourseMapping.objects.filter(is_active=True).first()
-            if default_map:
-                loan_terms["course_id"] = default_map.schofee_course_id
+        from schofee_finance.services.course_sync import resolve_schofee_course_for_admission
+        resolved = resolve_schofee_course_for_admission(
+            admission,
+            number_of_emis=loan_terms.get("number_of_emis"),
+            allow_any_fallback=True,
+        )
+        if resolved.get("course_id"):
+            loan_terms["course_id"] = resolved["course_id"]
 
     payload["loan_terms"] = loan_terms
 
@@ -943,15 +944,17 @@ class FinanceLoanCreateView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        target_course_id = validated_data.get("course_id")
-        if not target_course_id:
-            mapping = CourseMapping.objects.filter(local_course_slug=admission.course, is_active=True).first()
-            if mapping:
-                target_course_id = mapping.schofee_course_id
-            else:
-                default_map = CourseMapping.objects.filter(is_active=True).first()
-                if default_map:
-                    target_course_id = default_map.schofee_course_id
+        from schofee_finance.services.course_sync import resolve_schofee_course_for_admission
+        requested_emis = validated_data.get("number_of_emis", 12)
+        resolved_course = resolve_schofee_course_for_admission(
+            admission,
+            number_of_emis=requested_emis,
+            explicit_course_id=validated_data.get("course_id"),
+            allow_any_fallback=True,
+        )
+        target_course_id = resolved_course.get("course_id")
+        matched_month_plan = resolved_course.get("month_plan")
+        course_resolution_source = resolved_course.get("resolution_source")
 
         force_new = str(request.data.get("force_new", "")).lower() in ("true", "1", "yes")
 
@@ -1010,6 +1013,11 @@ class FinanceLoanCreateView(APIView):
                 loan_terms=loan_terms,
             )
             data = FinanceApplicationDetailSerializer(finance_app).data
+            if matched_month_plan is not None:
+                from fees.serializers import FeeStructureMonthPlanSerializer
+                data["matched_month_plan"] = FeeStructureMonthPlanSerializer(matched_month_plan).data
+            if course_resolution_source:
+                data["course_resolution_source"] = course_resolution_source
 
             # Fetch live loan details to attach consents and loan structure
             if finance_app.schofee_loan_app_id:

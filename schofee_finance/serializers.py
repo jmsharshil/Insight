@@ -359,6 +359,7 @@ class FinanceApplicationDetailSerializer(serializers.ModelSerializer):
             "status",
             "schofee_student_id",
             "schofee_loan_app_id",
+            "schofee_course_id",
             "number_of_emis",
             "number_of_advance_emi",
             "downpayment_amount",
