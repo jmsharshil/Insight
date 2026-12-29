@@ -547,3 +547,59 @@ class ViewsAndIDORTests(BaseFinanceTestCase):
         self.assertEqual(resp.data["data"]["course_resolution_source"], "fee_structure_month_plan")
         self.assertEqual(resp.data["data"]["matched_month_plan"]["months"], 4)
         self.assertEqual(Decimal(str(resp.data["data"]["matched_month_plan"]["schofee_total_amount"])), Decimal("57750.00"))
+
+    @patch("schofee_finance.services.client.SchoFeeClient.get_required_actions", return_value={"items": [{"type": "OTP"}]})
+    @patch("schofee_finance.services.client.SchoFeeClient.get_loan_application", return_value={"status": "OTP_PENDING", "consent": {"items": []}})
+    def test_resume_incomplete_schofee_process_by_admission_code(
+        self, _mock_get_loan, _mock_req_actions
+    ):
+        """
+        Reopening an incomplete admission by its admission_code (e.g. IIPS-000001)
+        returns both:
+          1. GET /api/v1/admissions/<admission_code>/ -> includes schofee_month_plans and
+             finance_application with resume_step='PARTICIPANT_OTP' & is_completed=False.
+          2. GET /api/v1/finance/applications/<admission_code>/ -> resolves by IIPS- code
+             and returns live resume_step='PARTICIPANT_OTP'.
+        """
+        from decimal import Decimal
+        from fees.models import FeeStructure
+        from fees.utils import sync_fee_structure_month_plans
+
+        fs = FeeStructure.objects.create(
+            name="CSEET_RESUME_TEST",
+            total_amount=Decimal("50000.00"),
+            icsi_registration_fees=Decimal("5000.00"),
+            installment_months=[2, 4],
+        )
+        sync_fee_structure_month_plans(fs)
+        self.admission.fee_structure = fs
+        self.admission.payment_type = "finance"
+        self.admission.save(update_fields=["fee_structure", "payment_type"])
+
+        self.finance_app.schofee_student_id = "stu-resume-001"
+        self.finance_app.schofee_loan_app_id = "loan-resume-001"
+        self.finance_app.number_of_emis = 4
+        self.finance_app.status = FinanceApplicationStatus.OTP_PENDING
+        self.finance_app.save()
+
+        adm_code = self.admission.admission_code
+        self.api_client.force_authenticate(user=self.student_user)
+
+        # 1. Admission detail endpoint returns both incomplete admission & SchoFee resume state
+        adm_res = self.api_client.get(f"/api/v1/admissions/{adm_code}/")
+        self.assertEqual(adm_res.status_code, status.HTTP_200_OK, adm_res.data)
+        adm_data = adm_res.data["data"]
+        self.assertEqual(len(adm_data["schofee_month_plans"]), 2)
+        self.assertIsNotNone(adm_data["finance_application"])
+        self.assertEqual(adm_data["finance_application"]["status"], "OTP_PENDING")
+        self.assertEqual(adm_data["finance_application"]["resume_step"], "PARTICIPANT_OTP")
+        self.assertFalse(adm_data["finance_application"]["is_completed"])
+        self.assertEqual(adm_data["finance_application"]["number_of_emis"], 4)
+
+        # 2. Finance detail endpoint also resolves directly by IIPS- admission code
+        fin_res = self.api_client.get(f"/api/v1/finance/applications/{adm_code}/")
+        self.assertEqual(fin_res.status_code, status.HTTP_200_OK, fin_res.data)
+        fin_data = fin_res.data["data"]
+        self.assertEqual(fin_data["admission_code"], adm_code)
+        self.assertEqual(fin_data["resume_step"], "PARTICIPANT_OTP")
+        self.assertFalse(fin_data["is_completed"])

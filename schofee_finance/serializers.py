@@ -22,6 +22,7 @@ from rest_framework import serializers
 from .models import (
     CourseMapping,
     FinanceApplication,
+    FinanceApplicationStatus,
     FinanceBankStatement,
     FinanceDocument,
     FinanceParticipant,
@@ -326,6 +327,15 @@ class FinanceStudentDetailSerializer(serializers.ModelSerializer):
         adm = obj.admission
         return f"{adm.first_name} {adm.surname or ''}".strip()
 
+    def get_resume_step(self, obj) -> str:
+        return compute_finance_resume_step(obj)["resume_step"]
+
+    def get_is_completed(self, obj) -> bool:
+        return compute_finance_resume_step(obj)["is_completed"]
+
+    def get_next_action(self, obj) -> str:
+        return compute_finance_resume_step(obj)["next_action"]
+
 
 class FinanceBankStatementSerializer(serializers.ModelSerializer):
     class Meta:
@@ -341,11 +351,118 @@ class FinanceBankStatementSerializer(serializers.ModelSerializer):
         ]
 
 
+def compute_finance_resume_step(finance_app: FinanceApplication) -> dict:
+    """
+    Determine the exact step where the user can resume an incomplete SchoFee
+    finance process when reopening their admission link (`admission_id` / `IIPS-xxxxxx`).
+    """
+    status_val = finance_app.status
+    if status_val in (FinanceApplicationStatus.ENROLLED, FinanceApplicationStatus.SUBMITTED):
+        return {
+            "resume_step": "COMPLETED",
+            "is_completed": True,
+            "next_action": "Loan application submitted; enrollment completed.",
+        }
+    if status_val == FinanceApplicationStatus.REJECTED:
+        return {
+            "resume_step": "REJECTED",
+            "is_completed": False,
+            "next_action": "SchoFee loan was not approved; switch to institute installment plan or regular payment.",
+        }
+    if not finance_app.schofee_student_id:
+        return {
+            "resume_step": "CREATE_STUDENT_AND_KYC",
+            "is_completed": False,
+            "next_action": "Upload KYC documents and register student via POST /api/v1/finance/students/.",
+        }
+    if not finance_app.schofee_loan_app_id:
+        return {
+            "resume_step": "CREATE_LOAN",
+            "is_completed": False,
+            "next_action": "Select number_of_emis and create loan via POST /api/v1/finance/loans/.",
+        }
+    if status_val in (FinanceApplicationStatus.LOAN_CREATED, FinanceApplicationStatus.OTP_PENDING):
+        return {
+            "resume_step": "PARTICIPANT_OTP",
+            "is_completed": False,
+            "next_action": "Complete participant OTP verification via /participants/<id>/otp/send/ & verify/.",
+        }
+    if status_val == FinanceApplicationStatus.OTP_VERIFIED or finance_app.credit_status in (None, "", "OTP_REQUIRED", "FAILED"):
+        if finance_app.credit_status == "OTP_REQUIRED":
+            return {
+                "resume_step": "CREDIT_REPORT_OTP",
+                "is_completed": False,
+                "next_action": "Verify Credit Bureau OTP via POST /api/v1/finance/applications/<id>/credit-report/otp/verify/.",
+            }
+        if not finance_app.credit_request_id:
+            return {
+                "resume_step": "CREDIT_REPORT",
+                "is_completed": False,
+                "next_action": "Request credit report via POST /api/v1/finance/applications/<id>/credit-report/.",
+            }
+    if status_val == FinanceApplicationStatus.CREDIT_PROCESSING:
+        return {
+            "resume_step": "CREDIT_REPORT_OTP" if finance_app.credit_status == "OTP_REQUIRED" else "CREDIT_REPORT_POLL",
+            "is_completed": False,
+            "next_action": "Complete or check credit report status.",
+        }
+    if status_val in (FinanceApplicationStatus.CREDIT_READY, FinanceApplicationStatus.BANKING_PROCESSING):
+        if finance_app.banking_status == "PROCESSING":
+            return {
+                "resume_step": "BANKING_REPORT_POLL",
+                "is_completed": False,
+                "next_action": "Wait for banking report completion or check reports/CAM readiness.",
+            }
+        return {
+            "resume_step": "BANK_STATEMENTS",
+            "is_completed": False,
+            "next_action": "Upload/validate bank statements and request banking report.",
+        }
+    if status_val == FinanceApplicationStatus.BANKING_READY:
+        return {
+            "resume_step": "OFFER_EVALUATION",
+            "is_completed": False,
+            "next_action": "Check CAM readiness and trigger offer evaluation via /offer-evaluations/.",
+        }
+    if status_val == FinanceApplicationStatus.EVALUATION_PROCESSING:
+        return {
+            "resume_step": "OFFER_EVALUATION_POLL",
+            "is_completed": False,
+            "next_action": "Poll eligible NBFC offers via GET /api/v1/finance/applications/<id>/offers/.",
+        }
+    if status_val == FinanceApplicationStatus.OFFERS_READY:
+        return {
+            "resume_step": "SELECT_OFFER_OR_PAY_PROCESSING_FEE",
+            "is_completed": False,
+            "next_action": "Select an NBFC offer and pay processing fee (if required) or submit offer.",
+        }
+    if status_val == FinanceApplicationStatus.PAYMENT_PENDING:
+        return {
+            "resume_step": "PAY_PROCESSING_FEE",
+            "is_completed": False,
+            "next_action": "Complete processing fee payment using processing_fee_url.",
+        }
+    if status_val == FinanceApplicationStatus.PAYMENT_PAID:
+        return {
+            "resume_step": "SUBMIT_OFFER",
+            "is_completed": False,
+            "next_action": "Submit selected NBFC offer via POST /api/v1/finance/applications/<id>/submit/.",
+        }
+    return {
+        "resume_step": "RESUME_LOAN",
+        "is_completed": False,
+        "next_action": "Fetch live details via GET /api/v1/finance/applications/<admission_id>/ to resume.",
+    }
+
+
 class FinanceApplicationDetailSerializer(serializers.ModelSerializer):
     participants = FinanceParticipantSerializer(many=True, read_only=True)
     bank_statements = FinanceBankStatementSerializer(many=True, read_only=True)
     admission_code = serializers.CharField(source="admission.admission_code", read_only=True)
     admission_name = serializers.SerializerMethodField()
+    resume_step = serializers.SerializerMethodField()
+    is_completed = serializers.SerializerMethodField()
+    next_action = serializers.SerializerMethodField()
 
     class Meta:
         model = FinanceApplication
@@ -357,6 +474,9 @@ class FinanceApplicationDetailSerializer(serializers.ModelSerializer):
             "external_student_ref",
             "external_application_ref",
             "status",
+            "resume_step",
+            "is_completed",
+            "next_action",
             "schofee_student_id",
             "schofee_loan_app_id",
             "schofee_course_id",
@@ -395,6 +515,15 @@ class FinanceApplicationDetailSerializer(serializers.ModelSerializer):
     def get_admission_name(self, obj) -> str:
         adm = obj.admission
         return f"{adm.first_name} {adm.surname or ''}".strip()
+
+    def get_resume_step(self, obj) -> str:
+        return compute_finance_resume_step(obj)["resume_step"]
+
+    def get_is_completed(self, obj) -> bool:
+        return compute_finance_resume_step(obj)["is_completed"]
+
+    def get_next_action(self, obj) -> str:
+        return compute_finance_resume_step(obj)["next_action"]
 
 
 # ── OTP Action Serializers ───────────────────────────────────────────────────

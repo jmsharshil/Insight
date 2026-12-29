@@ -512,6 +512,7 @@ class AdmissionDetailSerializer(serializers.ModelSerializer):
     combo_future_batch_attempt = serializers.SerializerMethodField()
     combo_future_attempt_year = serializers.SerializerMethodField()
     schofee_month_plans = serializers.SerializerMethodField()
+    finance_application = serializers.SerializerMethodField()
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -534,6 +535,22 @@ class AdmissionDetailSerializer(serializers.ModelSerializer):
         from fees.serializers import FeeStructureMonthPlanSerializer
         qs = obj.fee_structure.month_plans.filter(is_active=True).order_by('months')
         return FeeStructureMonthPlanSerializer(qs, many=True).data
+
+    def get_finance_application(self, obj):
+        try:
+            from schofee_finance.models import FinanceApplication
+            from schofee_finance.serializers import FinanceApplicationDetailSerializer
+            app = (
+                FinanceApplication.objects.filter(admission=obj)
+                .prefetch_related('participants', 'bank_statements')
+                .order_by('-id')
+                .first()
+            )
+            if not app:
+                return None
+            return FinanceApplicationDetailSerializer(app).data
+        except Exception:
+            return None
 
     class Meta:
         model = Admission
