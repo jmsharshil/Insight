@@ -185,16 +185,27 @@ class CourseCreateUpdateSerializer(serializers.ModelSerializer):
 
 # E2 — forward declare so SubjectListSerializer can reference it
 class ChapterSerializer(serializers.ModelSerializer):
-    """Read/write serializer for Chapter (E2). faculties = User IDs (role='faculty')."""
+    """Read/write serializer for Chapter (E2). faculties = User IDs (primary or additional role 'faculty')."""
     subject_name = serializers.CharField(source='subject.name', read_only=True)
     syllabus_name = serializers.CharField(source='syllabus.name', read_only=True)
     module_name = serializers.CharField(source='module.name', read_only=True)
     faculties = serializers.PrimaryKeyRelatedField(
         many=True,
-        queryset=User.objects.filter(role='faculty'),
+        queryset=User.objects.none(),
         required=False,
     )
     faculties_details = serializers.SerializerMethodField(read_only=True)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        from core.utils import get_role_filter_q
+        faculty_qs = User.objects.filter(get_role_filter_q('faculty'))
+        faculties_field = self.fields.get('faculties')
+        if faculties_field is not None:
+            if hasattr(faculties_field, 'child_relation'):
+                faculties_field.child_relation.queryset = faculty_qs
+            else:
+                faculties_field.queryset = faculty_qs
 
     class Meta:
         model = Chapter

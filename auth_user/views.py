@@ -388,46 +388,19 @@ class AddUserAPIView(APIView):
                 serializer.validated_data['branch'] = manager_branch
                 primary_branch = manager_branch
 
-            # Faculty requires at least a primary branch
-            if role == 'faculty' and not primary_branch and not extra_branches:
+            # Faculty (primary or secondary role) requires at least a primary branch
+            additional_roles = serializer.validated_data.get('additional_roles') or []
+            is_faculty_user = (role == 'faculty') or ('faculty' in additional_roles)
+            if is_faculty_user and not primary_branch and not extra_branches:
                 return Response({"branch": ["Branch is required when creating a faculty user."]}, status=status.HTTP_400_BAD_REQUEST)
 
             user = serializer.save()
             
-            # Automatically create FacultyProfile for faculty users
-            if user.role == 'faculty':
+            # Automatically create FacultyProfile for faculty users (primary or additional_roles)
+            if user.has_role('faculty'):
                 try:
-                    from faculty.models import FacultyProfile
-                    from faculty.utils import generate_employee_id
-                    from django.utils import timezone
-                    if not FacultyProfile.objects.filter(user=user).exists():
-                        emp_id = generate_employee_id(user.branch)
-                        from faculty.utils import generate_faculty_qr_code
-                        qr_file = generate_faculty_qr_code(emp_id)
-                        fp = FacultyProfile.objects.create(
-                            user=user,
-                            branch=user.branch,
-                            employee_id=emp_id,
-                            qualification=user.qualification or 'N/A',
-                            specialization=user.specialization or 'N/A',
-                            subject_expertise=user.subject_expertise or '',
-                            level=user.level or 'cseet',
-                            joining_date=user.joining_date or timezone.now().date(),
-                            employment_type=user.employment_type,
-                            hourly_rate=user.hourly_rate,
-                            session_hours=user.session_hours,
-                            salary=user.salary,
-                            salary_retention_percentage=user.salary_retention_percentage,
-                            bank_account=user.bank_account or '',
-                            ifsc_code=user.ifsc_code or '',
-                            pan_number=user.pan_number or '',
-                            work_start_time=user.work_start_time,
-                            work_end_time=user.work_end_time,
-                        )
-                        if qr_file:
-                            fp.qr_code.save(qr_file.name, qr_file, save=True)
-                        if user.levels.exists():
-                            fp.levels.set(user.levels.all())
+                    from faculty.utils import ensure_faculty_profile
+                    ensure_faculty_profile(user)
                 except Exception:
                     # If faculty profile fails to create, log it but don't break the user creation
                     pass

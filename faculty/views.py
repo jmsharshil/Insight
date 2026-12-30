@@ -68,23 +68,53 @@ class FacultyListCreateView(APIView):
     ordering_fields = '__all__'
 
     def get(self, request):
+        from django.contrib.auth import get_user_model
+        from core.utils import get_role_filter_q
+        from .utils import ensure_faculty_profile, ensure_faculty_profiles_for_users
+
         role = _user_role(request.user)
-        if role == 'faculty':
-            try:
-                fp = FacultyProfile.objects.get(user=request.user)
-                return Response({'success': True, 'data': FacultyDetailSerializer(fp, context={'request': request}).data})
-            except FacultyProfile.DoesNotExist:
+        has_faculty_role = (
+            request.user.has_role('faculty')
+            if hasattr(request.user, 'has_role')
+            else (role == 'faculty')
+        )
+        if role not in FACULTY_VIEW_ROLES and has_faculty_role:
+            fp = ensure_faculty_profile(request.user)
+            if fp is None:
                 return Response({'success': False, 'message': 'Profile not found.'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'success': True, 'data': FacultyDetailSerializer(fp, context={'request': request}).data})
         if role not in FACULTY_VIEW_ROLES:
             return Response({'success': False, 'message': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
 
         try:
+            branch_ids = get_user_branch_ids(request.user)
+
+            # Backfill missing FacultyProfile records for users with 'faculty' as primary or secondary role
+            User = get_user_model()
+            faculty_users_qs = User.objects.filter(get_role_filter_q('faculty'))
+            if role == 'branch_manager':
+                if branch_ids:
+                    faculty_users_qs = faculty_users_qs.filter(
+                        Q(branch_id__in=branch_ids) | Q(branches__id__in=branch_ids)
+                    )
+                else:
+                    faculty_users_qs = faculty_users_qs.none()
+            elif getattr(request.user, 'organization', None):
+                faculty_users_qs = faculty_users_qs.filter(organization=request.user.organization)
+            if role not in ('super_admin', 'branch_manager'):
+                if branch_ids:
+                    faculty_users_qs = faculty_users_qs.filter(
+                        Q(branch_id__in=branch_ids) | Q(branches__id__in=branch_ids)
+                    )
+            ensure_faculty_profiles_for_users(faculty_users_qs)
+
             qs = FacultyProfile.objects.select_related('user', 'branch').prefetch_related(
                 'batch_assignments__batch', 'levels', 'levels__course'
+            ).filter(
+                get_role_filter_q('faculty', prefix='user__')
             ).annotate(
                 batch_count=Count('batch_assignments', distinct=True)
             )
-            branch_ids = get_user_branch_ids(request.user)
             if role == 'branch_manager':
                 if branch_ids:
                     qs = qs.filter(branch_id__in=branch_ids)
@@ -247,25 +277,46 @@ class FacultyDetailView(APIView):
 
     def _get_faculty(self, request, faculty_id):
         try:
+            from django.contrib.auth import get_user_model
             from django.db.models import Q
+            from .utils import ensure_faculty_profile
+
             qs = FacultyProfile.objects.select_related('user', 'branch').prefetch_related(
                 'batch_assignments__batch', 'levels', 'levels__course', 'user__faculty_chapters__subject'
             ).all()
             if getattr(request.user, 'organization', None):
                 qs = qs.filter(branch__organization=request.user.organization)
-            return qs.filter(Q(id=faculty_id) | Q(user_id=faculty_id)).first()
+            fp = qs.filter(Q(id=faculty_id) | Q(user_id=faculty_id)).first()
+            if fp is not None:
+                return fp
+
+            # Auto-create missing FacultyProfile if faculty_id is a User with 'faculty' in role/additional_roles
+            User = get_user_model()
+            user_qs = User.objects.filter(id=faculty_id)
+            if getattr(request.user, 'organization', None):
+                user_qs = user_qs.filter(organization=request.user.organization)
+            user_obj = user_qs.first()
+            if user_obj and hasattr(user_obj, 'has_role') and user_obj.has_role('faculty'):
+                created_fp = ensure_faculty_profile(user_obj)
+                if created_fp is not None:
+                    return qs.filter(id=created_fp.id).first()
+            return None
         except Exception:
             return None
 
     def get(self, request, faculty_id):
         role = _user_role(request.user)
+        has_faculty_role = (
+            request.user.has_role('faculty')
+            if hasattr(request.user, 'has_role')
+            else (role == 'faculty')
+        )
         fp = self._get_faculty(request, faculty_id)
         if fp is None:
             return Response({'success': False, 'message': 'Not found.'}, status=status.HTTP_404_NOT_FOUND)
-        if role == 'faculty' and fp.user != request.user:
-            return Response({'success': False, 'message': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
-        if role not in FACULTY_VIEW_ROLES + ['faculty']:
-            return Response({'success': False, 'message': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
+        if role not in FACULTY_VIEW_ROLES:
+            if not (has_faculty_role and fp.user == request.user):
+                return Response({'success': False, 'message': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
         return Response({'success': True, 'data': FacultyDetailSerializer(fp, context={'request': request}).data})
 
     def patch(self, request, faculty_id):

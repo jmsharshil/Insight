@@ -980,58 +980,15 @@ class UpdateUserSerializer(EmployeeFieldsMixin, serializers.ModelSerializer):
                 instance.level = lvl_str
                 instance.save(update_fields=['level'])
 
-        # Sync all employee fields to FacultyProfile if it exists
-        if instance.role == 'faculty':
+        # Sync all employee fields to FacultyProfile for primary or secondary faculty users
+        if instance.has_role('faculty'):
             try:
-                from faculty.models import FacultyProfile
-                from faculty.utils import generate_employee_id
-                from django.utils import timezone
-                fp = FacultyProfile.objects.filter(user=instance).first()
-                if not fp:
-                    emp_id = generate_employee_id(instance.branch)
-                    fp = FacultyProfile.objects.create(
-                        user=instance,
-                        branch=instance.branch,
-                        employee_id=emp_id,
-                        qualification=instance.qualification or 'N/A',
-                        specialization=instance.specialization or 'N/A',
-                        subject_expertise=instance.subject_expertise or '',
-                        level=instance.level or 'cseet',
-                        joining_date=instance.joining_date or timezone.now().date(),
-                        employment_type=instance.employment_type or 'full_time',
-                        hourly_rate=instance.hourly_rate,
-                        session_hours=instance.session_hours,
-                        salary=instance.salary,
-                        salary_retention_percentage=instance.salary_retention_percentage,
-                        bank_account=instance.bank_account or '',
-                        ifsc_code=instance.ifsc_code or '',
-                        pan_number=instance.pan_number or '',
-                        work_start_time=instance.work_start_time,
-                        work_end_time=instance.work_end_time,
-                    )
-                fp.qualification = instance.qualification
-                fp.specialization = instance.specialization
-                fp.subject_expertise = instance.subject_expertise
-                fp.level = instance.level
-                fp.employment_type = instance.employment_type
-                fp.joining_date = instance.joining_date
-                fp.hourly_rate = instance.hourly_rate
-                fp.session_hours = instance.session_hours
-                fp.salary = instance.salary
-                fp.salary_retention_percentage = instance.salary_retention_percentage
-                fp.bank_account = instance.bank_account
-                fp.ifsc_code = instance.ifsc_code
-                fp.pan_number = instance.pan_number
-                fp.work_start_time = instance.work_start_time
-                fp.work_end_time = instance.work_end_time
-                fp.save(update_fields=[
-                    'qualification', 'specialization', 'subject_expertise', 'level',
-                    'employment_type', 'joining_date', 'hourly_rate', 'session_hours',
-                    'salary', 'salary_retention_percentage', 'bank_account',
-                    'ifsc_code', 'pan_number', 'work_start_time', 'work_end_time',
-                ])
-                if levels_data is not None:
-                    fp.levels.set(instance.levels.all())
+                from faculty.utils import ensure_faculty_profile
+                ensure_faculty_profile(
+                    instance,
+                    sync_existing=True,
+                    sync_levels=(levels_data is not None),
+                )
             except Exception as e:
                 pass
                 

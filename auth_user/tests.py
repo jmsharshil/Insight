@@ -872,6 +872,105 @@ class AuthUserAPITestCase(TestCase):
         self.assertEqual(get_res.data['ifsc_code'], 'HDFC0001234')
         self.assertEqual(get_res.data['pan_number'], 'ABCDE1234F')
 
+    def test_secondary_faculty_role_can_be_assigned_to_chapter_and_appears_in_faculty_list(self):
+        from unittest.mock import patch
+        from batches.models import Course, Subject
+        from batches.serializers import ChapterSerializer
+        from faculty.models import FacultyProfile
+        from faculty.views import FacultyDetailView, FacultyListCreateView
+        from rest_framework.test import APIRequestFactory, force_authenticate
+
+        org = Organization.objects.create(name='Secondary Faculty Org')
+        branch = Branch.objects.create(
+            organization=org,
+            name='Secondary Faculty Branch',
+            address='456 Main St',
+            city='Pune',
+            state='Maharashtra',
+            pincode='411001',
+            phone='9999999981',
+            email='secfaculty@example.com',
+        )
+        super_admin = User.objects.create_user(
+            username='sec_fac_admin',
+            email='sec_fac_admin@test.org',
+            password='Secret123!',
+            role='super_admin',
+            organization=org,
+            phone='9999999982',
+            name='Sec Fac Admin',
+            is_active=True,
+        )
+
+        # 1. Existing user with faculty in additional_roles (without FacultyProfile yet)
+        existing_sec_faculty = User.objects.create_user(
+            username='existing_sec_fac',
+            email='existing_sec_fac@test.org',
+            password='Secret123!',
+            role='counsellor',
+            additional_roles=['faculty'],
+            organization=org,
+            branch=branch,
+            phone='9888866661',
+            name='Existing Secondary Faculty',
+            is_active=True,
+            bank_account='998877665544',
+            ifsc_code='SBIN0001234',
+            pan_number='ZZZZZ1234Z',
+        )
+        self.assertFalse(FacultyProfile.objects.filter(user=existing_sec_faculty).exists())
+
+        # ChapterSerializer accepts secondary-role faculty UUID
+        course = Course.objects.create(organization=org, name='CS Exec')
+        subject = Subject.objects.create(organization=org, name='Tax Law')
+        ch_ser = ChapterSerializer(
+            data={'subject': str(subject.id), 'name': 'Direct Tax', 'faculties': [str(existing_sec_faculty.id)]}
+        )
+        self.assertTrue(ch_ser.is_valid(), ch_ser.errors)
+        chapter = ch_ser.save()
+        self.assertIn(existing_sec_faculty, chapter.faculties.all())
+
+        # FacultyListCreateView auto-backfills and returns the secondary-role faculty
+        factory = APIRequestFactory()
+        list_req = factory.get('/api/v1/faculty/')
+        force_authenticate(list_req, user=super_admin)
+        list_res = FacultyListCreateView.as_view()(list_req)
+        self.assertEqual(list_res.status_code, 200)
+        returned_emails = {item['email'] for item in list_res.data['data']}
+        self.assertIn('existing_sec_fac@test.org', returned_emails)
+
+        # FacultyDetailView works via User UUID and returns bank details
+        detail_req = factory.get(f'/api/v1/faculty/{existing_sec_faculty.id}/')
+        force_authenticate(detail_req, user=super_admin)
+        detail_res = FacultyDetailView.as_view()(detail_req, faculty_id=existing_sec_faculty.id)
+        self.assertEqual(detail_res.status_code, 200)
+        self.assertEqual(detail_res.data['data']['bank_account'], '998877665544')
+
+        # 2. Newly added user with faculty in additional_roles auto-creates FacultyProfile
+        self.client.force_authenticate(user=super_admin)
+        with patch('auth_user.views.send_password_set_email'):
+            add_res = self.client.post(
+                reverse('add-user'),
+                {
+                    'email': 'new_sec_fac@test.org',
+                    'phone': '9888866662',
+                    'name': 'New Secondary Faculty',
+                    'role': 'counsellor',
+                    'additional_roles': ['faculty'],
+                    'branch': str(branch.id),
+                    'bank_account': '554433221100',
+                    'ifsc_code': 'ICIC0001234',
+                    'pan_number': 'YYYYY1234Y',
+                },
+                format='json',
+            )
+        self.assertEqual(add_res.status_code, 201, add_res.data)
+        new_user = User.objects.get(id=add_res.data['user_id'])
+        new_fp = FacultyProfile.objects.get(user=new_user)
+        self.assertEqual(new_fp.bank_account, '554433221100')
+        self.assertEqual(new_fp.ifsc_code, 'ICIC0001234')
+        self.assertEqual(new_fp.pan_number, 'YYYYY1234Y')
+
 
 
 
