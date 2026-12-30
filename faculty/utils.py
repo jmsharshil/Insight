@@ -6,11 +6,118 @@ logger = logging.getLogger(__name__)
 
 
 def generate_employee_id(branch):
-    """Auto-generate: EMP-{BRANCH_CODE}-{seq}"""
+    """Auto-generate unique employee ID: EMP-{BRANCH_CODE}-{seq}"""
     from .models import FacultyProfile
     code = getattr(branch, 'code', None) or str(branch.id)[:4].upper()
     count = FacultyProfile.objects.filter(branch=branch).count() + 1
-    return f"EMP-{code}-{str(count).zfill(4)}"
+    emp_id = f"EMP-{code}-{str(count).zfill(4)}"
+    while FacultyProfile.objects.filter(employee_id=emp_id).exists():
+        count += 1
+        emp_id = f"EMP-{code}-{str(count).zfill(4)}"
+    return emp_id
+
+
+def ensure_faculty_profile(user, sync_existing=False, sync_levels=False):
+    """
+    Ensure a FacultyProfile exists for any user whose primary role or
+    additional_roles includes 'faculty' and who has a branch assigned.
+    Returns the FacultyProfile instance, or None if not applicable.
+    """
+    if not user:
+        return None
+
+    has_faculty_role = (
+        user.has_role('faculty')
+        if hasattr(user, 'has_role')
+        else (getattr(user, 'role', None) == 'faculty' or 'faculty' in (getattr(user, 'additional_roles', None) or []))
+    )
+    if not has_faculty_role:
+        return None
+
+    from django.utils import timezone
+    from .models import FacultyProfile
+
+    target_branch = getattr(user, 'branch', None)
+    if target_branch is None and hasattr(user, 'branches'):
+        target_branch = user.branches.first()
+
+    fp = FacultyProfile.objects.filter(user=user).first()
+    if not fp:
+        if not target_branch:
+            return None
+        emp_id = generate_employee_id(target_branch)
+        qr_file = generate_faculty_qr_code(emp_id)
+        fp = FacultyProfile.objects.create(
+            user=user,
+            branch=target_branch,
+            employee_id=emp_id,
+            qualification=user.qualification or 'N/A',
+            specialization=user.specialization or 'N/A',
+            subject_expertise=user.subject_expertise or '',
+            level=user.level or 'executive',
+            joining_date=user.joining_date or timezone.now().date(),
+            employment_type=user.employment_type or 'full_time',
+            hourly_rate=user.hourly_rate,
+            session_hours=user.session_hours,
+            salary=user.salary,
+            salary_retention_percentage=user.salary_retention_percentage,
+            bank_account=user.bank_account or '',
+            ifsc_code=user.ifsc_code or '',
+            pan_number=user.pan_number or '',
+            work_start_time=user.work_start_time,
+            work_end_time=user.work_end_time,
+        )
+        if qr_file:
+            fp.qr_code.save(qr_file.name, qr_file, save=True)
+        if hasattr(user, 'levels') and user.levels.exists():
+            fp.levels.set(user.levels.all())
+        return fp
+
+    if sync_existing:
+        update_fields = [
+            'qualification', 'specialization', 'subject_expertise', 'level',
+            'employment_type', 'joining_date', 'hourly_rate', 'session_hours',
+            'salary', 'salary_retention_percentage', 'bank_account',
+            'ifsc_code', 'pan_number', 'work_start_time', 'work_end_time',
+        ]
+        if target_branch and fp.branch_id != target_branch.id:
+            fp.branch = target_branch
+            update_fields.append('branch')
+        fp.qualification = user.qualification or fp.qualification or 'N/A'
+        fp.specialization = user.specialization or fp.specialization or 'N/A'
+        fp.subject_expertise = user.subject_expertise or ''
+        fp.level = user.level or fp.level or 'executive'
+        fp.employment_type = user.employment_type or fp.employment_type or 'full_time'
+        fp.joining_date = user.joining_date or fp.joining_date or timezone.now().date()
+        fp.hourly_rate = user.hourly_rate
+        fp.session_hours = user.session_hours
+        fp.salary = user.salary
+        fp.salary_retention_percentage = user.salary_retention_percentage
+        fp.bank_account = user.bank_account or ''
+        fp.ifsc_code = user.ifsc_code or ''
+        fp.pan_number = user.pan_number or ''
+        fp.work_start_time = user.work_start_time
+        fp.work_end_time = user.work_end_time
+        fp.save(update_fields=update_fields)
+        if sync_levels and hasattr(user, 'levels'):
+            fp.levels.set(user.levels.all())
+
+    return fp
+
+
+def ensure_faculty_profiles_for_users(users_qs):
+    """Create missing FacultyProfile rows for faculty users (primary or secondary role)."""
+    missing_users = (
+        users_qs.filter(faculty_profile__isnull=True)
+        .select_related('branch')
+        .prefetch_related('branches', 'levels')
+        .distinct()
+    )
+    for user in missing_users:
+        try:
+            ensure_faculty_profile(user)
+        except Exception as exc:
+            logger.warning("Failed to ensure FacultyProfile for user %s: %s", getattr(user, 'id', None), exc)
 
 
 def generate_faculty_qr_code(employee_id):
