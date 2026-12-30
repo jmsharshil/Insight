@@ -1626,6 +1626,121 @@ def handle_sales_attendance_whatsapp_approval(sender_wa_id, payload_str, text_st
     return False
 
 
+def parse_feedback_flow_response(response_data: dict) -> dict:
+    """
+    Parse WhatsApp Flow feedback payload into normalized `LeadFeedback` fields.
+
+    Supports both:
+      - Direct Flow JSON field names (`student_name`, `knowledge`, `overall`, `remarks`, ...)
+      - Meta WhatsApp Manager visual Form Builder auto-generated keys & indexed values
+        (e.g. `screen_0_Name_of_Student_0`, `screen_1_Course_knowledge_0: "1_4_-_Very_Good"`,
+        `screen_0_Feedback_given_by_2: "0_Student"`, `screen_0_Course_Enquired_For_4: "0_CSEET"`).
+    """
+    import re
+
+    if not isinstance(response_data, dict):
+        return {}
+
+    lower_map = {str(k).lower(): v for k, v in response_data.items()}
+
+    def _get_field(exact_keys, contains_patterns=(), exclude_patterns=()):
+        for key in exact_keys:
+            k_low = key.lower()
+            if k_low in lower_map and lower_map[k_low] is not None:
+                return lower_map[k_low]
+        for k_low, val in lower_map.items():
+            if val is None:
+                continue
+            if any(ex in k_low for ex in exclude_patterns):
+                continue
+            if any(pat in k_low for pat in contains_patterns):
+                return val
+        return None
+
+    def _strip_index_prefix(raw_val) -> str:
+        s = str(raw_val or '').strip()
+        return re.sub(r'^\d+_', '', s).strip()
+
+    def _parse_rating(raw_val):
+        if raw_val is None or str(raw_val).strip() == '':
+            return None
+        s = str(raw_val).strip()
+        # Meta visual builder format: "<option_index>_<rating>_-_Label" (e.g. "1_4_-_Very_Good", "3_2_-_Average")
+        indexed_match = re.match(r'^\d+_([1-5])(?:_|-|\s|$)', s)
+        if indexed_match:
+            return int(indexed_match.group(1))
+        match = re.search(r'[1-5]', s)
+        return int(match.group(0)) if match else None
+
+    student_name = str(
+        _get_field(('student_name',), ('name_of_student', 'student_name')) or ''
+    ).strip()[:150]
+
+    mobile = str(
+        _get_field(('mobile', 'phone'), ('mobile_number', 'mobile', 'phone')) or ''
+    ).strip()[:32]
+
+    raw_feedback_by = _strip_index_prefix(
+        _get_field(('feedback_by',), ('feedback_given_by', 'feedback_by'))
+    ).lower()
+    feedback_by = ''
+    for choice in ('student', 'parent', 'both'):
+        if choice in raw_feedback_by:
+            feedback_by = choice
+            break
+
+    counsellor_name = str(
+        _get_field(('counsellor', 'counsellor_name'), ('counsellor', 'counselor')) or ''
+    ).strip()[:150]
+
+    raw_course = _strip_index_prefix(
+        _get_field(('course',), ('course_enquired', 'course'), exclude_patterns=('knowledge',))
+    ).lower().replace('_', ' ')
+    course = ''
+    if 'cseet' in raw_course:
+        course = 'cseet'
+    elif 'executive' in raw_course:
+        course = 'executive'
+    elif 'professional' in raw_course:
+        course = 'professional'
+    elif 'other' in raw_course:
+        course = 'other'
+
+    knowledge_rating = _parse_rating(_get_field(('knowledge',), ('knowledge',)))
+    clarity_rating = _parse_rating(_get_field(('clarity',), ('clarity',)))
+    fees_rating = _parse_rating(_get_field(('fees',), ('fees',)))
+    communication_rating = _parse_rating(_get_field(('communication',), ('communication',)))
+    doubts_rating = _parse_rating(_get_field(('doubts',), ('doubt',)))
+
+    raw_overall = _get_field(('overall', 'rating'), ('overall', 'experience', 'choose_one'))
+    rating = _parse_rating(raw_overall)
+
+    raw_recommend = _strip_index_prefix(
+        _get_field(('recommend',), ('recommend', 'choose_one'))
+    ).lower()
+    recommend = raw_recommend if raw_recommend in ('yes', 'no') else ''
+
+    suggestion = str(
+        _get_field(('remarks', 'suggestion'), ('remark', 'suggestion')) or ''
+    ).strip()
+
+    return {
+        'student_name': student_name,
+        'mobile': mobile,
+        'feedback_by': feedback_by,
+        'counsellor_name': counsellor_name,
+        'course': course,
+        'knowledge_rating': knowledge_rating,
+        'clarity_rating': clarity_rating,
+        'fees_rating': fees_rating,
+        'communication_rating': communication_rating,
+        'doubts_rating': doubts_rating,
+        'recommend': recommend,
+        'rating': rating,
+        'suggestion': suggestion,
+    }
+
+
 def handle_inquiry_feedback_flow_response(
     *,
     sender_wa_id: str,
@@ -1654,22 +1769,17 @@ def handle_inquiry_feedback_flow_response(
         return None
 
     flow_token = str(response_data.get('flow_token') or '').strip()
-    feedback_keys = (
-        'overall', 'rating', 'recommend', 'suggestion', 'remarks',
-        'knowledge', 'clarity', 'fees', 'communication', 'doubts',
-        'feedback_by', 'counsellor',
+    feedback_keywords = (
+        'overall', 'rating', 'recommend', 'suggestion', 'remark',
+        'knowledge', 'clarity', 'fees', 'communication', 'doubt',
+        'feedback_by', 'feedback_given_by', 'counsellor', 'counselor',
     )
+    lower_keys = [str(k).lower() for k in response_data.keys()]
     is_feedback_flow = flow_token.startswith('lead_feedback_') or any(
-        key in response_data for key in feedback_keys
+        kw in key for key in lower_keys for kw in feedback_keywords
     )
     if not is_feedback_flow:
         return None
-
-    def _parse_rating(raw_val):
-        if raw_val is None or str(raw_val).strip() == '':
-            return None
-        match = re.search(r'[1-5]', str(raw_val))
-        return int(match.group(0)) if match else None
 
     def _find_lead_by_phone(phone_val):
         if not phone_val:
@@ -1695,6 +1805,8 @@ def handle_inquiry_feedback_flow_response(
             or Lead.objects.filter(phone_q).order_by('-created_at').first()
         )
 
+    parsed = parse_feedback_flow_response(response_data)
+
     # 1. Resolve Lead via flow_token ("lead_feedback_<id>")
     lead = None
     token_match = re.match(r'^lead_feedback_(\d+)$', flow_token)
@@ -1702,60 +1814,15 @@ def handle_inquiry_feedback_flow_response(
         lead = Lead.objects.filter(id=int(token_match.group(1))).first()
 
     # 2. Fallback: match most recent Lead by sender WhatsApp phone or submitted mobile
-    submitted_mobile = str(response_data.get('mobile') or '').strip()
     if lead is None:
-        lead = _find_lead_by_phone(sender_wa_id) or _find_lead_by_phone(submitted_mobile)
-
-    # 3. Parse structured fields cleanly (supports both counselling_feedback & legacy flow)
-    student_name = str(response_data.get('student_name') or '').strip()[:150]
-    counsellor_name = str(response_data.get('counsellor') or '').strip()[:150]
-
-    raw_feedback_by = str(response_data.get('feedback_by') or '').strip().lower()
-    feedback_by = raw_feedback_by if raw_feedback_by in ('student', 'parent', 'both') else ''
-
-    raw_course = str(response_data.get('course') or '').strip().lower()
-    course = raw_course if raw_course in ('cseet', 'executive', 'professional', 'other') else ''
-
-    knowledge_rating = _parse_rating(response_data.get('knowledge'))
-    clarity_rating = _parse_rating(response_data.get('clarity'))
-    fees_rating = _parse_rating(response_data.get('fees'))
-    communication_rating = _parse_rating(response_data.get('communication'))
-    doubts_rating = _parse_rating(response_data.get('doubts'))
-
-    raw_overall = (
-        response_data.get('overall')
-        if response_data.get('overall') is not None
-        else response_data.get('rating')
-    )
-    rating = _parse_rating(raw_overall)
-
-    raw_recommend = str(response_data.get('recommend') or '').strip().lower()
-    recommend = raw_recommend if raw_recommend in ('yes', 'no') else ''
-
-    suggestion = str(
-        response_data.get('remarks')
-        if response_data.get('remarks') is not None
-        else (response_data.get('suggestion') or '')
-    ).strip()
+        lead = _find_lead_by_phone(sender_wa_id) or _find_lead_by_phone(parsed['mobile'])
 
     defaults = {
         'lead': lead,
         'sender_wa_id': str(sender_wa_id or '').strip(),
         'sender_name': str(sender_name or '').strip(),
         'flow_token': flow_token,
-        'student_name': student_name,
-        'mobile': submitted_mobile[:32],
-        'feedback_by': feedback_by,
-        'counsellor_name': counsellor_name,
-        'course': course,
-        'knowledge_rating': knowledge_rating,
-        'clarity_rating': clarity_rating,
-        'fees_rating': fees_rating,
-        'communication_rating': communication_rating,
-        'doubts_rating': doubts_rating,
-        'recommend': recommend,
-        'rating': rating,
-        'suggestion': suggestion,
+        **parsed,
         'raw_response': response_data,
     }
 

@@ -632,3 +632,66 @@ class LeadFeedbackWebhookAndAPITests(TestCase):
         self.assertEqual(len(detail_resp.data['data']['feedbacks']), 2)
         self.assertEqual(detail_resp.data['data']['feedbacks'][0]['overall_rating'], 3)
 
+    def test_webhook_parses_meta_visual_flow_builder_keys_and_indexed_values(self):
+        import json
+        from unittest.mock import patch
+        from django.test import Client, override_settings
+
+        lead = Lead.objects.create(
+            form_type='inquiry',
+            first_name='Tulsi',
+            surname='Kerai',
+            phone_student='7490021566',
+            course='cseet',
+            consent=True,
+        )
+
+        meta_builder_response = {
+            "flow_token": f"lead_feedback_{lead.id}",
+            "screen_0_Name_of_Student_0": "Tulsi kerai",
+            "screen_0_Mobile_Number_1": "7490021566",
+            "screen_0_Feedback_given_by_2": "0_Student",
+            "screen_0_Counsellors_Name_3": "Sgehhd",
+            "screen_0_Course_Enquired_For_4": "0_CSEET",
+            "screen_1_Course_knowledge_0": "1_4_-_Very_Good",
+            "screen_1_Clarity_1": "3_2_-_Average",
+            "screen_1_Fees__facilities_2": "3_2_-_Average",
+            "screen_1_Communication_3": "3_2_-_Average",
+            "screen_2_Doubt_solving_0": "2_3_-_Good",
+            "screen_2_Choose_one_1": "2_3_-_Good",
+            "screen_2_Your_remarks_2": "Jdjdjdn",
+        }
+        payload = self._meta_flow_payload(
+            sender_from='917490021566',
+            sender_name='Tulsi',
+            msg_id='wamid.feedback.meta.builder.001',
+            response_dict=meta_builder_response,
+        )
+
+        client = Client()
+        with override_settings(WHATSAPP_CRM_WEBHOOK_URL=''), \
+             patch('chat.webhook.WhatsAppWebhookView._mark_as_read'), \
+             patch('auditlog.blob_service.upload_log_file', create=True):
+            resp = client.post(
+                '/api/v1/whatsapp/webhook/',
+                data=json.dumps(payload),
+                content_type='application/json',
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        fb = LeadFeedback.objects.get(wa_message_id='wamid.feedback.meta.builder.001')
+        self.assertEqual(fb.lead_id, lead.id)
+        self.assertEqual(fb.student_name, 'Tulsi kerai')
+        self.assertEqual(fb.mobile, '7490021566')
+        self.assertEqual(fb.feedback_by, 'student')
+        self.assertEqual(fb.counsellor_name, 'Sgehhd')
+        self.assertEqual(fb.course, 'cseet')
+        self.assertEqual(fb.knowledge_rating, 4)
+        self.assertEqual(fb.clarity_rating, 2)
+        self.assertEqual(fb.fees_rating, 2)
+        self.assertEqual(fb.communication_rating, 2)
+        self.assertEqual(fb.doubts_rating, 3)
+        self.assertEqual(fb.rating, 3)
+        self.assertEqual(fb.recommend, '')
+        self.assertEqual(fb.suggestion, 'Jdjdjdn')
+
