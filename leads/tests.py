@@ -322,7 +322,7 @@ class ContactFormBrochureWhatsAppTests(TestCase):
                 'admission_process',
                 'contact_form_brochure__',
                 'contact_form_video_',
-                'customer_feedback_rating',
+                'counselling_feedback',
             ],
         )
         self.assertEqual(student_calls[0].get('delay_seconds', 0), 0)
@@ -517,16 +517,26 @@ class LeadFeedbackWebhookAndAPITests(TestCase):
             sender_name='Karan Joshi',
             msg_id='wamid.feedback.001',
             response_dict={
-                'recommend': 'yes',
-                'suggestion': 'Very helpful counsellors!',
-                'rating': '5',
+                'student_name': 'Karan Joshi',
+                'mobile': '9876543299',
+                'feedback_by': 'student',
+                'counsellor': 'Priya Patel',
+                'course': 'cseet',
+                'knowledge': '5',
+                'clarity': '4',
+                'fees': '5',
+                'communication': '5',
+                'doubts': '4',
+                'overall': '5',
+                'remarks': 'Very helpful counsellors!',
                 'flow_token': f'lead_feedback_{lead.id}',
             },
         )
 
         client = Client()
         with override_settings(WHATSAPP_CRM_WEBHOOK_URL=''), \
-             patch('chat.webhook.WhatsAppWebhookView._mark_as_read'):
+             patch('chat.webhook.WhatsAppWebhookView._mark_as_read'), \
+             patch('auditlog.blob_service.upload_log_file', create=True):
             resp1 = client.post(
                 '/api/v1/whatsapp/webhook/',
                 data=json.dumps(payload),
@@ -545,24 +555,43 @@ class LeadFeedbackWebhookAndAPITests(TestCase):
 
         fb = LeadFeedback.objects.first()
         self.assertEqual(fb.lead_id, lead.id)
+        self.assertEqual(fb.student_name, 'Karan Joshi')
+        self.assertEqual(fb.mobile, '9876543299')
+        self.assertEqual(fb.feedback_by, 'student')
+        self.assertEqual(fb.counsellor_name, 'Priya Patel')
+        self.assertEqual(fb.course, 'cseet')
+        self.assertEqual(fb.knowledge_rating, 5)
+        self.assertEqual(fb.clarity_rating, 4)
+        self.assertEqual(fb.fees_rating, 5)
+        self.assertEqual(fb.communication_rating, 5)
+        self.assertEqual(fb.doubts_rating, 4)
         self.assertEqual(fb.rating, 5)
-        self.assertEqual(fb.recommend, 'yes')
         self.assertEqual(fb.suggestion, 'Very helpful counsellors!')
         self.assertEqual(fb.flow_token, f'lead_feedback_{lead.id}')
 
-        # Fallback phone matching when flow_token is "unused" and suggestion is omitted
+        # Fallback phone matching via submitted `mobile` when parent submits from a different WA number
         payload_fallback = self._meta_flow_payload(
-            sender_from='919876543299',
-            sender_name='Karan Joshi',
+            sender_from='919000011111',
+            sender_name='Parent Joshi',
             msg_id='wamid.feedback.002',
             response_dict={
-                'recommend': 'no',
-                'rating': '3',
+                'student_name': 'Karan Joshi',
+                'mobile': '9876543299',
+                'feedback_by': 'parent',
+                'counsellor': 'Priya Patel',
+                'course': 'executive',
+                'knowledge': '3',
+                'clarity': '4',
+                'fees': '3',
+                'communication': '4',
+                'doubts': '3',
+                'overall': '3',
                 'flow_token': 'unused',
             },
         )
         with override_settings(WHATSAPP_CRM_WEBHOOK_URL=''), \
-             patch('chat.webhook.WhatsAppWebhookView._mark_as_read'):
+             patch('chat.webhook.WhatsAppWebhookView._mark_as_read'), \
+             patch('auditlog.blob_service.upload_log_file', create=True):
             resp3 = client.post(
                 '/api/v1/whatsapp/webhook/',
                 data=json.dumps(payload_fallback),
@@ -572,8 +601,14 @@ class LeadFeedbackWebhookAndAPITests(TestCase):
         self.assertEqual(LeadFeedback.objects.count(), 2)
         fb2 = LeadFeedback.objects.get(wa_message_id='wamid.feedback.002')
         self.assertEqual(fb2.lead_id, lead.id)
+        self.assertEqual(fb2.feedback_by, 'parent')
+        self.assertEqual(fb2.course, 'executive')
+        self.assertEqual(fb2.knowledge_rating, 3)
+        self.assertEqual(fb2.clarity_rating, 4)
+        self.assertEqual(fb2.fees_rating, 3)
+        self.assertEqual(fb2.communication_rating, 4)
+        self.assertEqual(fb2.doubts_rating, 3)
         self.assertEqual(fb2.rating, 3)
-        self.assertEqual(fb2.recommend, 'no')
         self.assertEqual(fb2.suggestion, '')
 
         # Verify GET /api/v1/leads/feedbacks/
@@ -583,13 +618,17 @@ class LeadFeedbackWebhookAndAPITests(TestCase):
         self.assertEqual(list_resp.status_code, 200)
         self.assertEqual(list_resp.data['summary']['total_count'], 2)
         self.assertEqual(list_resp.data['summary']['average_rating'], 4.0)
-        self.assertEqual(list_resp.data['summary']['recommend_yes'], 1)
-        self.assertEqual(list_resp.data['summary']['recommend_no'], 1)
+        self.assertEqual(list_resp.data['summary']['average_knowledge_rating'], 4.0)
+        self.assertEqual(list_resp.data['summary']['average_clarity_rating'], 4.0)
+        self.assertEqual(list_resp.data['summary']['average_fees_rating'], 4.0)
+        self.assertEqual(list_resp.data['summary']['average_communication_rating'], 4.5)
+        self.assertEqual(list_resp.data['summary']['average_doubts_rating'], 3.5)
 
-        # Verify LeadDetailView includes feedbacks
+        # Verify LeadDetailView includes feedbacks with new fields
         detail_req = APIRequestFactory().get(f'/api/v1/leads/{lead.id}/')
         force_authenticate(detail_req, user=admin)
         detail_resp = LeadDetailView.as_view()(detail_req, lead_id=lead.id)
         self.assertEqual(detail_resp.status_code, 200)
         self.assertEqual(len(detail_resp.data['data']['feedbacks']), 2)
+        self.assertEqual(detail_resp.data['data']['feedbacks'][0]['overall_rating'], 3)
 

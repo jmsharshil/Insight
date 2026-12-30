@@ -380,41 +380,49 @@ class SchoFeeClient:
         self,
         *,
         course_name: str,
-        course_short_description: str,
         course_tenure: int,
         course_fees: Union[int, float],
         number_of_emis: List[int],
+        course_fees_by_emi: Dict[str, Union[int, float]],
         course_type: int = 1,
         is_it_job_guaranteed: bool = False,
         is_active: bool = True,
+        course_short_description: Optional[str] = None,
         idempotency_key: Optional[str] = None,
         extra_payload: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         POST /v1/courses (configurable via settings.SCHOFEE_CREATE_COURSE_ENDPOINT)
-        Creates a month-wise course on SchoFee matching SchoFee's B2B payload:
+        Creates a course on SchoFee with EMI-wise fee mapping:
           {
-            "courseName": "...",
-            "courseShortDescription": "...",
+            "courseName": "AI Professional",
             "courseTenure": 6,
             "courseFees": 30000,
             "courseType": 1,
             "isItJobGuaranteed": false,
             "isActive": true,
-            "numberOfEmis": [6]
+            "numberOfEmis": [1, 2],
+            "courseFeesByEmi": {
+              "1": 30000,
+              "2": 31000
+            }
           }
         """
         endpoint = getattr(settings, "SCHOFEE_CREATE_COURSE_ENDPOINT", "courses")
         payload: Dict[str, Any] = {
             "courseName": str(course_name),
-            "courseShortDescription": str(course_short_description),
             "courseTenure": int(course_tenure),
             "courseFees": int(round(float(course_fees))),
             "courseType": int(course_type),
             "isItJobGuaranteed": bool(is_it_job_guaranteed),
             "isActive": bool(is_active),
             "numberOfEmis": [int(m) for m in number_of_emis],
+            "courseFeesByEmi": {
+                str(k): int(round(float(v))) for k, v in course_fees_by_emi.items()
+            },
         }
+        if course_short_description:
+            payload["courseShortDescription"] = str(course_short_description)
         if extra_payload:
             payload.update(extra_payload)
         return self._request(

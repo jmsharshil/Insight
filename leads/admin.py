@@ -35,9 +35,20 @@ from leads.models import LeadTransferRequest, LeadFeedback, SalesDailyActivityTi
 
 @admin.register(LeadFeedback)
 class LeadFeedbackAdmin(admin.ModelAdmin):
-    list_display = ('id', 'lead', 'sender_name', 'sender_wa_id', 'rating', 'recommend', 'suggestion', 'submitted_at')
-    list_filter = ('rating', 'recommend', 'submitted_at')
-    search_fields = ('lead__first_name', 'lead__surname', 'sender_wa_id', 'sender_name', 'suggestion', 'flow_token')
+    list_display = (
+        'id', 'lead', 'student_name', 'mobile', 'feedback_by', 'counsellor_name',
+        'course', 'rating', 'knowledge_rating', 'clarity_rating', 'fees_rating',
+        'communication_rating', 'doubts_rating', 'submitted_at',
+    )
+    list_filter = (
+        'rating', 'feedback_by', 'course', 'knowledge_rating', 'clarity_rating',
+        'fees_rating', 'communication_rating', 'doubts_rating', 'recommend', 'submitted_at',
+    )
+    search_fields = (
+        'student_name', 'mobile', 'counsellor_name',
+        'lead__first_name', 'lead__surname', 'sender_wa_id', 'sender_name',
+        'suggestion', 'flow_token',
+    )
     readonly_fields = ('submitted_at', 'raw_response')
 
 @admin.register(LeadTransferRequest)

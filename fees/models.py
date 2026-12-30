@@ -160,6 +160,11 @@ class FeeStructure(models.Model):
         verbose_name='SchoFee Processing Fee (%)',
         help_text='Overall SchoFee processing fee percentage applied on base (Institute Fee + ICSI Fees). Default 1.00%.',
     )
+    course_tenure = models.PositiveSmallIntegerField(
+        null=True, blank=True,
+        verbose_name='Course Tenure (Months)',
+        help_text='Course duration in months sent as courseTenure to all SchoFee courses created from this fee structure.',
+    )
     description = models.TextField(blank=True)
     is_active   = models.BooleanField(default=True)
     is_combo = models.BooleanField(

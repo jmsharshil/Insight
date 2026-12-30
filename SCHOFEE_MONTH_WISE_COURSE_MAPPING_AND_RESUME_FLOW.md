@@ -9,8 +9,8 @@
 
 ### 1.1 Overview
 When an Admin creates or updates a `FeeStructure` with `installment_months` (for example `[2, 4]` or `[2, 4, 6]`):
-- Insight automatically creates **one `FeeStructureMonthPlan` row per selected month** under that `FeeStructure`.
-- Example: selecting **2 months** (`[2, 4]`) creates **2 sub fee structures** (`<NAME>_2M` and `<NAME>_4M`), and when SchoFee's Create Course API is enabled (`SCHOFEE_CREATE_COURSE_ENABLED=True`), **2 separate courses** are created on SchoFee in one batch sync call.
+- Insight automatically creates **one `FeeStructureMonthPlan` row per selected month** under that `FeeStructure` (for per-month Institute & SchoFee breakdown display on the UI/Admission form).
+- When SchoFee's Create Course API is enabled (`SCHOFEE_CREATE_COURSE_ENABLED=True`), Insight creates **one SchoFee course per `FeeStructure`** via `POST /v1/courses` with `numberOfEmis` + `courseFeesByEmi` mapping every selected month to its exact calculated SchoFee total fee.
 
 ### 1.2 Exact Calculation Formula
 
@@ -44,25 +44,28 @@ Given: `Institute Fee = ₹50,000`, `ICSI Fees = ₹5,000` (`₹3,000 reg + ₹2
 
 ### 1.4 Syncing Month-Wise Courses to SchoFee (`POST /v1/courses`)
 - **Auto-sync on create/update:** `POST /api/v1/fee-structures/` and `PATCH /api/v1/fee-structures/<uuid>/` rebuild `month_plans` and invoke `sync_fee_structure_courses_to_schofee()`.
-- **Manual / On-demand batch sync:**
-  - `GET /api/v1/fee-structures/<uuid>/sync-schofee-courses/` — inspect all active `month_plans[]` and their exact SchoFee payloads.
-  - `POST /api/v1/fee-structures/<uuid>/sync-schofee-courses/` — creates **1 SchoFee course per selected month** in one API call, stores each returned `schofee_course_id` on `FeeStructureMonthPlan`, and upserts `CourseMapping`.
-- **Exact SchoFee `POST {{base_url}}/v1/courses` payload sent per month plan** (e.g. for `CSEET_JUNE_27_4M`):
+- **Manual / On-demand sync:**
+  - `GET /api/v1/fee-structures/<uuid>/sync-schofee-courses/` — inspect `month_plans[]` and `schofee_course_payloads[]` ready to send.
+  - `POST /api/v1/fee-structures/<uuid>/sync-schofee-courses/` — syncs each unsynced month plan to SchoFee (`<NAME>_2M`, `<NAME>_4M`, …) so every created SchoFee course has its `_<N>M` suffix in `courseName`, parses SchoFee's `items[]` response (`{id, courseName, courseCode, courseFees, maxEmiMonths}`), saves `schofee_course_id` + `course_code`, and upserts `CourseMapping`.
+- **Exact SchoFee `POST {{base_url}}/v1/courses` payload sent per month plan** (e.g. `CSEET_JUNE_27_2M` and `CSEET_JUNE_27_4M`):
 ```json
 {
   "courseName": "CSEET_JUNE_27_4M",
-  "courseShortDescription": "CSEET_JUNE_27 - 4 Months Installment Plan",
   "courseTenure": 4,
-  "courseFees": 57750,
+  "courseFees": 55000,
   "courseType": 1,
   "isItJobGuaranteed": false,
   "isActive": true,
-  "numberOfEmis": [4]
+  "numberOfEmis": [4],
+  "courseFeesByEmi": {
+    "4": 57750
+  }
 }
 ```
-  - `courseShortDescription` uses `FeeStructure.description` if set, otherwise `"<FeeStructure.name> - <months> Months Installment Plan"`.
-  - `courseFees` is the rounded whole-rupee `schofee_total_amount` (includes Institute Fee + ICSI Fees + 1%/installment on base + 1% processing fee on base).
-  - `numberOfEmis` is locked to `[months]` for that month's course so the fee on SchoFee always matches the selected tenure.
+  - `courseName` includes the `_<N>M` suffix (`CSEET_JUNE_27_2M`, `CSEET_JUNE_27_4M`, …).
+  - `courseTenure` uses `FeeStructure.course_tenure` (in months) across **all** SchoFee courses created from that `FeeStructure`; if left blank, it falls back to the EMI month (`<N>`).
+  - `courseFees` is the rounded SchoFee base fee (`Institute Fee + ICSI Fees`).
+  - `courseFeesByEmi` maps `"<N>"` to that month's exact rounded `schofee_total_amount` (base + 1% of base per installment + 1% of base processing fee).
 - **Settings / `.env` flags (`insight/settings.py`):**
   - `SCHOFEE_CREATE_COURSE_ENABLED=True` (enabled by default; set `False` to stage payloads without calling SchoFee)
   - `SCHOFEE_CREATE_COURSE_ENDPOINT=courses` (resolves to `POST {{base_url}}/v1/courses`)

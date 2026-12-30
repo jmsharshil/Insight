@@ -64,7 +64,7 @@ class FeeStructureListSerializer(serializers.ModelSerializer):
                   'institute_fees_module_5',
                   'after_24_hours_till_15_days_amount',
                   'installment_months', 'installment_charge_percent',
-                  'schofee_processing_fee_percent', 'month_plans',
+                  'schofee_processing_fee_percent', 'course_tenure', 'month_plans',
                   'is_active', 'is_combo', 'created_at']
 
     def get_modules(self, obj):
@@ -105,6 +105,7 @@ class FeeStructureCreateUpdateSerializer(serializers.ModelSerializer):
     schofee_processing_fee_percent = serializers.DecimalField(
         max_digits=5, decimal_places=2, required=False, default=Decimal('1.00')
     )
+    course_tenure = serializers.IntegerField(required=False, allow_null=True, min_value=1)
 
     class Meta:
         model = FeeStructure
@@ -116,7 +117,7 @@ class FeeStructureCreateUpdateSerializer(serializers.ModelSerializer):
                   'institute_fees_module_5',
                   'after_24_hours_till_15_days_amount',
                   'installment_months', 'installment_charge_percent',
-                  'schofee_processing_fee_percent',
+                  'schofee_processing_fee_percent', 'course_tenure',
                   'description', 'is_active', 'is_combo']
 
     def validate_installment_months(self, value):

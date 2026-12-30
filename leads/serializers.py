@@ -1272,7 +1272,11 @@ class LeadFeedbackSerializer(serializers.ModelSerializer):
     lead_name = serializers.SerializerMethodField()
     lead_phone = serializers.CharField(source='lead.phone_student', read_only=True, allow_null=True)
     lead_course = serializers.CharField(source='lead.course', read_only=True, allow_null=True)
+    feedback_by_display = serializers.CharField(source='get_feedback_by_display', read_only=True)
+    course_display = serializers.CharField(source='get_course_display', read_only=True)
     recommend_display = serializers.CharField(source='get_recommend_display', read_only=True)
+    overall_rating = serializers.IntegerField(source='rating', read_only=True, allow_null=True)
+    remarks = serializers.CharField(source='suggestion', read_only=True)
 
     def get_lead_name(self, obj):
         if not obj.lead:
@@ -1285,7 +1289,12 @@ class LeadFeedbackSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'lead', 'lead_name', 'lead_phone', 'lead_course',
             'sender_wa_id', 'sender_name', 'wa_message_id', 'flow_token',
-            'recommend', 'recommend_display', 'rating', 'suggestion',
+            'student_name', 'mobile', 'feedback_by', 'feedback_by_display',
+            'counsellor_name', 'course', 'course_display',
+            'knowledge_rating', 'clarity_rating', 'fees_rating',
+            'communication_rating', 'doubts_rating',
+            'rating', 'overall_rating', 'remarks', 'suggestion',
+            'recommend', 'recommend_display',
             'raw_response', 'submitted_at',
         ]
         read_only_fields = fields
