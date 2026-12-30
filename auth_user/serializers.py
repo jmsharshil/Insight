@@ -995,9 +995,19 @@ class UpdateUserSerializer(EmployeeFieldsMixin, serializers.ModelSerializer):
                         employee_id=emp_id,
                         qualification=instance.qualification or 'N/A',
                         specialization=instance.specialization or 'N/A',
+                        subject_expertise=instance.subject_expertise or '',
                         level=instance.level or 'cseet',
                         joining_date=instance.joining_date or timezone.now().date(),
                         employment_type=instance.employment_type or 'full_time',
+                        hourly_rate=instance.hourly_rate,
+                        session_hours=instance.session_hours,
+                        salary=instance.salary,
+                        salary_retention_percentage=instance.salary_retention_percentage,
+                        bank_account=instance.bank_account or '',
+                        ifsc_code=instance.ifsc_code or '',
+                        pan_number=instance.pan_number or '',
+                        work_start_time=instance.work_start_time,
+                        work_end_time=instance.work_end_time,
                     )
                 fp.qualification = instance.qualification
                 fp.specialization = instance.specialization

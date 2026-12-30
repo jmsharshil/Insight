@@ -410,6 +410,7 @@ class AddUserAPIView(APIView):
                             employee_id=emp_id,
                             qualification=user.qualification or 'N/A',
                             specialization=user.specialization or 'N/A',
+                            subject_expertise=user.subject_expertise or '',
                             level=user.level or 'cseet',
                             joining_date=user.joining_date or timezone.now().date(),
                             employment_type=user.employment_type,
@@ -417,6 +418,9 @@ class AddUserAPIView(APIView):
                             session_hours=user.session_hours,
                             salary=user.salary,
                             salary_retention_percentage=user.salary_retention_percentage,
+                            bank_account=user.bank_account or '',
+                            ifsc_code=user.ifsc_code or '',
+                            pan_number=user.pan_number or '',
                             work_start_time=user.work_start_time,
                             work_end_time=user.work_end_time,
                         )
