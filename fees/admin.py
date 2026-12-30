@@ -18,6 +18,7 @@ class FeeStructureAdmin(admin.ModelAdmin):
     list_display = ('id', 'name', 'course', 'level', 'syllabus', 'batch', 'total_amount', 'icsi_registration_fees',
                     'icsi_exam_fees', 'token_amount', 'after_24_hours_till_15_days_amount',
                     'installment_months', 'installment_charge_percent', 'schofee_processing_fee_percent',
+                    'course_tenure',
                     'description', 'is_active',
                     'created_by', 'created_at',)
     search_fields = ('name', 'description')

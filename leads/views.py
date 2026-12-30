@@ -2164,9 +2164,10 @@ class LeadListView(APIView):
 class LeadFeedbackListView(APIView):
     """
     GET /api/v1/leads/feedbacks/
-    Lists stored WhatsApp Flow feedback responses (`customer_feedback_rating`)
+    Lists stored WhatsApp Flow feedback responses (`counselling_feedback`)
     scoped to leads visible to the authenticated user, with summary stats.
-    Supports query params: lead_id, rating, recommend, search, from_date, to_date.
+    Supports query params: lead_id, rating, feedback_by, course, counsellor,
+    recommend, search, from_date, to_date.
     """
     permission_classes = [IsAuthenticated]
 
@@ -2195,6 +2196,18 @@ class LeadFeedbackListView(APIView):
             except ValueError:
                 return Response({'detail': 'rating must be an integer between 1 and 5.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        feedback_by = request.query_params.get('feedback_by')
+        if feedback_by in ('student', 'parent', 'both'):
+            qs = qs.filter(feedback_by=feedback_by)
+
+        course = request.query_params.get('course')
+        if course in ('cseet', 'executive', 'professional', 'other'):
+            qs = qs.filter(course=course)
+
+        counsellor = request.query_params.get('counsellor')
+        if counsellor:
+            qs = qs.filter(counsellor_name__icontains=counsellor)
+
         recommend = request.query_params.get('recommend')
         if recommend in ('yes', 'no'):
             qs = qs.filter(recommend=recommend)
@@ -2202,7 +2215,10 @@ class LeadFeedbackListView(APIView):
         search = request.query_params.get('search')
         if search:
             qs = qs.filter(
-                Q(lead__first_name__icontains=search)
+                Q(student_name__icontains=search)
+                | Q(mobile__icontains=search)
+                | Q(counsellor_name__icontains=search)
+                | Q(lead__first_name__icontains=search)
                 | Q(lead__surname__icontains=search)
                 | Q(sender_name__icontains=search)
                 | Q(sender_wa_id__icontains=search)
@@ -2225,10 +2241,26 @@ class LeadFeedbackListView(APIView):
             except ValueError:
                 return Response({'detail': 'Invalid to_date format. Use YYYY-MM-DD.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        avg_rating = qs.aggregate(avg=Avg('rating'))['avg']
+        aggs = qs.aggregate(
+            avg_overall=Avg('rating'),
+            avg_knowledge=Avg('knowledge_rating'),
+            avg_clarity=Avg('clarity_rating'),
+            avg_fees=Avg('fees_rating'),
+            avg_communication=Avg('communication_rating'),
+            avg_doubts=Avg('doubts_rating'),
+        )
+
+        def _r(val):
+            return round(float(val), 2) if val is not None else None
+
         summary = {
             'total_count': qs.count(),
-            'average_rating': round(float(avg_rating), 2) if avg_rating is not None else None,
+            'average_rating': _r(aggs['avg_overall']),
+            'average_knowledge_rating': _r(aggs['avg_knowledge']),
+            'average_clarity_rating': _r(aggs['avg_clarity']),
+            'average_fees_rating': _r(aggs['avg_fees']),
+            'average_communication_rating': _r(aggs['avg_communication']),
+            'average_doubts_rating': _r(aggs['avg_doubts']),
             'recommend_yes': qs.filter(recommend='yes').count(),
             'recommend_no': qs.filter(recommend='no').count(),
         }

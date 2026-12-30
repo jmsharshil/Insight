@@ -177,7 +177,10 @@ class FeeStructureSyncSchoFeeCoursesView(APIView):
         if obj is None:
             return Response({'success': False, 'message': 'Fee structure not found.'}, status=status.HTTP_404_NOT_FOUND)
         from .utils import sync_fee_structure_month_plans
-        from schofee_finance.services.course_sync import build_schofee_course_payload
+        from schofee_finance.services.course_sync import (
+            build_schofee_course_payload,
+            build_schofee_fee_structure_course_payload,
+        )
         plans = sync_fee_structure_month_plans(obj)
         return Response({
             'success': True,
@@ -186,6 +189,7 @@ class FeeStructureSyncSchoFeeCoursesView(APIView):
                 'fee_structure_name': obj.name,
                 'installment_months': obj.installment_months,
                 'month_plans': FeeStructureMonthPlanSerializer(plans, many=True).data,
+                'schofee_course_payload': build_schofee_fee_structure_course_payload(obj, plans),
                 'schofee_course_payloads': [build_schofee_course_payload(p) for p in plans],
             },
         })

@@ -870,12 +870,23 @@ class SalesAttendanceApproval(models.Model):
 
 class LeadFeedback(models.Model):
     """
-    Stores WhatsApp Flow feedback submitted by a student/prospect
-    via the `customer_feedback_rating` template.
+    Stores WhatsApp Flow feedback submitted by a student/parent
+    via the `counselling_feedback` (or legacy `customer_feedback_rating`) template.
     """
     RECOMMEND_CHOICES = [
         ('yes', 'Yes'),
         ('no', 'No'),
+    ]
+    FEEDBACK_BY_CHOICES = [
+        ('student', 'Student'),
+        ('parent', 'Parent'),
+        ('both', 'Both'),
+    ]
+    FEEDBACK_COURSE_CHOICES = [
+        ('cseet', 'CSEET'),
+        ('executive', 'CS Executive'),
+        ('professional', 'CS Professional'),
+        ('other', 'Other'),
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -897,9 +908,40 @@ class LeadFeedback(models.Model):
         help_text="Meta wamid for idempotency across webhook retries.",
     )
     flow_token = models.CharField(max_length=150, blank=True, default='', db_index=True)
+
+    # ── Basic Info (counselling_feedback BASIC screen) ────────────────────────
+    student_name = models.CharField(max_length=150, blank=True, default='')
+    mobile = models.CharField(max_length=32, blank=True, default='', db_index=True)
+    feedback_by = models.CharField(max_length=20, choices=FEEDBACK_BY_CHOICES, blank=True, default='')
+    counsellor_name = models.CharField(max_length=150, blank=True, default='')
+    course = models.CharField(max_length=30, choices=FEEDBACK_COURSE_CHOICES, blank=True, default='')
+
+    # ── Detailed Counselling Ratings (1 to 5) ─────────────────────────────────
+    knowledge_rating = models.PositiveSmallIntegerField(
+        null=True, blank=True,
+        help_text="1 to 5: Knowledge and understanding of the CS course",
+    )
+    clarity_rating = models.PositiveSmallIntegerField(
+        null=True, blank=True,
+        help_text="1 to 5: Clarity about course structure and examination",
+    )
+    fees_rating = models.PositiveSmallIntegerField(
+        null=True, blank=True,
+        help_text="1 to 5: Explanation of fees, facilities and study methodology",
+    )
+    communication_rating = models.PositiveSmallIntegerField(
+        null=True, blank=True,
+        help_text="1 to 5: Communication skills and professionalism",
+    )
+    doubts_rating = models.PositiveSmallIntegerField(
+        null=True, blank=True,
+        help_text="1 to 5: Ability to resolve queries and doubts",
+    )
+
+    # ── Overall Experience & Remarks / Legacy Fields ──────────────────────────
     recommend = models.CharField(max_length=10, choices=RECOMMEND_CHOICES, blank=True, default='')
-    rating = models.PositiveSmallIntegerField(null=True, blank=True, help_text="1 to 5 experience rating")
-    suggestion = models.TextField(blank=True, default='')
+    rating = models.PositiveSmallIntegerField(null=True, blank=True, help_text="1 to 5 overall counselling experience rating")
+    suggestion = models.TextField(blank=True, default='', help_text="Suggestions / remarks from the student or parent")
     raw_response = models.JSONField(default=dict, blank=True)
     submitted_at = models.DateTimeField(auto_now_add=True)
 
@@ -909,11 +951,13 @@ class LeadFeedback(models.Model):
         indexes = [
             models.Index(fields=['rating']),
             models.Index(fields=['recommend']),
+            models.Index(fields=['feedback_by']),
+            models.Index(fields=['course']),
             models.Index(fields=['submitted_at']),
         ]
 
     def __str__(self):
-        who = f"Lead #{self.lead_id}" if self.lead_id else self.sender_wa_id
-        return f"Feedback ({self.rating}/5, recommend={self.recommend or '-'}) - {who}"
+        who = self.student_name or (f"Lead #{self.lead_id}" if self.lead_id else self.sender_wa_id)
+        return f"Feedback ({self.rating}/5) - {who}"
 
 

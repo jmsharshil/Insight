@@ -11,8 +11,10 @@ SchoFee enables the endpoint, calling `POST /api/v1/fee-structures/<uuid>/sync-s
 (or saving a FeeStructure) creates all N month-wise courses on SchoFee automatically.
 """
 
+import hashlib
+import json
 import logging
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from django.conf import settings
 from django.utils import timezone
@@ -39,37 +41,123 @@ def _resolve_local_course_slug(fee_structure) -> str:
     return (getattr(fee_structure, "name", "") or "course").lower()[:50]
 
 
-def build_schofee_course_payload(month_plan: FeeStructureMonthPlan) -> Dict[str, Any]:
+def _resolve_course_tenure(fee_structure, fallback_months: Optional[int] = None) -> int:
     """
-    Build the exact SchoFee `POST /v1/courses` payload for a single month sub-structure:
+    Use `fee_structure.course_tenure` whenever configured (so all SchoFee courses
+    created from this FeeStructure share the same courseTenure). Fall back to
+    `fallback_months` (or SCHOFEE_DEFAULT_COURSE_TENURE) when unset.
+    """
+    raw_tenure = getattr(fee_structure, "course_tenure", None) if fee_structure else None
+    if raw_tenure is not None:
+        try:
+            tenure_int = int(raw_tenure)
+            if tenure_int > 0:
+                return tenure_int
+        except (TypeError, ValueError):
+            pass
+    if fallback_months is not None and int(fallback_months) > 0:
+        return int(fallback_months)
+    return int(getattr(settings, "SCHOFEE_DEFAULT_COURSE_TENURE", 6))
+
+
+def build_schofee_fee_structure_course_payload(
+    fee_structure,
+    plans: Optional[List[FeeStructureMonthPlan]] = None,
+) -> Dict[str, Any]:
+    """
+    Build the exact SchoFee `POST /v1/courses` payload for a `FeeStructure`
+    with EMI-wise fee mapping (`courseFeesByEmi`):
       {
-        "courseName": "...",
-        "courseShortDescription": "...",
-        "courseTenure": <months>,
-        "courseFees": <rounded schofee_total_amount>,
+        "courseName": "CS_PROFESSIONAL_JUNE_27",
+        "courseTenure": 6,
+        "courseFees": 55000,
         "courseType": 1,
         "isItJobGuaranteed": false,
         "isActive": true,
-        "numberOfEmis": [<months>]
+        "numberOfEmis": [2, 4],
+        "courseFeesByEmi": {
+          "2": 56650,
+          "4": 57750
+        }
       }
     """
-    fs = month_plan.fee_structure
-    raw_desc = (getattr(fs, "description", "") or "").strip() if fs else ""
-    short_desc = raw_desc or f"{getattr(fs, 'name', '') or month_plan.name} - {month_plan.months} Months Installment Plan"
+    if plans is None:
+        plans = list(
+            FeeStructureMonthPlan.objects.filter(
+                fee_structure=fee_structure,
+                is_active=True,
+            ).order_by("months")
+        )
+
+    course_name = (
+        getattr(fee_structure, "name", "")
+        or getattr(getattr(fee_structure, "course", None), "name", "")
+        or "Course"
+    ).strip()
+    number_of_emis = [int(p.months) for p in plans]
+    course_fees_by_emi = {
+        str(int(p.months)): int(round(float(p.schofee_total_amount)))
+        for p in plans
+    }
+    if plans:
+        base_fees = int(round(float(plans[0].schofee_base_amount)))
+        course_tenure = _resolve_course_tenure(fee_structure, fallback_months=max(number_of_emis))
+    else:
+        base_fees = int(round(float(getattr(fee_structure, "total_amount", 0) or 0)))
+        course_tenure = _resolve_course_tenure(fee_structure)
+
     course_type = int(getattr(settings, "SCHOFEE_DEFAULT_COURSE_TYPE", 1))
     is_job_guaranteed = bool(getattr(settings, "SCHOFEE_IS_JOB_GUARANTEED", False))
-    is_active = bool(month_plan.is_active and (fs.is_active if fs else True))
+    is_active = bool(getattr(fee_structure, "is_active", True))
 
     return {
-        "courseName": month_plan.name,
-        "courseShortDescription": short_desc[:250],
-        "courseTenure": int(month_plan.months),
-        "courseFees": int(round(float(month_plan.schofee_total_amount))),
+        "courseName": course_name,
+        "courseTenure": course_tenure,
+        "courseFees": base_fees,
         "courseType": course_type,
         "isItJobGuaranteed": is_job_guaranteed,
         "isActive": is_active,
-        "numberOfEmis": [int(month_plan.months)],
+        "numberOfEmis": number_of_emis,
+        "courseFeesByEmi": course_fees_by_emi,
     }
+
+
+def build_schofee_course_payload(month_plan: FeeStructureMonthPlan) -> Dict[str, Any]:
+    """
+    Build the SchoFee `POST /v1/courses` payload for a single `FeeStructureMonthPlan`.
+    `courseTenure` uses `fee_structure.course_tenure` if set (so all month courses
+    for that FeeStructure receive the same courseTenure), falling back to `month_plan.months`.
+    """
+    fs = month_plan.fee_structure
+    course_type = int(getattr(settings, "SCHOFEE_DEFAULT_COURSE_TYPE", 1))
+    is_job_guaranteed = bool(getattr(settings, "SCHOFEE_IS_JOB_GUARANTEED", False))
+    is_active = bool(month_plan.is_active and (fs.is_active if fs else True))
+    months = int(month_plan.months)
+    course_tenure = _resolve_course_tenure(fs, fallback_months=months)
+    total_fee = int(round(float(month_plan.schofee_total_amount)))
+
+    return {
+        "courseName": month_plan.name,
+        "courseTenure": course_tenure,
+        "courseFees": int(round(float(month_plan.schofee_base_amount))),
+        "courseType": course_type,
+        "isItJobGuaranteed": is_job_guaranteed,
+        "isActive": is_active,
+        "numberOfEmis": [months],
+        "courseFeesByEmi": {str(months): total_fee},
+    }
+
+
+def _extract_item_course_id(item: Dict[str, Any]) -> str:
+    nested = item.get("course") if isinstance(item.get("course"), dict) else {}
+    return str(
+        item.get("id")
+        or item.get("courseId")
+        or item.get("courseID")
+        or nested.get("id")
+        or nested.get("courseId")
+        or ""
+    ).strip()
 
 
 def sync_fee_structure_courses_to_schofee(
@@ -80,10 +168,23 @@ def sync_fee_structure_courses_to_schofee(
 ) -> Dict[str, Any]:
     """
     Sync all active `FeeStructureMonthPlan` rows for `fee_structure` to SchoFee
-    in one batch call — creating 1 SchoFee course per selected month (e.g. 2 selected
-    months -> 2 SchoFee courses).
+    by creating one SchoFee course per selected month (`<NAME>_2M`, `<NAME>_4M`, ...)
+    using the `courseFeesByEmi` payload:
+      {
+        "courseName": "<NAME>_2M",
+        "courseTenure": 2,
+        "courseFees": 55000,
+        "courseType": 1,
+        "isItJobGuaranteed": false,
+        "isActive": true,
+        "numberOfEmis": [2],
+        "courseFeesByEmi": {"2": 56650}
+      }
 
-    Returns a summary dict with counts and per-month results.
+    Sending one `POST /v1/courses` call per month plan ensures each course on SchoFee
+    gets its distinct `_2M` / `_4M` suffix in `courseName` (since a single multi-EMI
+    request assigns the same `courseName` to all split courses on SchoFee).
+    Parses both SchoFee's paginated `items[]` response and single-object responses.
     """
     plans: List[FeeStructureMonthPlan] = list(
         FeeStructureMonthPlan.objects.filter(
@@ -98,13 +199,18 @@ def sync_fee_structure_courses_to_schofee(
             "synced_count": 0,
             "pending_count": 0,
             "failed_count": 0,
+            "schofee_course_ids": [],
+            "payloads": [],
             "results": [],
         }
 
     create_api_enabled = bool(getattr(settings, "SCHOFEE_CREATE_COURSE_ENABLED", False))
     if not create_api_enabled:
         results = []
+        payloads = []
         for plan in plans:
+            p_payload = build_schofee_course_payload(plan)
+            payloads.append(p_payload)
             results.append({
                 "month_plan_id": str(plan.id),
                 "months": plan.months,
@@ -113,8 +219,8 @@ def sync_fee_structure_courses_to_schofee(
                 "schofee_total_amount": float(plan.schofee_total_amount),
                 "status": plan.schofee_sync_status,
                 "schofee_course_id": plan.schofee_course_id,
-                "payload": build_schofee_course_payload(plan),
-                "note": "SchoFee Create Course API not yet enabled (set SCHOFEE_CREATE_COURSE_ENABLED=True once SchoFee provides the endpoint).",
+                "payload": p_payload,
+                "note": "SchoFee Create Course API not yet enabled (set SCHOFEE_CREATE_COURSE_ENABLED=True).",
             })
         return {
             "enabled": False,
@@ -122,16 +228,22 @@ def sync_fee_structure_courses_to_schofee(
             "synced_count": sum(1 for p in plans if p.schofee_sync_status == "synced"),
             "pending_count": sum(1 for p in plans if p.schofee_sync_status == "pending"),
             "failed_count": sum(1 for p in plans if p.schofee_sync_status == "failed"),
+            "schofee_course_ids": [p.schofee_course_id for p in plans if p.schofee_course_id],
+            "payloads": payloads,
             "results": results,
         }
 
     sf_client = client or SchoFeeClient()
     local_slug = _resolve_local_course_slug(fee_structure)
     results = []
+    payloads = []
     synced_count = 0
     failed_count = 0
 
     for plan in plans:
+        req_payload = build_schofee_course_payload(plan)
+        payloads.append(req_payload)
+
         if plan.schofee_course_id and plan.schofee_sync_status == "synced" and not force:
             synced_count += 1
             results.append({
@@ -146,35 +258,63 @@ def sync_fee_structure_courses_to_schofee(
             })
             continue
 
-        idempotency_key = f"course-{fee_structure.id.hex[:12]}-{plan.months}m"
-        req_payload = build_schofee_course_payload(plan)
+        payload_hash = hashlib.sha1(
+            json.dumps(req_payload, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:10]
+        idempotency_key = f"course-{fee_structure.id.hex[:12]}-{plan.months}m-{payload_hash}"
+
         try:
             resp = sf_client.create_course(
                 course_name=req_payload["courseName"],
-                course_short_description=req_payload["courseShortDescription"],
                 course_tenure=req_payload["courseTenure"],
                 course_fees=req_payload["courseFees"],
                 number_of_emis=req_payload["numberOfEmis"],
+                course_fees_by_emi=req_payload["courseFeesByEmi"],
                 course_type=req_payload["courseType"],
                 is_it_job_guaranteed=req_payload["isItJobGuaranteed"],
                 is_active=req_payload["isActive"],
                 idempotency_key=idempotency_key,
             )
-            nested_course = resp.get("course") if isinstance(resp.get("course"), dict) else {}
-            course_id = str(
-                resp.get("id")
-                or resp.get("courseId")
-                or resp.get("courseID")
-                or nested_course.get("id")
-                or nested_course.get("courseId")
-                or ""
-            ).strip()
+
+            # SchoFee returns {"page": 1, "pageSize": 1, "totalCount": 1, "items": [{id, courseName, courseCode, courseFees, maxEmiMonths}]}
+            matched_item: Optional[Dict[str, Any]] = None
+            if isinstance(resp, dict) and isinstance(resp.get("items"), list):
+                items_list = [it for it in resp["items"] if isinstance(it, dict)]
+                for item in items_list:
+                    raw_emi = item.get("maxEmiMonths") or item.get("numberOfEmis") or item.get("courseTenure")
+                    if isinstance(raw_emi, list) and len(raw_emi) == 1:
+                        raw_emi = raw_emi[0]
+                    try:
+                        if raw_emi is not None and int(raw_emi) == int(plan.months):
+                            matched_item = item
+                            break
+                    except (TypeError, ValueError):
+                        pass
+                if matched_item is None and items_list:
+                    matched_item = items_list[0]
+            elif isinstance(resp, list) and resp and isinstance(resp[0], dict):
+                matched_item = resp[0]
+
+            if matched_item is not None:
+                course_id = _extract_item_course_id(matched_item)
+                returned_code = str(matched_item.get("courseCode") or "").strip()
+                returned_name = str(matched_item.get("courseName") or plan.name).strip()
+            elif isinstance(resp, dict):
+                course_id = _extract_item_course_id(resp)
+                nested_course = resp.get("course") if isinstance(resp.get("course"), dict) else {}
+                returned_code = str(
+                    resp.get("courseCode") or nested_course.get("courseCode") or ""
+                ).strip()
+                returned_name = str(
+                    resp.get("courseName") or nested_course.get("courseName") or plan.name
+                ).strip()
+            else:
+                course_id = ""
+                returned_code = ""
+                returned_name = plan.name
+
             if not course_id:
                 raise ValueError(f"SchoFee Create Course response did not return a course id: {resp}")
-
-            returned_code = str(
-                resp.get("courseCode") or nested_course.get("courseCode") or plan.course_code or ""
-            ).strip()
 
             now_ts = timezone.now()
             plan.schofee_course_id = course_id
@@ -192,16 +332,15 @@ def sync_fee_structure_courses_to_schofee(
                 "updated_at",
             ])
 
-            # Keep local CourseMapping catalog in sync for this month-wise SchoFee course
             CourseMapping.objects.update_or_create(
                 schofee_course_id=course_id,
                 defaults={
-                    "schofee_course_name": plan.name,
-                    "schofee_course_code": plan.course_code,
+                    "schofee_course_name": returned_name[:255],
+                    "schofee_course_code": plan.course_code[:100],
                     "schofee_course_fees": plan.schofee_total_amount,
                     "max_emi_months": plan.months,
                     "local_course_slug": f"{local_slug}_{plan.months}m"[:50],
-                    "is_active": True,
+                    "is_active": req_payload["isActive"],
                 },
             )
 
@@ -233,6 +372,7 @@ def sync_fee_structure_courses_to_schofee(
                 "schofee_total_amount": float(plan.schofee_total_amount),
                 "status": "failed",
                 "error": str(exc),
+                "payload": req_payload,
             })
 
     return {
@@ -241,6 +381,8 @@ def sync_fee_structure_courses_to_schofee(
         "synced_count": synced_count,
         "pending_count": max(0, len(plans) - synced_count - failed_count),
         "failed_count": failed_count,
+        "schofee_course_ids": [p.schofee_course_id for p in plans if p.schofee_course_id],
+        "payloads": payloads,
         "results": results,
     }
 

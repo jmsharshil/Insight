@@ -985,12 +985,14 @@ class FeeStructureAPITest(TestCase):
                     'installment_months': [2, 4],
                     'installment_charge_percent': '1.00',
                     'schofee_processing_fee_percent': '1.00',
+                    'course_tenure': 12,
                 }),
                 content_type='application/json',
             )
         self.assertEqual(res.status_code, 201, res.json())
         data = res.json()['data']
         fs_id = data['id']
+        self.assertEqual(data['course_tenure'], 12)
         month_plans = data['month_plans']
         self.assertEqual(len(month_plans), 2)
 
@@ -1016,7 +1018,8 @@ class FeeStructureAPITest(TestCase):
         self.assertEqual(Decimal(str(p4['schofee_total_amount'])), Decimal('57750.00'))
         self.assertEqual(Decimal(str(p4['schofee_per_installment_amount'])), Decimal('14438.00'))
 
-        # 2. Syncing with SCHOFEE_CREATE_COURSE_ENABLED=True hits POST /v1/courses with exact 8-field payload
+        # 2. Syncing with SCHOFEE_CREATE_COURSE_ENABLED=True sends one POST /v1/courses per month plan
+        # with `_2M` / `_4M` in `courseName` and parses SchoFee's live paginated `items[]` response
         with override_settings(
             SCHOFEE_CREATE_COURSE_ENABLED=True,
             SCHOFEE_CREATE_COURSE_ENDPOINT='courses',
@@ -1025,8 +1028,34 @@ class FeeStructureAPITest(TestCase):
         ):
             with patch('schofee_finance.services.client.SchoFeeClient._request') as mock_request:
                 mock_request.side_effect = [
-                    {'id': 'sf-course-uuid-2m'},
-                    {'id': 'sf-course-uuid-4m'},
+                    {
+                        'page': 1,
+                        'pageSize': 1,
+                        'totalCount': 1,
+                        'items': [
+                            {
+                                'id': 'sf-course-uuid-2m',
+                                'courseName': 'CSEET_SCHOFEE_TEST_2M',
+                                'courseCode': 'COCOU260056',
+                                'courseFees': 56650,
+                                'maxEmiMonths': 2,
+                            },
+                        ],
+                    },
+                    {
+                        'page': 1,
+                        'pageSize': 1,
+                        'totalCount': 1,
+                        'items': [
+                            {
+                                'id': 'sf-course-uuid-4m',
+                                'courseName': 'CSEET_SCHOFEE_TEST_4M',
+                                'courseCode': 'COCOU260057',
+                                'courseFees': 57750,
+                                'maxEmiMonths': 4,
+                            },
+                        ],
+                    },
                 ]
                 sync_res = self.client.post(
                     f'/api/v1/fee-structures/{fs_id}/sync-schofee-courses/',
@@ -1036,46 +1065,67 @@ class FeeStructureAPITest(TestCase):
                 self.assertEqual(sync_res.status_code, 200, sync_res.json())
                 self.assertEqual(mock_request.call_count, 2)
 
-                # Verify exact HTTP method, endpoint, and 8-field JSON body for 2M
+                # Verify exact HTTP method, endpoint, and JSON body for 2M (_2M suffix, courseTenure from FeeStructure)
                 args_2m, kwargs_2m = mock_request.call_args_list[0]
                 self.assertEqual(args_2m, ('POST', 'courses'))
                 self.assertEqual(kwargs_2m['json_data'], {
                     'courseName': 'CSEET_SCHOFEE_TEST_2M',
-                    'courseShortDescription': 'CS Executive Entrance Test Batch',
-                    'courseTenure': 2,
-                    'courseFees': 56650,
+                    'courseTenure': 12,
+                    'courseFees': 55000,
                     'courseType': 1,
                     'isItJobGuaranteed': False,
                     'isActive': True,
                     'numberOfEmis': [2],
+                    'courseFeesByEmi': {'2': 56650},
                 })
 
-                # Verify exact 8-field JSON body for 4M
+                # Verify exact HTTP method, endpoint, and JSON body for 4M (_4M suffix, same courseTenure=12)
                 args_4m, kwargs_4m = mock_request.call_args_list[1]
                 self.assertEqual(args_4m, ('POST', 'courses'))
                 self.assertEqual(kwargs_4m['json_data'], {
                     'courseName': 'CSEET_SCHOFEE_TEST_4M',
-                    'courseShortDescription': 'CS Executive Entrance Test Batch',
-                    'courseTenure': 4,
-                    'courseFees': 57750,
+                    'courseTenure': 12,
+                    'courseFees': 55000,
                     'courseType': 1,
                     'isItJobGuaranteed': False,
                     'isActive': True,
                     'numberOfEmis': [4],
+                    'courseFeesByEmi': {'4': 57750},
                 })
 
                 sync_data = sync_res.json()['data']
                 self.assertEqual(sync_data['sync_summary']['synced_count'], 2)
                 self.assertEqual(
+                    sync_data['sync_summary']['schofee_course_ids'],
+                    ['sf-course-uuid-2m', 'sf-course-uuid-4m'],
+                )
+                self.assertEqual(
                     [p['schofee_course_id'] for p in sync_data['month_plans']],
                     ['sf-course-uuid-2m', 'sf-course-uuid-4m'],
+                )
+                self.assertEqual(
+                    [p['course_code'] for p in sync_data['month_plans']],
+                    ['COCOU260056', 'COCOU260057'],
                 )
                 self.assertTrue(CourseMapping.objects.filter(schofee_course_id='sf-course-uuid-2m').exists())
                 self.assertTrue(CourseMapping.objects.filter(schofee_course_id='sf-course-uuid-4m').exists())
 
-            # 3. PATCH months [2, 4] -> [2, 6] auto-creates only the new 6M course (skips already-synced 2M)
+            # 3. PATCH months [2, 4] -> [2, 6] sends ONLY the newly added unsynced 6M plan (_6M suffix)
             with patch('schofee_finance.services.client.SchoFeeClient._request') as mock_patch_req:
-                mock_patch_req.return_value = {'id': 'sf-course-uuid-6m'}
+                mock_patch_req.return_value = {
+                    'page': 1,
+                    'pageSize': 1,
+                    'totalCount': 1,
+                    'items': [
+                        {
+                            'id': 'sf-course-uuid-6m',
+                            'courseName': 'CSEET_SCHOFEE_TEST_6M',
+                            'courseCode': 'COCOU260058',
+                            'courseFees': 58852,
+                            'maxEmiMonths': 6,
+                        },
+                    ],
+                }
                 patch_res = self.client.patch(
                     f'/api/v1/fee-structures/{fs_id}/',
                     data=json.dumps({'installment_months': [2, 6]}),
@@ -1089,13 +1139,40 @@ class FeeStructureAPITest(TestCase):
                     ['sf-course-uuid-2m', 'sf-course-uuid-6m'],
                 )
                 self.assertEqual(mock_patch_req.call_count, 1)
-                self.assertEqual(mock_patch_req.call_args.kwargs['json_data']['courseName'], 'CSEET_SCHOFEE_TEST_6M')
-                self.assertEqual(mock_patch_req.call_args.kwargs['json_data']['courseTenure'], 6)
-                self.assertEqual(mock_patch_req.call_args.kwargs['json_data']['numberOfEmis'], [6])
+                self.assertEqual(mock_patch_req.call_args.kwargs['json_data'], {
+                    'courseName': 'CSEET_SCHOFEE_TEST_6M',
+                    'courseTenure': 12,
+                    'courseFees': 55000,
+                    'courseType': 1,
+                    'isItJobGuaranteed': False,
+                    'isActive': True,
+                    'numberOfEmis': [6],
+                    'courseFeesByEmi': {'6': 58852},
+                })
                 self.assertEqual(
                     FeeStructureMonthPlan.objects.filter(fee_structure_id=fs_id, is_active=True).count(),
                     2,
                 )
+
+        # 4. Invalid course_tenure (< 1) is rejected; null course_tenure falls back to plan.months
+        bad_tenure_res = self.client.patch(
+            f'/api/v1/fee-structures/{fs_id}/',
+            data=json.dumps({'course_tenure': 0}),
+            content_type='application/json',
+        )
+        self.assertEqual(bad_tenure_res.status_code, 400)
+        self.assertIn('course_tenure', bad_tenure_res.json()['errors'])
+
+        with override_settings(SCHOFEE_CREATE_COURSE_ENABLED=False):
+            clear_tenure_res = self.client.patch(
+                f'/api/v1/fee-structures/{fs_id}/',
+                data=json.dumps({'course_tenure': None}),
+                content_type='application/json',
+            )
+            self.assertEqual(clear_tenure_res.status_code, 200)
+            from schofee_finance.services.course_sync import build_schofee_course_payload
+            p6 = FeeStructureMonthPlan.objects.get(fee_structure_id=fs_id, months=6)
+            self.assertEqual(build_schofee_course_payload(p6)['courseTenure'], 6)
 
     def test_fee_structure_with_syllabus_and_modules_count(self):
         from batches.models import CourseLevel, Syllabus, SyllabusModule
