@@ -16,11 +16,12 @@
   - Ticking `"calendar"` in `accessible_modules` for **any** user (e.g. `faculty`, `accountant`, `admin_executive`) immediately grants them access to the calendar endpoints (restricted name + timing view, unless their role is `super_admin`, `cmo`, or `branch_manager`).
   - Unticking `"calendar"` from a user's `accessible_modules` revokes access (`403 Forbidden`).
 
-| Role Group | Roles | Calendar Scope | `can_view_details` | What They See |
-| :--- | :--- | :--- | :---: | :--- |
-| **Full Detail Viewers** | `super_admin`, `cmo`, `branch_manager` (and superusers) | Full organization calendar (all salespersons' events) | `true` | Complete event details on both monthly and date-click endpoints (venue, description, seminar details, contact name/number & approval status, photos, odometer, reminders, attendance, etc.) |
-| **Restricted Viewers** | Sales roles (`sales_executive`, `sales_senior_executive`, `counsellor`, `tele_caller`, `senior_tele_caller`, `associate_bdm`, `front_desk`) + any user with `"calendar"` ticked in `accessible_modules` | Full organization calendar (including events created by **other** salespersons) | `false` | **Only event name/type, timing, dates, status, and creator name** on both monthly and date-click endpoints. All sensitive details are omitted. |
-| **Without `calendar` Module** | Any role without `"calendar"` in `accessible_modules` / default modules | — | — | `403 Forbidden` |
+| Role Group | Roles | Calendar Scope | `can_view_details` | `can_view_inventory` | What They See |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| **Full Detail Viewers** | `super_admin`, `cmo`, `branch_manager` (and superusers) | Full organization calendar | `true` | `true` | Complete event details + inventory items & readiness status (`can_update_inventory: true`) |
+| **Front Desk** | `front_desk`, `receptionist` | Full organization calendar | `false` | `true` | Event name/type, timing, dates, status, creator name **+ inventory items & readiness status** (`can_update_inventory: true`). Target contact, venue, seminar & photo details stay hidden. |
+| **Restricted Viewers** | Sales roles (`sales_executive`, `sales_senior_executive`, `counsellor`, `tele_caller`, `senior_tele_caller`, `associate_bdm`) + any user with `"calendar"` ticked in `accessible_modules` | Full organization calendar (including events created by **other** salespersons) | `false` | `false` | **Only event name/type, timing, dates, status, and creator name** on both monthly and date-click endpoints. |
+| **Without `calendar` Module** | Any role without `"calendar"` in `accessible_modules` / default modules | — | — | — | `403 Forbidden` |
 
 > **Frontend Tip:** Use the top-level or per-event `can_view_details` boolean to decide whether to show the full event detail drawer/modal or a read-only timing/name card when a user clicks a calendar date.
 
@@ -531,6 +532,16 @@ When a salesperson creates a plan (`POST /api/v1/sales/plans/`) or updates it (`
 2. **When the Contact Person Replies on WhatsApp:**
    - **Tap Confirm / Approve** → `status = "confirmed"`, `contact_approval_status = "confirmed"`, `contact_responded_at` is recorded, confirmation WhatsApp is sent back, and the salesperson receives an in-app + WhatsApp notification.
    - **Tap Reject** → `status = "rejected"`, `contact_approval_status = "rejected"`, linked activities are marked `cancelled` (so they do not auto-start or block rescheduling the time slot), and the salesperson receives an in-app + WhatsApp notification. Rejected plans are hidden from the calendar by default.
+3. **Automated Follow-up Reminders & 1-Day-Before Re-Confirmation** (`send_sales_plan_contact_reminders_and_reconfirmations` in `leads/tasks.py`, scheduled every 15 minutes in `scheduler/apps.py`, reusing the same `sales_plan_confirmation` template; triggers only after 24 hours from plan creation):
+   - **If Approved First Time (`status = "confirmed"`):**
+     - **1 day before the event** (`<= 24h` before event start), the target person receives the `sales_plan_confirmation` template again for final re-confirmation (`contact_1d_reconfirm_sent = true`, `contact_1d_reconfirm_status = "pending"`).
+     - If they tap **Confirm** again → stays `"confirmed"` (`contact_1d_reconfirm_status = "confirmed"`), salesperson is notified.
+     - If they tap **Reject** 1 day before → changes to `"rejected"` (`contact_1d_reconfirm_status = "rejected"`), linked activities are marked `"cancelled"`, and salesperson is notified immediately.
+   - **If No Action Taken (`status = "pending_approval"`):**
+     - Target person receives the `sales_plan_confirmation` reminder template **3 days before** (`48h–72h`), **2 days before** (`24h–48h`), and **1 day before** (`0h–24h`) the event (each at most once, and only after 24h from creation).
+     - If they confirm on the 1-day-before reminder itself, no duplicate 1-day re-confirmation is sent.
+   - **If Rejected First Time (`status = "rejected"`):**
+     - **No** 3-day / 2-day / 1-day reminders and **no** 1-day-before re-confirmation are sent.
 
 ### Meta WhatsApp Template Setup Guide
 
@@ -565,3 +576,66 @@ Create the following **Utility** template in **Meta Business Manager → WhatsAp
 - **Code Configuration (no `.env` needed):**
   - `SALES_PLAN_CONFIRMATION_TEMPLATE = "sales_plan_confirmation"` and `SALES_PLAN_CONFIRMATION_LANG = "en"` are configured directly in `leads/utils.py`.
   - If the template is not yet approved on Meta, the backend automatically falls back to WhatsApp Interactive Confirm/Reject buttons, and to plain-text fallback if needed.
+
+---
+
+## 4. Front Desk Inventory Readiness (`Ready` / `Not Ready`) & 24h Reminder
+
+### Update Plan Inventory Readiness
+
+Allows `front_desk`, `receptionist`, `super_admin`, `cmo`, and `branch_manager` to mark a plan's requested inventory items as **`ready`** or **`not_ready`** (only for active plans that have inventory items attached).
+
+- **Endpoint:** `POST /api/v1/sales/plans/<uuid:pk>/inventory-status/` *(also accepts `PATCH`)*
+
+#### Request Body
+
+```json
+{
+  "inventory_status": "ready",
+  "notes": "All brochures and standees packed at reception"
+}
+```
+*(Allowed values for `inventory_status`: `"ready"` or `"not_ready"`. Also accepts `"status"` / `"inventory_notes"` aliases.)*
+
+#### Response — `200 OK`
+
+```json
+{
+  "success": true,
+  "message": "Inventory status marked as ready.",
+  "plan_id": "d3c9f5e2-4444-4444-8888-dddddddddddd",
+  "plan_date": "2026-12-10",
+  "type": "Seminar",
+  "has_inventory": true,
+  "inventory_status": "ready",
+  "inventory_status_display": "Ready",
+  "inventory_notes": "All brochures and standees packed at reception",
+  "inventory_updated_by": "550e8400-e29b-41d4-a716-446655440000",
+  "inventory_updated_by_name": "Neha Front Desk",
+  "inventory_updated_at": "2026-12-09T14:20:00+05:30",
+  "inventory_24h_reminder_sent": false,
+  "inventory_items": [
+    {
+      "allocation_id": "a1b2c3d4-0000-4444-8888-111111111111",
+      "item_id": "f1e2d3c4-0000-4444-8888-222222222222",
+      "item_name": "CS Course Brochures",
+      "item_category": "stationary",
+      "quantity": 100,
+      "allocation_status": "issued",
+      "notes": ""
+    }
+  ]
+}
+```
+
+- Automatically notifies the salesperson who created the plan (in-app + WhatsApp) with the updated status, items list, and notes.
+
+### Automatic 24-Hour Front Desk Reminder
+
+- Background task `send_frontdesk_inventory_24h_reminders` (`leads/tasks.py`, registered in `scheduler/apps.py` every 15 minutes).
+- Triggers **24 hours after a plan is scheduled** (`created_at + 24h`) **only** when:
+  1. The plan has inventory items attached,
+  2. The plan is active (not `cancelled`, `rejected`, or `completed`),
+  3. `inventory_status` is still `"pending"` (Front Desk has not marked `"ready"` or `"not_ready"` yet), and
+  4. `inventory_24h_reminder_sent` is `false`.
+- Sends an in-app notification (`action_required: true`) and WhatsApp reminder to the branch's active Front Desk users (falling back to the organization's Front Desk users) and sets `inventory_24h_reminder_sent = true`.

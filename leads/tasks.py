@@ -495,3 +495,262 @@ def auto_mark_sales_attendance(target_date=None):
         'marked': marked_count,
         'skipped': skipped_count,
     }
+
+
+def send_frontdesk_inventory_24h_reminders():
+    """
+    Periodic background task (runs every 15 minutes).
+
+    Finds active SalesDailyPlan records that:
+      1. Have inventory items attached (`activities__inventory_allocations__isnull=False`).
+      2. Were scheduled 24+ hours ago (`created_at <= now - 24h`).
+      3. Still have `inventory_status == 'pending'` (Front Desk has not marked
+         them 'ready' or 'not_ready').
+      4. Have `inventory_24h_reminder_sent == False`.
+      5. Are not cancelled, rejected, or completed.
+
+    Sends a reminder (in-app system notification + WhatsApp) to all active
+    Front Desk users in the salesperson's branch (falling back to organization)
+    and marks `inventory_24h_reminder_sent = True`.
+    """
+    from django.contrib.auth import get_user_model
+    from django.db.models import Q
+    from core.utils import get_role_filter_q, get_user_branch_id
+
+    now = timezone.now()
+    cutoff = now - timedelta(hours=24)
+
+    pending_plans = (
+        SalesDailyPlan.objects.filter(
+            inventory_status='pending',
+            inventory_24h_reminder_sent=False,
+            created_at__lte=cutoff,
+            activities__inventory_allocations__isnull=False,
+        )
+        .exclude(status__in=['cancelled', 'rejected', 'completed'])
+        .select_related('user', 'user__branch', 'user__organization')
+        .prefetch_related('activities__inventory_allocations__item')
+        .distinct()
+    )
+
+    User = get_user_model()
+    reminded_plans = 0
+    notifications_sent = 0
+
+    for plan in pending_plans:
+        # Collect allocated items summary
+        items_list = []
+        seen_allocs = set()
+        for act in plan.activities.all():
+            for alloc in act.inventory_allocations.all():
+                if alloc.id in seen_allocs:
+                    continue
+                seen_allocs.add(alloc.id)
+                item_name = alloc.item.name if getattr(alloc, 'item', None) else 'Item'
+                items_list.append(f"{item_name} (x{alloc.quantity})")
+
+        if not items_list:
+            continue
+
+        items_summary = ", ".join(items_list)
+        salesperson = plan.user
+        salesperson_name = (
+            getattr(salesperson, 'name', None)
+            or getattr(salesperson, 'email', None)
+            or 'Salesperson'
+        )
+        event_label = plan.type or 'Sales Event'
+        date_str = plan.plan_date.strftime('%d %b %Y') if plan.plan_date else ''
+        time_str = ''
+        if plan.start_time and plan.end_time:
+            time_str = f" ({plan.start_time.strftime('%I:%M %p').lstrip('0')} - {plan.end_time.strftime('%I:%M %p').lstrip('0')})"
+        elif plan.start_time:
+            time_str = f" ({plan.start_time.strftime('%I:%M %p').lstrip('0')})"
+
+        # Find Front Desk recipients in branch, falling back to organization
+        fd_base = User.objects.filter(
+            get_role_filter_q(['front_desk', 'receptionist']),
+            is_active=True,
+        )
+        org = getattr(salesperson, 'organization', None) or getattr(
+            getattr(salesperson, 'branch', None), 'organization', None
+        )
+        if org is not None:
+            fd_base = fd_base.filter(Q(organization=org) | Q(organization__isnull=True))
+
+        branch_id = get_user_branch_id(salesperson)
+        recipients = list(
+            fd_base.filter(Q(branch_id=branch_id) | Q(branches__id=branch_id)).distinct()
+        ) if branch_id else []
+        if not recipients:
+            recipients = list(fd_base.distinct())
+
+        if not recipients:
+            logger.warning(
+                "[FRONTDESK INV 24H] No active front_desk recipients found for plan %s",
+                plan.id,
+            )
+            continue
+
+        title = f"Inventory Action Pending (24h): {event_label}"
+        body = (
+            f"Reminder: Inventory for {event_label} scheduled by {salesperson_name} "
+            f"on {date_str}{time_str} is still pending after 24 hours.\n"
+            f"Items: {items_summary}.\n"
+            f"Please mark it as Ready or Not Ready on the Sales Calendar."
+        )
+
+        for fd_user in recipients:
+            try:
+                send_system_notification(
+                    user_id=str(fd_user.id),
+                    title=title,
+                    body=body,
+                    metadata={
+                        'module': 'calendar',
+                        'type': 'frontdesk_inventory_24h_reminder',
+                        'plan_id': str(plan.id),
+                        'plan_date': str(plan.plan_date),
+                        'inventory_status': plan.inventory_status,
+                        'skip_whatsapp': True,
+                    },
+                    notification_type='inventory',
+                    action_required=True,
+                )
+                notifications_sent += 1
+            except Exception as exc:
+                logger.error(
+                    "[FRONTDESK INV 24H] Failed in-app reminder for plan %s to %s: %s",
+                    plan.id, fd_user.id, exc,
+                )
+
+            if getattr(fd_user, 'phone', None):
+                try:
+                    send_whatsapp_with_fallback(
+                        to=fd_user.phone,
+                        fallback_body=body,
+                        user_id=str(fd_user.id),
+                    )
+                except Exception as exc:
+                    logger.error(
+                        "[FRONTDESK INV 24H] Failed WhatsApp reminder for plan %s to %s: %s",
+                        plan.id, fd_user.id, exc,
+                    )
+
+        plan.inventory_24h_reminder_sent = True
+        plan.inventory_24h_reminder_sent_at = now
+        plan.save(update_fields=['inventory_24h_reminder_sent', 'inventory_24h_reminder_sent_at', 'updated_at'])
+        reminded_plans += 1
+
+    if reminded_plans > 0:
+        logger.info(
+            "[FRONTDESK INV 24H] Sent 24h pending inventory reminders for %d plan(s) (%d notification(s)).",
+            reminded_plans, notifications_sent,
+        )
+
+    return {
+        'reminded_plans': reminded_plans,
+        'notifications_sent': notifications_sent,
+    }
+
+
+def send_sales_plan_contact_reminders_and_reconfirmations():
+    """
+    Periodic background task (runs every 15 minutes).
+
+    Handles follow-up WhatsApp confirmation templates (`sales_plan_confirmation`)
+    for scheduled SalesDailyPlan events that have a target person (`target_number`):
+
+      1. Target person took NO action (`status == 'pending_approval'`):
+         Sends reminder template (with Confirm / Reject buttons) after at least
+         24 hours since plan creation at:
+           - 3 days before event (48h < hours_until_event <= 72h)
+           - 2 days before event (24h < hours_until_event <= 48h)
+           - 1 day before event  (0h  < hours_until_event <= 24h)
+
+      2. Target person APPROVED initially (`status == 'confirmed'`):
+         Sends a 1-day-before re-confirmation template (0h < hours_until_event <= 24h,
+         and at least 24h after creation) with Confirm / Reject buttons.
+         Sets `contact_1d_reconfirm_sent = True` and `contact_1d_reconfirm_status = 'pending'`.
+         - If target confirms again -> plan stays `confirmed`.
+         - If target rejects -> plan flips to `rejected` and activities are cancelled.
+
+      3. Target person REJECTED initially (`status == 'rejected'`) or plan is
+         cancelled/completed:
+         Skipped completely — NO reminders and NO 1-day-before re-confirmation.
+    """
+    from datetime import datetime, time as dt_time
+    from .utils import send_sales_plan_contact_approval_whatsapp
+
+    now = timezone.now()
+    min_age_cutoff = now - timedelta(hours=24)
+
+    candidate_plans = (
+        SalesDailyPlan.objects.filter(
+            status__in=['pending_approval', 'confirmed'],
+            created_at__lte=min_age_cutoff,
+        )
+        .exclude(activities__target_number='')
+        .filter(activities__target_number__isnull=False)
+        .select_related('user')
+        .prefetch_related('activities')
+        .distinct()
+    )
+
+    counts = {
+        'reminder_3d_sent': 0,
+        'reminder_2d_sent': 0,
+        'reminder_1d_sent': 0,
+        'reconfirm_1d_sent': 0,
+    }
+
+    for plan in candidate_plans:
+        activity = plan.activities.exclude(target_number='').first()
+        if not activity or not (activity.target_number or '').strip():
+            continue
+
+        event_date = getattr(activity, 'from_date', None) or plan.plan_date
+        if not event_date:
+            continue
+
+        event_time = plan.start_time or dt_time(9, 0)
+        event_start_dt = datetime.combine(event_date, event_time)
+        if timezone.is_naive(event_start_dt):
+            event_start_dt = timezone.make_aware(event_start_dt, timezone.get_current_timezone())
+
+        hours_until_event = (event_start_dt - now).total_seconds() / 3600.0
+        if hours_until_event <= 0:
+            # Event has already started/passed
+            continue
+
+        if plan.status == 'pending_approval':
+            if hours_until_event <= 24 and not plan.contact_reminder_1d_sent:
+                if send_sales_plan_contact_approval_whatsapp(plan, activity=activity):
+                    plan.contact_reminder_1d_sent = True
+                    plan.save(update_fields=['contact_reminder_1d_sent', 'updated_at'])
+                    counts['reminder_1d_sent'] += 1
+            elif 24 < hours_until_event <= 48 and not plan.contact_reminder_2d_sent:
+                if send_sales_plan_contact_approval_whatsapp(plan, activity=activity):
+                    plan.contact_reminder_2d_sent = True
+                    plan.save(update_fields=['contact_reminder_2d_sent', 'updated_at'])
+                    counts['reminder_2d_sent'] += 1
+            elif 48 < hours_until_event <= 72 and not plan.contact_reminder_3d_sent:
+                if send_sales_plan_contact_approval_whatsapp(plan, activity=activity):
+                    plan.contact_reminder_3d_sent = True
+                    plan.save(update_fields=['contact_reminder_3d_sent', 'updated_at'])
+                    counts['reminder_3d_sent'] += 1
+
+        elif plan.status == 'confirmed':
+            if hours_until_event <= 24 and not plan.contact_1d_reconfirm_sent:
+                if send_sales_plan_contact_approval_whatsapp(plan, activity=activity):
+                    plan.contact_1d_reconfirm_sent = True
+                    plan.contact_1d_reconfirm_status = 'pending'
+                    plan.save(update_fields=[
+                        'contact_1d_reconfirm_sent', 'contact_1d_reconfirm_status', 'updated_at'
+                    ])
+                    counts['reconfirm_1d_sent'] += 1
+
+    total_sent = sum(counts.values())
+    if total_sent > 0:
+        logger.info("[WA SALES PLAN REMINDERS] Dispatched %d contact confirmation(s): %s", total_sent, counts)
+    return counts

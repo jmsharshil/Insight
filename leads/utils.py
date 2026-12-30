@@ -2127,13 +2127,25 @@ def parse_sales_plan_approval_payload(payload_str, text_str=""):
 def apply_sales_plan_contact_decision(plan, action: str, reason: str = "", sender_wa_id: str = ""):
     """
     Applies a contact person's 'confirm' or 'reject' decision to a SalesDailyPlan,
-    updates linked activities, sends WhatsApp confirmation back to the contact person,
+    handling BOTH:
+      1. Initial / reminder response (`plan.status == 'pending_approval'`), and
+      2. 1-day-before re-confirmation (`plan.status == 'confirmed'` and
+         `plan.contact_1d_reconfirm_status == 'pending'`).
+
+    Updates linked activities, sends WhatsApp confirmation back to the contact person,
     and notifies the salesperson (in-app + WhatsApp).
     """
     from django.utils import timezone
     from chat.notifications import send_system_notification, send_whatsapp_text
 
-    if plan.status in ('confirmed', 'rejected', 'cancelled', 'completed'):
+    is_reconfirm = (
+        plan.status == 'confirmed'
+        and getattr(plan, 'contact_1d_reconfirm_status', 'not_sent') == 'pending'
+    )
+
+    if plan.status in ('rejected', 'cancelled', 'completed') or (
+        plan.status == 'confirmed' and not is_reconfirm
+    ):
         return False, f"This schedule is already {plan.get_status_display().lower()}."
 
     now = timezone.now()
@@ -2144,38 +2156,112 @@ def apply_sales_plan_contact_decision(plan, action: str, reason: str = "", sende
     contact_name = (activity.target_name if activity and activity.target_name else '') or 'Contact Person'
 
     if action == 'confirm':
+        update_fields = ['status', 'contact_approval_status', 'updated_at']
         plan.status = 'confirmed'
         plan.contact_approval_status = 'confirmed'
-        plan.contact_responded_at = now
-        plan.save(update_fields=['status', 'contact_approval_status', 'contact_responded_at', 'updated_at'])
 
-        contact_reply = (
-            f"Thank you, {contact_name}! Your *{event_label}* on *{date_str}* "
-            f"({time_str}) at {place_str} has been *Confirmed*."
-        )
-        notif_title = f"Plan Confirmed: {event_label}"
-        notif_body = (
-            f"{contact_name} has CONFIRMED the {event_label} scheduled for "
-            f"{date_str} ({time_str}) at {place_str}."
-        )
-        sales_wa_body = (
-            f"Hello {salesperson_name},\n\n"
-            f"Good news! *{contact_name}* has *CONFIRMED* your scheduled *{event_label}*:\n"
-            f"Date: {date_str}\n"
-            f"Timing: {time_str}\n"
-            f"Venue: {place_str}"
-        )
-        result_msg = "Plan confirmed successfully."
+        if is_reconfirm:
+            plan.contact_1d_reconfirm_status = 'confirmed'
+            plan.contact_1d_responded_at = now
+            update_fields.extend(['contact_1d_reconfirm_status', 'contact_1d_responded_at'])
+
+            contact_reply = (
+                f"Thank you for re-confirming, {contact_name}! Your *{event_label}* on *{date_str}* "
+                f"({time_str}) at {place_str} remains *Confirmed*."
+            )
+            notif_title = f"Plan Re-Confirmed (1 Day Before): {event_label}"
+            notif_body = (
+                f"{contact_name} has RE-CONFIRMED the {event_label} scheduled for "
+                f"{date_str} ({time_str}) at {place_str}."
+            )
+            sales_wa_body = (
+                f"Hello {salesperson_name},\n\n"
+                f"Good news! *{contact_name}* has *RE-CONFIRMED* tomorrow's *{event_label}*:\n"
+                f"Date: {date_str}\n"
+                f"Timing: {time_str}\n"
+                f"Venue: {place_str}"
+            )
+            event_meta_type = 'sales_plan_reconfirmed'
+            result_msg = "Plan re-confirmed successfully."
+        else:
+            plan.contact_responded_at = now
+            update_fields.append('contact_responded_at')
+            # If they confirmed on the 1-day-before reminder itself, no duplicate 1-day re-confirmation needed
+            if getattr(plan, 'contact_reminder_1d_sent', False):
+                plan.contact_1d_reconfirm_sent = True
+                plan.contact_1d_reconfirm_status = 'confirmed'
+                plan.contact_1d_responded_at = now
+                update_fields.extend([
+                    'contact_1d_reconfirm_sent', 'contact_1d_reconfirm_status', 'contact_1d_responded_at'
+                ])
+
+            contact_reply = (
+                f"Thank you, {contact_name}! Your *{event_label}* on *{date_str}* "
+                f"({time_str}) at {place_str} has been *Confirmed*."
+            )
+            notif_title = f"Plan Confirmed: {event_label}"
+            notif_body = (
+                f"{contact_name} has CONFIRMED the {event_label} scheduled for "
+                f"{date_str} ({time_str}) at {place_str}."
+            )
+            sales_wa_body = (
+                f"Hello {salesperson_name},\n\n"
+                f"Good news! *{contact_name}* has *CONFIRMED* your scheduled *{event_label}*:\n"
+                f"Date: {date_str}\n"
+                f"Timing: {time_str}\n"
+                f"Venue: {place_str}"
+            )
+            event_meta_type = 'sales_plan_confirmed'
+            result_msg = "Plan confirmed successfully."
+
+        plan.save(update_fields=update_fields)
     else:
+        update_fields = [
+            'status', 'contact_approval_status',
+            'contact_rejection_reason', 'updated_at',
+        ]
         plan.status = 'rejected'
         plan.contact_approval_status = 'rejected'
-        plan.contact_responded_at = now
         if reason:
             plan.contact_rejection_reason = reason
-        plan.save(update_fields=[
-            'status', 'contact_approval_status', 'contact_responded_at',
-            'contact_rejection_reason', 'updated_at',
-        ])
+
+        if is_reconfirm:
+            plan.contact_1d_reconfirm_status = 'rejected'
+            plan.contact_1d_responded_at = now
+            update_fields.extend(['contact_1d_reconfirm_status', 'contact_1d_responded_at'])
+            notif_title = f"Plan Rejected (1 Day Before): {event_label}"
+            notif_body = (
+                f"{contact_name} has REJECTED the 1-day-before re-confirmation for "
+                f"{event_label} on {date_str} ({time_str}) at {place_str}."
+            )
+            sales_wa_body = (
+                f"Hello {salesperson_name},\n\n"
+                f"*{contact_name}* has *REJECTED* the 1-day-before confirmation for *{event_label}*:\n"
+                f"Date: {date_str}\n"
+                f"Timing: {time_str}\n"
+                f"Venue: {place_str}\n\n"
+                f"Please follow up immediately to reschedule."
+            )
+            event_meta_type = 'sales_plan_1d_rejected'
+        else:
+            plan.contact_responded_at = now
+            update_fields.append('contact_responded_at')
+            notif_title = f"Plan Rejected: {event_label}"
+            notif_body = (
+                f"{contact_name} has REJECTED the {event_label} scheduled for "
+                f"{date_str} ({time_str}) at {place_str}."
+            )
+            sales_wa_body = (
+                f"Hello {salesperson_name},\n\n"
+                f"*{contact_name}* has *REJECTED* your scheduled *{event_label}*:\n"
+                f"Date: {date_str}\n"
+                f"Timing: {time_str}\n"
+                f"Venue: {place_str}\n\n"
+                f"Please follow up to reschedule."
+            )
+            event_meta_type = 'sales_plan_rejected'
+
+        plan.save(update_fields=update_fields)
         # Mark linked activities cancelled so they do not auto-start or show as active
         plan.activities.exclude(status='cancelled').update(status='cancelled')
 
@@ -2183,19 +2269,6 @@ def apply_sales_plan_contact_decision(plan, action: str, reason: str = "", sende
             f"Thank you for letting us know, {contact_name}. The *{event_label}* on "
             f"*{date_str}* ({time_str}) has been marked as *Rejected*. "
             f"Our team ({salesperson_name}) will reach out to reschedule if needed."
-        )
-        notif_title = f"Plan Rejected: {event_label}"
-        notif_body = (
-            f"{contact_name} has REJECTED the {event_label} scheduled for "
-            f"{date_str} ({time_str}) at {place_str}."
-        )
-        sales_wa_body = (
-            f"Hello {salesperson_name},\n\n"
-            f"*{contact_name}* has *REJECTED* your scheduled *{event_label}*:\n"
-            f"Date: {date_str}\n"
-            f"Timing: {time_str}\n"
-            f"Venue: {place_str}\n\n"
-            f"Please follow up to reschedule."
         )
         result_msg = "Plan rejected."
 
@@ -2214,9 +2287,10 @@ def apply_sales_plan_contact_decision(plan, action: str, reason: str = "", sende
                 body=notif_body,
                 metadata={
                     'module': 'sales',
-                    'type': f'sales_plan_{plan.status}',
+                    'type': event_meta_type,
                     'plan_id': str(plan.id),
                     'status': plan.status,
+                    'is_1d_reconfirm': is_reconfirm,
                     'contact_name': contact_name,
                     'plan_date': str(plan.plan_date),
                     'skip_whatsapp': True,
@@ -2238,10 +2312,12 @@ def apply_sales_plan_contact_decision(plan, action: str, reason: str = "", sende
 def handle_sales_plan_whatsapp_approval(sender_wa_id, payload_str, text_str=""):
     """
     WhatsApp webhook handler for contact person Confirm / Reject replies
-    on scheduled SalesDailyPlan events (seminars, meetings, school visits, etc.).
+    on scheduled SalesDailyPlan events (initial approval, 3d/2d/1d reminders,
+    and 1-day-before re-confirmation).
     Returns True if the incoming message was handled as a sales plan response,
     False otherwise so other handlers can process it.
     """
+    from django.db.models import Q
     from chat.notifications import send_whatsapp_text
     from .models import SalesDailyPlan
 
@@ -2272,13 +2348,16 @@ def handle_sales_plan_whatsapp_approval(sender_wa_id, payload_str, text_str=""):
             )
             return True
     else:
-        # Static button text ('Confirm'/'Reject') without UUID — look up latest pending_approval
-        # plan whose linked activity target_number matches sender_wa_id.
+        # Static button text ('Confirm'/'Reject') without UUID — look up latest plan
+        # awaiting either initial confirmation OR 1-day-before re-confirmation.
         pending_plans = (
-            SalesDailyPlan.objects.filter(status='pending_approval')
+            SalesDailyPlan.objects.filter(
+                Q(status='pending_approval')
+                | Q(status='confirmed', contact_1d_reconfirm_status='pending')
+            )
             .select_related('user')
             .prefetch_related('activities')
-            .order_by('-created_at')
+            .order_by('-updated_at', '-created_at')
         )
         for candidate in pending_plans:
             candidate_numbers = [act.target_number for act in candidate.activities.all() if act.target_number]
@@ -2290,7 +2369,13 @@ def handle_sales_plan_whatsapp_approval(sender_wa_id, payload_str, text_str=""):
             # Not a pending sales plan for this sender — let other webhook handlers try
             return False
 
-    if plan.status in ('confirmed', 'rejected', 'cancelled', 'completed'):
+    is_reconfirm = (
+        plan.status == 'confirmed'
+        and getattr(plan, 'contact_1d_reconfirm_status', 'not_sent') == 'pending'
+    )
+    if plan.status in ('rejected', 'cancelled', 'completed') or (
+        plan.status == 'confirmed' and not is_reconfirm
+    ):
         send_whatsapp_text(
             to=sender_wa_id,
             body=f"This scheduled event has already been marked as {plan.get_status_display().lower()}.",

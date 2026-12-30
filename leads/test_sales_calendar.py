@@ -9,11 +9,16 @@ from rest_framework.test import APIClient
 
 from auth_user.models import Organization, User
 from branch.models import Branch
+from inventory.models import Item, ItemAllocation, ItemCategory
 from leads.models import (
     SalesDailyActivity,
     SalesDailyActivityTiming,
     SalesDailyPlan,
     SalesPlanReminder,
+)
+from leads.tasks import (
+    send_frontdesk_inventory_24h_reminders,
+    send_sales_plan_contact_reminders_and_reconfirmations,
 )
 from leads.utils import (
     handle_sales_plan_whatsapp_approval,
@@ -150,6 +155,26 @@ class SalesCalendarAPITests(TestCase):
             accessible_modules=['timetable', 'attendance', 'calendar'],
             is_active=True,
         )
+        self.front_desk = User.objects.create_user(
+            username="cal_front_desk",
+            email="cal_frontdesk@test.com",
+            password="password123",
+            role="front_desk",
+            organization=self.org,
+            branch=self.branch,
+            name="Neha Front Desk",
+            phone="9825000111",
+            is_active=True,
+        )
+        self.item_category = ItemCategory.objects.create(
+            branch=self.branch,
+            name="Stationery",
+        )
+        self.brochure_item = Item.objects.create(
+            name="CS Course Brochures",
+            category=self.item_category,
+            total_stock=500,
+        )
 
         # 1. Single-day Seminar on 2026-12-10 by sales1
         self.seminar_plan = SalesDailyPlan.objects.create(
@@ -187,6 +212,14 @@ class SalesCalendarAPITests(TestCase):
             reminder_time=timezone.make_aware(datetime.datetime(2026, 12, 9, 18, 0)),
             purpose="Confirm auditorium setup",
         )
+        self.seminar_allocation = ItemAllocation.objects.create(
+            item=self.brochure_item,
+            sales_user=self.sales1,
+            quantity=100,
+            status="issued",
+            issued_by=self.sales1,
+        )
+        self.seminar_activity.inventory_allocations.add(self.seminar_allocation)
 
         # 2. Multi-day Exhibition spanning Nov 30 -> Dec 2 by sales2 with per-day timings
         self.exhibition_plan = SalesDailyPlan.objects.create(
@@ -571,3 +604,322 @@ class SalesCalendarAPITests(TestCase):
             kwargs['components'][2]['parameters'][0]['payload'],
             f'sales_plan_reject:{plan.id}',
         )
+
+    def test_front_desk_calendar_sees_only_name_timing_and_inventory_data(self):
+        self.client.force_authenticate(user=self.front_desk)
+
+        # Monthly view
+        resp_month = self.client.get('/api/v1/sales/calendar/?month=2026-12')
+        self.assertEqual(resp_month.status_code, status.HTTP_200_OK)
+        mdata = resp_month.json()
+        self.assertFalse(mdata['can_view_details'])
+        self.assertTrue(mdata['can_view_inventory'])
+        self.assertTrue(mdata['can_update_inventory'])
+
+        dec10_seminar = mdata['days']['2026-12-10']['events'][0]
+        self.assertEqual(dec10_seminar['name'], 'Morning CS Seminar')
+        self.assertEqual(dec10_seminar['start_time'], '10:00:00')
+        self.assertEqual(dec10_seminar['end_time'], '12:00:00')
+        self.assertTrue(dec10_seminar['has_inventory'])
+        self.assertEqual(dec10_seminar['inventory_status'], 'pending')
+        self.assertEqual(len(dec10_seminar['inventory_items']), 1)
+        self.assertEqual(dec10_seminar['inventory_items'][0]['item_name'], 'CS Course Brochures')
+        self.assertEqual(dec10_seminar['inventory_items'][0]['quantity'], 100)
+        # Sensitive fields MUST remain hidden for Front Desk
+        self.assertTrue(SENSITIVE_DETAIL_KEYS.isdisjoint(dec10_seminar.keys()))
+
+        # Date-click view
+        resp_day = self.client.get('/api/v1/sales/calendar/2026-12-10/')
+        self.assertEqual(resp_day.status_code, status.HTTP_200_OK)
+        ddata = resp_day.json()
+        self.assertFalse(ddata['can_view_details'])
+        self.assertTrue(ddata['can_view_inventory'])
+        ev = ddata['events'][0]
+        self.assertTrue(ev['has_inventory'])
+        self.assertEqual(ev['inventory_items'][0]['item_name'], 'CS Course Brochures')
+        self.assertTrue(SENSITIVE_DETAIL_KEYS.isdisjoint(ev.keys()))
+
+        # Regular sales executive should NOT receive inventory_items
+        self.client.force_authenticate(user=self.sales1)
+        resp_sales = self.client.get('/api/v1/sales/calendar/2026-12-10/')
+        self.assertEqual(resp_sales.status_code, status.HTTP_200_OK)
+        self.assertFalse(resp_sales.json()['can_view_inventory'])
+        self.assertNotIn('inventory_items', resp_sales.json()['events'][0])
+
+    @patch('chat.notifications.send_whatsapp_text', return_value=None)
+    @patch('leads.views.send_system_notification', return_value=None)
+    def test_front_desk_can_mark_plan_inventory_ready_and_not_ready(
+        self, mock_sys_notif, mock_wa_text
+    ):
+        # Regular sales user cannot mark inventory status -> 403
+        self.client.force_authenticate(user=self.sales1)
+        r_forbid = self.client.post(
+            f'/api/v1/sales/plans/{self.seminar_plan.id}/inventory-status/',
+            {'inventory_status': 'ready'},
+            format='json',
+        )
+        self.assertEqual(r_forbid.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Front Desk marks plan WITHOUT inventory -> 400
+        self.client.force_authenticate(user=self.front_desk)
+        r_no_inv = self.client.post(
+            f'/api/v1/sales/plans/{self.visit_plan.id}/inventory-status/',
+            {'inventory_status': 'ready'},
+            format='json',
+        )
+        self.assertEqual(r_no_inv.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Front Desk marks seminar plan inventory as 'not_ready'
+        r_not_ready = self.client.post(
+            f'/api/v1/sales/plans/{self.seminar_plan.id}/inventory-status/',
+            {'inventory_status': 'not_ready', 'notes': 'Brochures still at printer'},
+            format='json',
+        )
+        self.assertEqual(r_not_ready.status_code, status.HTTP_200_OK)
+        self.seminar_plan.refresh_from_db()
+        self.assertEqual(self.seminar_plan.inventory_status, 'not_ready')
+        self.assertEqual(self.seminar_plan.inventory_notes, 'Brochures still at printer')
+        self.assertEqual(self.seminar_plan.inventory_updated_by_id, self.front_desk.id)
+        self.assertIsNotNone(self.seminar_plan.inventory_updated_at)
+        self.assertEqual(mock_sys_notif.call_count, 1)
+
+        # Front Desk marks seminar plan inventory as 'ready'
+        r_ready = self.client.patch(
+            f'/api/v1/sales/plans/{self.seminar_plan.id}/inventory-status/',
+            {'inventory_status': 'ready', 'notes': 'Packed at reception'},
+            format='json',
+        )
+        self.assertEqual(r_ready.status_code, status.HTTP_200_OK)
+        self.seminar_plan.refresh_from_db()
+        self.assertEqual(self.seminar_plan.inventory_status, 'ready')
+        self.assertEqual(r_ready.json()['inventory_status_display'], 'Ready')
+        self.assertEqual(mock_sys_notif.call_count, 2)
+
+    @patch('leads.tasks.send_whatsapp_with_fallback', return_value=None)
+    @patch('leads.tasks.send_system_notification', return_value=None)
+    def test_24h_frontdesk_reminder_only_for_pending_plans_with_inventory(
+        self, mock_sys_notif, mock_wa
+    ):
+        now = timezone.now()
+        old_time = now - datetime.timedelta(hours=25)
+        recent_time = now - datetime.timedelta(hours=5)
+
+        # 1. seminar_plan HAS inventory + pending + backdated 25h -> SHOULD remind
+        SalesDailyPlan.objects.filter(pk=self.seminar_plan.pk).update(
+            created_at=old_time, inventory_status='pending', inventory_24h_reminder_sent=False
+        )
+
+        # 2. visit_plan has NO inventory + pending + backdated 25h -> should NOT remind
+        SalesDailyPlan.objects.filter(pk=self.visit_plan.pk).update(
+            created_at=old_time, inventory_status='pending', inventory_24h_reminder_sent=False
+        )
+
+        # 3. Another plan WITH inventory + already marked 'ready' + backdated 25h -> should NOT remind
+        ready_plan = SalesDailyPlan.objects.create(
+            user=self.sales1,
+            plan_date=datetime.date(2026, 12, 29),
+            type='Seminar',
+            start_time=datetime.time(10, 0),
+            end_time=datetime.time(11, 0),
+            status='scheduled',
+            inventory_status='ready',
+        )
+        ready_act = SalesDailyActivity.objects.create(
+            user=self.sales1, plan=ready_plan, activity_date=ready_plan.plan_date, name='Ready Seminar'
+        )
+        ready_alloc = ItemAllocation.objects.create(
+            item=self.brochure_item, sales_user=self.sales1, quantity=20, status='issued', issued_by=self.sales1
+        )
+        ready_act.inventory_allocations.add(ready_alloc)
+        SalesDailyPlan.objects.filter(pk=ready_plan.pk).update(created_at=old_time)
+
+        # 4. Another plan WITH inventory + pending + created only 5h ago -> should NOT remind yet
+        recent_plan = SalesDailyPlan.objects.create(
+            user=self.sales1,
+            plan_date=datetime.date(2026, 12, 30),
+            type='Seminar',
+            start_time=datetime.time(10, 0),
+            end_time=datetime.time(11, 0),
+            status='scheduled',
+            inventory_status='pending',
+        )
+        recent_act = SalesDailyActivity.objects.create(
+            user=self.sales1, plan=recent_plan, activity_date=recent_plan.plan_date, name='Recent Seminar'
+        )
+        recent_alloc = ItemAllocation.objects.create(
+            item=self.brochure_item, sales_user=self.sales1, quantity=10, status='issued', issued_by=self.sales1
+        )
+        recent_act.inventory_allocations.add(recent_alloc)
+        SalesDailyPlan.objects.filter(pk=recent_plan.pk).update(created_at=recent_time)
+
+        res1 = send_frontdesk_inventory_24h_reminders()
+        self.assertEqual(res1['reminded_plans'], 1)
+        self.assertEqual(res1['notifications_sent'], 1)
+        self.seminar_plan.refresh_from_db()
+        self.assertTrue(self.seminar_plan.inventory_24h_reminder_sent)
+        self.assertIsNotNone(self.seminar_plan.inventory_24h_reminder_sent_at)
+        mock_sys_notif.assert_called_once()
+        mock_wa.assert_called_once()
+
+        # Second run should NOT re-notify
+        res2 = send_frontdesk_inventory_24h_reminders()
+        self.assertEqual(res2['reminded_plans'], 0)
+        self.assertEqual(mock_sys_notif.call_count, 1)
+
+    @patch('leads.utils.send_sales_plan_contact_approval_whatsapp', return_value=True)
+    @patch('chat.notifications.send_system_notification', return_value=None)
+    @patch('chat.notifications.send_whatsapp_text', return_value=None)
+    def test_approved_plan_gets_1d_reconfirmation_confirm_keeps_approved_and_reject_rejects(
+        self, mock_wa_text, mock_sys_notif, mock_send_template
+    ):
+        now = timezone.localtime(timezone.now())
+        old_created = now - datetime.timedelta(hours=30)
+
+        # Plan 1: Initially approved, 60h away -> should NOT get 3d/2d reminders
+        future_60h = now + datetime.timedelta(hours=60)
+        p_far = SalesDailyPlan.objects.create(
+            user=self.sales1,
+            plan_date=future_60h.date(),
+            start_time=future_60h.time().replace(second=0, microsecond=0),
+            type='Seminar',
+            place='Far School',
+            status='confirmed',
+            contact_approval_status='confirmed',
+        )
+        SalesDailyActivity.objects.create(
+            user=self.sales1, plan=p_far, activity_date=p_far.plan_date,
+            name='Far Seminar', target_name='Mrs. Far', target_number='9825011111',
+        )
+        SalesDailyPlan.objects.filter(pk=p_far.pk).update(created_at=old_created)
+
+        # Plan 2: Initially approved, 18h away -> SHOULD get 1-day-before re-confirmation (will Confirm again)
+        future_18h = now + datetime.timedelta(hours=18)
+        p_reconfirm_yes = SalesDailyPlan.objects.create(
+            user=self.sales1,
+            plan_date=future_18h.date(),
+            start_time=future_18h.time().replace(second=0, microsecond=0),
+            type='Seminar',
+            place='Tomorrow School A',
+            status='confirmed',
+            contact_approval_status='confirmed',
+        )
+        SalesDailyActivity.objects.create(
+            user=self.sales1, plan=p_reconfirm_yes, activity_date=p_reconfirm_yes.plan_date,
+            name='Tomorrow Seminar A', target_name='Principal A', target_number='9825022222',
+        )
+        SalesDailyPlan.objects.filter(pk=p_reconfirm_yes.pk).update(created_at=old_created)
+
+        # Plan 3: Initially approved, 16h away -> SHOULD get 1-day-before re-confirmation (will Reject)
+        future_16h = now + datetime.timedelta(hours=16)
+        p_reconfirm_no = SalesDailyPlan.objects.create(
+            user=self.sales1,
+            plan_date=future_16h.date(),
+            start_time=future_16h.time().replace(second=0, microsecond=0),
+            type='Meeting',
+            place='Tomorrow School B',
+            status='confirmed',
+            contact_approval_status='confirmed',
+        )
+        act_no = SalesDailyActivity.objects.create(
+            user=self.sales1, plan=p_reconfirm_no, activity_date=p_reconfirm_no.plan_date,
+            name='Tomorrow Meeting B', target_name='Principal B', target_number='9825033333',
+        )
+        SalesDailyPlan.objects.filter(pk=p_reconfirm_no.pk).update(created_at=old_created)
+
+        counts = send_sales_plan_contact_reminders_and_reconfirmations()
+        self.assertEqual(counts['reconfirm_1d_sent'], 2)
+        self.assertEqual(counts['reminder_3d_sent'], 0)
+        self.assertEqual(counts['reminder_2d_sent'], 0)
+        self.assertEqual(counts['reminder_1d_sent'], 0)
+
+        p_far.refresh_from_db()
+        p_reconfirm_yes.refresh_from_db()
+        p_reconfirm_no.refresh_from_db()
+        self.assertFalse(p_far.contact_1d_reconfirm_sent)
+        self.assertTrue(p_reconfirm_yes.contact_1d_reconfirm_sent)
+        self.assertEqual(p_reconfirm_yes.contact_1d_reconfirm_status, 'pending')
+        self.assertTrue(p_reconfirm_no.contact_1d_reconfirm_sent)
+        self.assertEqual(p_reconfirm_no.contact_1d_reconfirm_status, 'pending')
+
+        # Target A taps Confirm on 1-day-before re-confirmation -> stays confirmed
+        handled_yes = handle_sales_plan_whatsapp_approval(
+            '919825022222', f'sales_plan_approve:{p_reconfirm_yes.id}', 'Confirm'
+        )
+        self.assertTrue(handled_yes)
+        p_reconfirm_yes.refresh_from_db()
+        self.assertEqual(p_reconfirm_yes.status, 'confirmed')
+        self.assertEqual(p_reconfirm_yes.contact_1d_reconfirm_status, 'confirmed')
+        self.assertIsNotNone(p_reconfirm_yes.contact_1d_responded_at)
+
+        # Target B taps Reject (static reply) on 1-day-before re-confirmation -> becomes rejected & activity cancelled
+        handled_no = handle_sales_plan_whatsapp_approval('919825033333', 'Reject', 'Reject')
+        self.assertTrue(handled_no)
+        p_reconfirm_no.refresh_from_db()
+        act_no.refresh_from_db()
+        self.assertEqual(p_reconfirm_no.status, 'rejected')
+        self.assertEqual(p_reconfirm_no.contact_approval_status, 'rejected')
+        self.assertEqual(p_reconfirm_no.contact_1d_reconfirm_status, 'rejected')
+        self.assertEqual(act_no.status, 'cancelled')
+
+    @patch('leads.utils.send_sales_plan_contact_approval_whatsapp', return_value=True)
+    def test_no_action_gets_3d_2d_1d_reminders_and_rejected_gets_zero_reminders(
+        self, mock_send_template
+    ):
+        now = timezone.localtime(timezone.now())
+        old_created = now - datetime.timedelta(hours=30)
+        recent_created = now - datetime.timedelta(hours=5)
+
+        def _make_plan(hours_ahead, plan_status, created_at, phone):
+            dt = now + datetime.timedelta(hours=hours_ahead)
+            p = SalesDailyPlan.objects.create(
+                user=self.sales1,
+                plan_date=dt.date(),
+                start_time=dt.time().replace(second=0, microsecond=0),
+                type='Seminar',
+                place='School',
+                status=plan_status,
+                contact_approval_status='pending' if plan_status == 'pending_approval' else plan_status,
+            )
+            SalesDailyActivity.objects.create(
+                user=self.sales1, plan=p, activity_date=p.plan_date,
+                name='Seminar', target_name='Contact', target_number=phone,
+            )
+            SalesDailyPlan.objects.filter(pk=p.pk).update(created_at=created_at)
+            return p
+
+        # 3 pending plans (created >24h ago) at 60h (3d), 36h (2d), 12h (1d) before event
+        p3d = _make_plan(60, 'pending_approval', old_created, '9825040001')
+        p2d = _make_plan(36, 'pending_approval', old_created, '9825040002')
+        p1d = _make_plan(12, 'pending_approval', old_created, '9825040003')
+
+        # Pending plan created <24h ago -> must NOT be reminded yet
+        p_recent = _make_plan(36, 'pending_approval', recent_created, '9825040004')
+
+        # Rejected plans at 60h, 36h, 12h -> must get ZERO reminders and ZERO 1d reconfirm
+        p_rej_3d = _make_plan(60, 'rejected', old_created, '9825040005')
+        p_rej_1d = _make_plan(12, 'rejected', old_created, '9825040006')
+
+        counts = send_sales_plan_contact_reminders_and_reconfirmations()
+        self.assertEqual(counts['reminder_3d_sent'], 1)
+        self.assertEqual(counts['reminder_2d_sent'], 1)
+        self.assertEqual(counts['reminder_1d_sent'], 1)
+        self.assertEqual(counts['reconfirm_1d_sent'], 0)
+
+        p3d.refresh_from_db()
+        p2d.refresh_from_db()
+        p1d.refresh_from_db()
+        p_recent.refresh_from_db()
+        p_rej_3d.refresh_from_db()
+        p_rej_1d.refresh_from_db()
+
+        self.assertTrue(p3d.contact_reminder_3d_sent)
+        self.assertTrue(p2d.contact_reminder_2d_sent)
+        self.assertTrue(p1d.contact_reminder_1d_sent)
+        self.assertFalse(p_recent.contact_reminder_2d_sent)
+        self.assertFalse(p_rej_3d.contact_reminder_3d_sent)
+        self.assertFalse(p_rej_1d.contact_reminder_1d_sent)
+        self.assertFalse(p_rej_1d.contact_1d_reconfirm_sent)
+
+        # Second run does not duplicate any of them
+        counts2 = send_sales_plan_contact_reminders_and_reconfirmations()
+        self.assertEqual(sum(counts2.values()), 0)

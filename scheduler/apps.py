@@ -103,10 +103,21 @@ class SchedulerConfig(AppConfig):
         TaskScheduler.register("detect_missing_scans_all_branches", detect_missing_scans_all_branches)
         TaskScheduler.register("auto_mark_student_absentees", auto_mark_student_absentees)
         TaskScheduler.register("notify_pending_employee_violations", notify_pending_employee_violations)
-        from leads.tasks import send_sales_plan_reminders, send_custom_sales_plan_reminders, auto_start_sales_activities
+        from leads.tasks import (
+            send_sales_plan_reminders,
+            send_custom_sales_plan_reminders,
+            auto_start_sales_activities,
+            send_frontdesk_inventory_24h_reminders,
+            send_sales_plan_contact_reminders_and_reconfirmations,
+        )
         TaskScheduler.register("send_sales_plan_reminders", send_sales_plan_reminders)
         TaskScheduler.register("send_custom_sales_plan_reminders", send_custom_sales_plan_reminders)
         TaskScheduler.register("auto_start_sales_activities", auto_start_sales_activities)
+        TaskScheduler.register("send_frontdesk_inventory_24h_reminders", send_frontdesk_inventory_24h_reminders)
+        TaskScheduler.register(
+            "send_sales_plan_contact_reminders_and_reconfirmations",
+            send_sales_plan_contact_reminders_and_reconfirmations,
+        )
         from batches.tasks import auto_activate_scheduled_batches
         TaskScheduler.register("auto_activate_scheduled_batches", auto_activate_scheduled_batches)
         from fees.tasks import (
@@ -271,6 +282,18 @@ class SchedulerConfig(AppConfig):
                 "task_type": "auto_start_sales_activities",
                 "interval_seconds": 60,          # every 1 minute
                 "delay_seconds": 60,             # 1 min after startup
+                "max_retries": 3,
+            },
+            {
+                "task_type": "send_frontdesk_inventory_24h_reminders",
+                "interval_seconds": 900,         # every 15 minutes
+                "delay_seconds": 120,            # 2 min after startup
+                "max_retries": 3,
+            },
+            {
+                "task_type": "send_sales_plan_contact_reminders_and_reconfirmations",
+                "interval_seconds": 900,         # every 15 minutes (3d/2d/1d no-action reminders + 1d reconfirm)
+                "delay_seconds": 150,            # 2.5 min after startup
                 "max_retries": 3,
             },
             {

@@ -332,6 +332,19 @@ SALES_PLAN_CONTACT_APPROVAL_CHOICES = [
     ('rejected', 'Rejected'),
 ]
 
+SALES_PLAN_RECONFIRM_CHOICES = [
+    ('not_sent', 'Not Sent'),
+    ('pending', 'Pending'),
+    ('confirmed', 'Confirmed'),
+    ('rejected', 'Rejected'),
+]
+
+SALES_PLAN_INVENTORY_STATUS_CHOICES = [
+    ('pending', 'Pending'),
+    ('ready', 'Ready'),
+    ('not_ready', 'Not Ready'),
+]
+
 
 class SalesDailyPlan(models.Model):
     """
@@ -382,6 +395,66 @@ class SalesDailyPlan(models.Model):
         blank=True,
         default='',
         help_text="Optional rejection reason or remark from the contact person"
+    )
+    contact_reminder_3d_sent = models.BooleanField(
+        default=False,
+        help_text="True once the 3-days-before no-action WhatsApp reminder was sent to the target person"
+    )
+    contact_reminder_2d_sent = models.BooleanField(
+        default=False,
+        help_text="True once the 2-days-before no-action WhatsApp reminder was sent to the target person"
+    )
+    contact_reminder_1d_sent = models.BooleanField(
+        default=False,
+        help_text="True once the 1-day-before no-action WhatsApp reminder was sent to the target person"
+    )
+    contact_1d_reconfirm_sent = models.BooleanField(
+        default=False,
+        help_text="True once the 1-day-before re-confirmation WhatsApp template was sent after initial approval"
+    )
+    contact_1d_reconfirm_status = models.CharField(
+        max_length=20,
+        choices=SALES_PLAN_RECONFIRM_CHOICES,
+        default='not_sent',
+        help_text="Target person's response to the 1-day-before re-confirmation prompt"
+    )
+    contact_1d_responded_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="Timestamp when the target person responded to the 1-day-before re-confirmation"
+    )
+    inventory_status = models.CharField(
+        max_length=20,
+        choices=SALES_PLAN_INVENTORY_STATUS_CHOICES,
+        default='pending',
+        help_text="Front desk readiness status for inventory allocated to this plan (pending/ready/not_ready)"
+    )
+    inventory_notes = models.TextField(
+        blank=True,
+        default='',
+        help_text="Optional remark from front desk when marking inventory ready or not ready"
+    )
+    inventory_updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='updated_sales_plan_inventories',
+        help_text="Front desk or manager who updated inventory readiness"
+    )
+    inventory_updated_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="Timestamp when inventory readiness was last updated"
+    )
+    inventory_24h_reminder_sent = models.BooleanField(
+        default=False,
+        help_text="True once the 24-hour pending inventory reminder has been sent to front desk"
+    )
+    inventory_24h_reminder_sent_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="Timestamp when the 24-hour pending inventory reminder was sent"
     )
     self_vehicle = models.BooleanField(default=False, help_text="Whether the user is using their own vehicle")
     reminder_two_days_before_sent = models.BooleanField(

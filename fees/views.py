@@ -4346,45 +4346,20 @@ class MyFeesAPIView(APIView):
                 except Exception as sched_err:
                     logger.warning(f"[MyFees] Failed scheduling expiry check for {link_id}: {sched_err}")
 
-            # Send WhatsApp razorpay_link template to student if phone is available
-            recipient_phone = clean_phone or getattr(student, 'phone_student', None) or (getattr(student.admission, 'phone_student', None) if getattr(student, 'admission', None) else None)
-            if recipient_phone and link_url:
+            # Send WhatsApp razorpay_link template to both student and father phones
+            if link_url:
                 try:
-                    from chat.notifications import send_whatsapp_with_fallback
-                    rzp_suffix = str(link_url).strip()
-                    for prefix in ("https://rzp.io/", "http://rzp.io/", "rzp.io/"):
-                        if rzp_suffix.startswith(prefix):
-                            rzp_suffix = rzp_suffix[len(prefix):]
-                            break
-
-                    send_whatsapp_with_fallback(
-                        to=recipient_phone,
-                        template_name="razorpay_link",
-                        language_code="en",
-                        components=[
-                            {
-                                "type": "body",
-                                "parameters": [
-                                    {"type": "text", "text": f"{float(target_amount):,.0f}"},
-                                ]
-                            },
-                            {
-                                "type": "button",
-                                "sub_type": "url",
-                                "index": 0,
-                                "parameters": [
-                                    {"type": "text", "text": rzp_suffix}
-                                ]
-                            }
-                        ],
-                        fallback_body=(
-                            f"INSIGHT INSTITUTE OF PROFESSIONAL STUDIES has requested payment of INR {float(target_amount):,.0f}. "
-                            f"You can pay through clicking below: {link_url}"
-                        ),
+                    from .razorpay_service import send_razorpay_payment_link_whatsapp
+                    send_razorpay_payment_link_whatsapp(
+                        link_url=link_url,
+                        amount=target_amount,
+                        admission=getattr(student, 'admission', None),
+                        student=student,
+                        fallback_phone=clean_phone,
+                        log_context=f"MyFees student {student.id}",
                     )
-                    logger.info(f"[MyFees] WhatsApp payment link sent to {recipient_phone} for student {student.id}")
                 except Exception as wa_err:
-                    logger.error(f"[MyFees] Failed to send WhatsApp razorpay_link to {recipient_phone}: {wa_err}")
+                    logger.error(f"[MyFees] Failed to send WhatsApp razorpay_link for student {student.id}: {wa_err}")
 
             response_data = {
                 'student_id': str(student.id),
@@ -4738,45 +4713,20 @@ class RazorpayGeneratePaymentLinkView(APIView):
         except Exception:
             pass
 
-        # Send WhatsApp razorpay_link template to student if phone is available
-        recipient_phone = getattr(student, 'phone', None) or (getattr(admission, 'phone_student', None) if admission else None)
+        # Send WhatsApp razorpay_link template to both student and father phones
         short_url = rp.get('short_url', '')
-        if recipient_phone and short_url:
+        if short_url:
             try:
-                from chat.notifications import send_whatsapp_with_fallback
-                rzp_suffix = str(short_url).strip()
-                for prefix in ("https://rzp.io/", "http://rzp.io/", "rzp.io/"):
-                    if rzp_suffix.startswith(prefix):
-                        rzp_suffix = rzp_suffix[len(prefix):]
-                        break
-
-                send_whatsapp_with_fallback(
-                    to=recipient_phone,
-                    template_name="razorpay_link",
-                    language_code="en",
-                    components=[
-                        {
-                            "type": "body",
-                            "parameters": [
-                                {"type": "text", "text": f"{float(amount):,.0f}"},
-                            ]
-                        },
-                        {
-                            "type": "button",
-                            "sub_type": "url",
-                            "index": 0,
-                            "parameters": [
-                                {"type": "text", "text": rzp_suffix}
-                            ]
-                        }
-                    ],
-                    fallback_body=(
-                        f"INSIGHT INSTITUTE OF PROFESSIONAL STUDIES has requested payment of INR {float(amount):,.0f}. "
-                        f"You can pay through clicking below: {short_url}"
-                    ),
+                from .razorpay_service import send_razorpay_payment_link_whatsapp
+                send_razorpay_payment_link_whatsapp(
+                    link_url=short_url,
+                    amount=amount,
+                    admission=admission,
+                    student=student,
+                    log_context=f"RazorpayGeneratePaymentLink student {student.id}",
                 )
             except Exception as e:
-                logger.error(f"Failed to send WhatsApp razorpay_link to student: {e}")
+                logger.error(f"Failed to send WhatsApp razorpay_link for student {student.id}: {e}")
 
         return Response({
             'success': True,

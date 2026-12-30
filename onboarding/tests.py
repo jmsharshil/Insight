@@ -706,8 +706,11 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
         self.assertEqual(history[0]['event'], 'payment_link_created')
         self.assertEqual(history[0]['payment_choice'], 'online')
         self.assertEqual(history[0]['razorpay_payment_link'], 'https://razorpay.test/plink_123')
-        mock_whatsapp.assert_called_once()
-        self.assertEqual(mock_whatsapp.call_args.kwargs['template_name'], 'razorpay_link')
+        self.assertEqual(mock_whatsapp.call_count, 2)
+        sent_to = [c.kwargs['to'] for c in mock_whatsapp.call_args_list]
+        self.assertEqual(sent_to, ['919876543210', '919876543211'])
+        for c in mock_whatsapp.call_args_list:
+            self.assertEqual(c.kwargs['template_name'], 'razorpay_link')
 
     def test_online_payment_setup_allows_bank_without_route_linked_account(self):
         from onboarding.views import _setup_payment_bank_and_notify
@@ -2211,7 +2214,9 @@ class AdmissionPaymentChoiceAndHistoryTests(TestCase):
             self.assertEqual(setup_res.status_code, 200)
             mock_create_link.assert_called_once()
             self.assertEqual(mock_create_link.call_args.kwargs['amount'], Decimal('15000'))
-            mock_wa.assert_called_once()
+            self.assertEqual(mock_wa.call_count, 2)
+            sent_to = [c.kwargs['to'] for c in mock_wa.call_args_list]
+            self.assertEqual(sent_to, ['919876543295', '919876543211'])
 
     def test_cancelled_full_payment_link_keeps_original_amount_in_history_after_token_switch(self):
         admission = _make_admission(
@@ -2573,5 +2578,106 @@ class InquiryToEnrollmentBranchPropagationTest(TestCase):
         parent_user = User.objects.get(email='mahesh_parent@example.com', role='parents')
         self.assertEqual(parent_user.branch_id, branch_b.id)
         self.assertEqual(parent_user.organization_id, self.org.id)
+
+
+class AdmissionRazorpayLinkFatherWhatsappTests(TestCase):
+    def setUp(self):
+        self.bank = BankAccount.objects.create(
+            name='Father Link Bank',
+            bank_name='HDFC Bank',
+            account_number='555544443333',
+            ifsc_code='HDFC0005555',
+            is_active=True,
+        )
+        self.fee_structure = FeeStructure.objects.create(
+            name='CSEET Father WA Fee',
+            total_amount=Decimal('25000.00'),
+            token_amount=Decimal('5000.00'),
+            is_active=True,
+        )
+
+    def test_admission_razorpay_link_sends_to_both_student_and_father_deduplicated(self):
+        from onboarding.views import _setup_payment_bank_and_notify
+
+        admission = _make_admission(
+            email='both_wa@example.com',
+            phone_student='9876543210',
+            phone_father='9876543219',
+            fee_structure=self.fee_structure,
+            payment_type='token',
+            payment_choice='online',
+            status='form_pending',
+        )
+
+        with (
+            patch('fees.utils.select_bank_accounts_for_payment', return_value=[self.bank]),
+            patch(
+                'fees.razorpay_service.create_payment_link',
+                return_value={'success': True, 'data': {'short_url': 'https://rzp.io/i/both123', 'id': 'plink_both123'}},
+            ),
+            patch('chat.notifications.send_whatsapp_with_fallback') as mock_wa,
+        ):
+            _setup_payment_bank_and_notify(admission)
+
+        self.assertEqual(mock_wa.call_count, 2)
+        self.assertEqual(
+            [call.kwargs['to'] for call in mock_wa.call_args_list],
+            ['919876543210', '919876543219'],
+        )
+        for call in mock_wa.call_args_list:
+            self.assertEqual(call.kwargs['template_name'], 'razorpay_link')
+
+    def test_admission_razorpay_link_deduplicates_when_student_and_father_same_phone(self):
+        from onboarding.views import _setup_payment_bank_and_notify
+
+        admission = _make_admission(
+            email='same_wa@example.com',
+            phone_student='+91 9876543210',
+            phone_father='9876543210',
+            fee_structure=self.fee_structure,
+            payment_type='token',
+            payment_choice='online',
+            status='form_pending',
+        )
+
+        with (
+            patch('fees.utils.select_bank_accounts_for_payment', return_value=[self.bank]),
+            patch(
+                'fees.razorpay_service.create_payment_link',
+                return_value={'success': True, 'data': {'short_url': 'https://rzp.io/i/same123', 'id': 'plink_same123'}},
+            ),
+            patch('chat.notifications.send_whatsapp_with_fallback') as mock_wa,
+        ):
+            _setup_payment_bank_and_notify(admission)
+
+        self.assertEqual(mock_wa.call_count, 1)
+        self.assertEqual(mock_wa.call_args.kwargs['to'], '919876543210')
+
+    def test_admission_razorpay_link_still_sends_to_father_if_student_phone_missing(self):
+        from onboarding.views import _setup_payment_bank_and_notify
+
+        admission = _make_admission(
+            email='father_only_wa@example.com',
+            phone_student='',
+            phone_father='9876543219',
+            fee_structure=self.fee_structure,
+            payment_type='token',
+            payment_choice='online',
+            status='form_pending',
+        )
+
+        with (
+            patch('fees.utils.select_bank_accounts_for_payment', return_value=[self.bank]),
+            patch(
+                'fees.razorpay_service.create_payment_link',
+                return_value={'success': True, 'data': {'short_url': 'https://rzp.io/i/fatheronly', 'id': 'plink_fonly'}},
+            ),
+            patch('chat.notifications.send_whatsapp_with_fallback') as mock_wa,
+        ):
+            _setup_payment_bank_and_notify(admission)
+
+        self.assertEqual(mock_wa.call_count, 1)
+        self.assertEqual(mock_wa.call_args.kwargs['to'], '919876543219')
+        self.assertEqual(mock_wa.call_args.kwargs['template_name'], 'razorpay_link')
 
 
