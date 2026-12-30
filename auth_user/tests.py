@@ -808,6 +808,71 @@ class AuthUserAPITestCase(TestCase):
         self.assertEqual(u2.weekly_schedule['saturday']['saturday_rule'], 'even')
         self.assertEqual(u2.weekly_schedule['saturday']['working_hours'], 8.0)
 
+    def test_add_faculty_user_preserves_bank_ifsc_pan_and_expertise(self):
+        from unittest.mock import patch
+        from faculty.models import FacultyProfile
+
+        org = Organization.objects.create(name='Faculty Bank Org')
+        branch = Branch.objects.create(
+            organization=org,
+            name='Bank Test Branch',
+            address='123 Bank St',
+            city='Mumbai',
+            state='Maharashtra',
+            pincode='400001',
+            phone='9999999991',
+            email='bankbranch@example.com',
+        )
+        super_admin = User.objects.create_user(
+            username='bank_superadmin',
+            email='bank_superadmin@test.org',
+            password='Secret123!',
+            role='super_admin',
+            organization=org,
+            phone='9999999992',
+            name='Bank Super Admin',
+            is_active=True,
+        )
+        self.client.force_authenticate(user=super_admin)
+
+        payload = {
+            'email': 'faculty_bank@test.org',
+            'phone': '9888877777',
+            'name': 'Faculty Bank User',
+            'role': 'faculty',
+            'branch': str(branch.id),
+            'qualification': 'M.Com',
+            'specialization': 'Taxation',
+            'subject_expertise': 'Corporate Law',
+            'bank_account': '123456789012',
+            'ifsc_code': 'HDFC0001234',
+            'pan_number': 'ABCDE1234F',
+        }
+        with patch('auth_user.views.send_password_set_email'):
+            res = self.client.post(reverse('add-user'), payload, format='json')
+        self.assertEqual(res.status_code, 201, res.data)
+
+        user_id = res.data['user_id']
+        user = User.objects.get(id=user_id)
+        fp = FacultyProfile.objects.get(user=user)
+
+        self.assertEqual(user.bank_account, '123456789012')
+        self.assertEqual(user.ifsc_code, 'HDFC0001234')
+        self.assertEqual(user.pan_number, 'ABCDE1234F')
+        self.assertEqual(user.subject_expertise, 'Corporate Law')
+
+        self.assertEqual(fp.bank_account, '123456789012')
+        self.assertEqual(fp.ifsc_code, 'HDFC0001234')
+        self.assertEqual(fp.pan_number, 'ABCDE1234F')
+        self.assertEqual(fp.subject_expertise, 'Corporate Law')
+
+        get_res = self.client.get(reverse('update-user', kwargs={'user_id': user.id}))
+        self.assertEqual(get_res.status_code, 200)
+        self.assertEqual(get_res.data['bank_account'], '123456789012')
+        self.assertEqual(get_res.data['ifsc_code'], 'HDFC0001234')
+        self.assertEqual(get_res.data['pan_number'], 'ABCDE1234F')
+
+
 
 
 
