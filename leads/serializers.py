@@ -588,6 +588,7 @@ class SalesDailyPlanSerializer(serializers.ModelSerializer):
     for the same user on the same date.
     """
     user_name = serializers.CharField(source='user.name', read_only=True)
+    inventory_updated_by_name = serializers.CharField(source='inventory_updated_by.name', read_only=True, default='')
     activities = SalesDailyActivitySerializer(many=True, read_only=True)
     date = serializers.DateField(source='plan_date', required=False)
     photos = serializers.SerializerMethodField()
@@ -603,6 +604,11 @@ class SalesDailyPlanSerializer(serializers.ModelSerializer):
             'id', 'user', 'user_name', 'plan_date', 'date', 'type',
             'start_time', 'end_time', 'place', 'description', 'status', 'self_vehicle',
             'contact_approval_status', 'contact_responded_at', 'contact_rejection_reason',
+            'contact_reminder_3d_sent', 'contact_reminder_2d_sent', 'contact_reminder_1d_sent',
+            'contact_1d_reconfirm_sent', 'contact_1d_reconfirm_status', 'contact_1d_responded_at',
+            'inventory_status', 'inventory_notes', 'inventory_updated_by',
+            'inventory_updated_by_name', 'inventory_updated_at',
+            'inventory_24h_reminder_sent', 'inventory_24h_reminder_sent_at',
             'photos', 'attendance', 'is_checked_in', 'check_in_method', 'check_in_required',
             'reminder_two_days_before_sent',
             'reminder_one_day_before_sent', 'reminder_day_of_event_sent',
@@ -611,6 +617,11 @@ class SalesDailyPlanSerializer(serializers.ModelSerializer):
         read_only_fields = [
             'id', 'user', 'user_name', 'contact_approval_status', 'contact_responded_at',
             'contact_rejection_reason',
+            'contact_reminder_3d_sent', 'contact_reminder_2d_sent', 'contact_reminder_1d_sent',
+            'contact_1d_reconfirm_sent', 'contact_1d_reconfirm_status', 'contact_1d_responded_at',
+            'inventory_status', 'inventory_notes', 'inventory_updated_by',
+            'inventory_updated_by_name', 'inventory_updated_at',
+            'inventory_24h_reminder_sent', 'inventory_24h_reminder_sent_at',
             'photos', 'attendance', 'is_checked_in', 'check_in_method', 'check_in_required', 'activities',
             'reminder_two_days_before_sent',
             'reminder_one_day_before_sent', 'reminder_day_of_event_sent',

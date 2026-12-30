@@ -1626,6 +1626,121 @@ def handle_sales_attendance_whatsapp_approval(sender_wa_id, payload_str, text_st
     return False
 
 
+def parse_feedback_flow_response(response_data: dict) -> dict:
+    """
+    Parse WhatsApp Flow feedback payload into normalized `LeadFeedback` fields.
+
+    Supports both:
+      - Direct Flow JSON field names (`student_name`, `knowledge`, `overall`, `remarks`, ...)
+      - Meta WhatsApp Manager visual Form Builder auto-generated keys & indexed values
+        (e.g. `screen_0_Name_of_Student_0`, `screen_1_Course_knowledge_0: "1_4_-_Very_Good"`,
+        `screen_0_Feedback_given_by_2: "0_Student"`, `screen_0_Course_Enquired_For_4: "0_CSEET"`).
+    """
+    import re
+
+    if not isinstance(response_data, dict):
+        return {}
+
+    lower_map = {str(k).lower(): v for k, v in response_data.items()}
+
+    def _get_field(exact_keys, contains_patterns=(), exclude_patterns=()):
+        for key in exact_keys:
+            k_low = key.lower()
+            if k_low in lower_map and lower_map[k_low] is not None:
+                return lower_map[k_low]
+        for k_low, val in lower_map.items():
+            if val is None:
+                continue
+            if any(ex in k_low for ex in exclude_patterns):
+                continue
+            if any(pat in k_low for pat in contains_patterns):
+                return val
+        return None
+
+    def _strip_index_prefix(raw_val) -> str:
+        s = str(raw_val or '').strip()
+        return re.sub(r'^\d+_', '', s).strip()
+
+    def _parse_rating(raw_val):
+        if raw_val is None or str(raw_val).strip() == '':
+            return None
+        s = str(raw_val).strip()
+        # Meta visual builder format: "<option_index>_<rating>_-_Label" (e.g. "1_4_-_Very_Good", "3_2_-_Average")
+        indexed_match = re.match(r'^\d+_([1-5])(?:_|-|\s|$)', s)
+        if indexed_match:
+            return int(indexed_match.group(1))
+        match = re.search(r'[1-5]', s)
+        return int(match.group(0)) if match else None
+
+    student_name = str(
+        _get_field(('student_name',), ('name_of_student', 'student_name')) or ''
+    ).strip()[:150]
+
+    mobile = str(
+        _get_field(('mobile', 'phone'), ('mobile_number', 'mobile', 'phone')) or ''
+    ).strip()[:32]
+
+    raw_feedback_by = _strip_index_prefix(
+        _get_field(('feedback_by',), ('feedback_given_by', 'feedback_by'))
+    ).lower()
+    feedback_by = ''
+    for choice in ('student', 'parent', 'both'):
+        if choice in raw_feedback_by:
+            feedback_by = choice
+            break
+
+    counsellor_name = str(
+        _get_field(('counsellor', 'counsellor_name'), ('counsellor', 'counselor')) or ''
+    ).strip()[:150]
+
+    raw_course = _strip_index_prefix(
+        _get_field(('course',), ('course_enquired', 'course'), exclude_patterns=('knowledge',))
+    ).lower().replace('_', ' ')
+    course = ''
+    if 'cseet' in raw_course:
+        course = 'cseet'
+    elif 'executive' in raw_course:
+        course = 'executive'
+    elif 'professional' in raw_course:
+        course = 'professional'
+    elif 'other' in raw_course:
+        course = 'other'
+
+    knowledge_rating = _parse_rating(_get_field(('knowledge',), ('knowledge',)))
+    clarity_rating = _parse_rating(_get_field(('clarity',), ('clarity',)))
+    fees_rating = _parse_rating(_get_field(('fees',), ('fees',)))
+    communication_rating = _parse_rating(_get_field(('communication',), ('communication',)))
+    doubts_rating = _parse_rating(_get_field(('doubts',), ('doubt',)))
+
+    raw_overall = _get_field(('overall', 'rating'), ('overall', 'experience', 'choose_one'))
+    rating = _parse_rating(raw_overall)
+
+    raw_recommend = _strip_index_prefix(
+        _get_field(('recommend',), ('recommend', 'choose_one'))
+    ).lower()
+    recommend = raw_recommend if raw_recommend in ('yes', 'no') else ''
+
+    suggestion = str(
+        _get_field(('remarks', 'suggestion'), ('remark', 'suggestion')) or ''
+    ).strip()
+
+    return {
+        'student_name': student_name,
+        'mobile': mobile,
+        'feedback_by': feedback_by,
+        'counsellor_name': counsellor_name,
+        'course': course,
+        'knowledge_rating': knowledge_rating,
+        'clarity_rating': clarity_rating,
+        'fees_rating': fees_rating,
+        'communication_rating': communication_rating,
+        'doubts_rating': doubts_rating,
+        'recommend': recommend,
+        'rating': rating,
+        'suggestion': suggestion,
+    }
+
+
 def handle_inquiry_feedback_flow_response(
     *,
     sender_wa_id: str,
@@ -1654,22 +1769,17 @@ def handle_inquiry_feedback_flow_response(
         return None
 
     flow_token = str(response_data.get('flow_token') or '').strip()
-    feedback_keys = (
-        'overall', 'rating', 'recommend', 'suggestion', 'remarks',
-        'knowledge', 'clarity', 'fees', 'communication', 'doubts',
-        'feedback_by', 'counsellor',
+    feedback_keywords = (
+        'overall', 'rating', 'recommend', 'suggestion', 'remark',
+        'knowledge', 'clarity', 'fees', 'communication', 'doubt',
+        'feedback_by', 'feedback_given_by', 'counsellor', 'counselor',
     )
+    lower_keys = [str(k).lower() for k in response_data.keys()]
     is_feedback_flow = flow_token.startswith('lead_feedback_') or any(
-        key in response_data for key in feedback_keys
+        kw in key for key in lower_keys for kw in feedback_keywords
     )
     if not is_feedback_flow:
         return None
-
-    def _parse_rating(raw_val):
-        if raw_val is None or str(raw_val).strip() == '':
-            return None
-        match = re.search(r'[1-5]', str(raw_val))
-        return int(match.group(0)) if match else None
 
     def _find_lead_by_phone(phone_val):
         if not phone_val:
@@ -1695,6 +1805,8 @@ def handle_inquiry_feedback_flow_response(
             or Lead.objects.filter(phone_q).order_by('-created_at').first()
         )
 
+    parsed = parse_feedback_flow_response(response_data)
+
     # 1. Resolve Lead via flow_token ("lead_feedback_<id>")
     lead = None
     token_match = re.match(r'^lead_feedback_(\d+)$', flow_token)
@@ -1702,60 +1814,15 @@ def handle_inquiry_feedback_flow_response(
         lead = Lead.objects.filter(id=int(token_match.group(1))).first()
 
     # 2. Fallback: match most recent Lead by sender WhatsApp phone or submitted mobile
-    submitted_mobile = str(response_data.get('mobile') or '').strip()
     if lead is None:
-        lead = _find_lead_by_phone(sender_wa_id) or _find_lead_by_phone(submitted_mobile)
-
-    # 3. Parse structured fields cleanly (supports both counselling_feedback & legacy flow)
-    student_name = str(response_data.get('student_name') or '').strip()[:150]
-    counsellor_name = str(response_data.get('counsellor') or '').strip()[:150]
-
-    raw_feedback_by = str(response_data.get('feedback_by') or '').strip().lower()
-    feedback_by = raw_feedback_by if raw_feedback_by in ('student', 'parent', 'both') else ''
-
-    raw_course = str(response_data.get('course') or '').strip().lower()
-    course = raw_course if raw_course in ('cseet', 'executive', 'professional', 'other') else ''
-
-    knowledge_rating = _parse_rating(response_data.get('knowledge'))
-    clarity_rating = _parse_rating(response_data.get('clarity'))
-    fees_rating = _parse_rating(response_data.get('fees'))
-    communication_rating = _parse_rating(response_data.get('communication'))
-    doubts_rating = _parse_rating(response_data.get('doubts'))
-
-    raw_overall = (
-        response_data.get('overall')
-        if response_data.get('overall') is not None
-        else response_data.get('rating')
-    )
-    rating = _parse_rating(raw_overall)
-
-    raw_recommend = str(response_data.get('recommend') or '').strip().lower()
-    recommend = raw_recommend if raw_recommend in ('yes', 'no') else ''
-
-    suggestion = str(
-        response_data.get('remarks')
-        if response_data.get('remarks') is not None
-        else (response_data.get('suggestion') or '')
-    ).strip()
+        lead = _find_lead_by_phone(sender_wa_id) or _find_lead_by_phone(parsed['mobile'])
 
     defaults = {
         'lead': lead,
         'sender_wa_id': str(sender_wa_id or '').strip(),
         'sender_name': str(sender_name or '').strip(),
         'flow_token': flow_token,
-        'student_name': student_name,
-        'mobile': submitted_mobile[:32],
-        'feedback_by': feedback_by,
-        'counsellor_name': counsellor_name,
-        'course': course,
-        'knowledge_rating': knowledge_rating,
-        'clarity_rating': clarity_rating,
-        'fees_rating': fees_rating,
-        'communication_rating': communication_rating,
-        'doubts_rating': doubts_rating,
-        'recommend': recommend,
-        'rating': rating,
-        'suggestion': suggestion,
+        **parsed,
         'raw_response': response_data,
     }
 
@@ -2060,13 +2127,25 @@ def parse_sales_plan_approval_payload(payload_str, text_str=""):
 def apply_sales_plan_contact_decision(plan, action: str, reason: str = "", sender_wa_id: str = ""):
     """
     Applies a contact person's 'confirm' or 'reject' decision to a SalesDailyPlan,
-    updates linked activities, sends WhatsApp confirmation back to the contact person,
+    handling BOTH:
+      1. Initial / reminder response (`plan.status == 'pending_approval'`), and
+      2. 1-day-before re-confirmation (`plan.status == 'confirmed'` and
+         `plan.contact_1d_reconfirm_status == 'pending'`).
+
+    Updates linked activities, sends WhatsApp confirmation back to the contact person,
     and notifies the salesperson (in-app + WhatsApp).
     """
     from django.utils import timezone
     from chat.notifications import send_system_notification, send_whatsapp_text
 
-    if plan.status in ('confirmed', 'rejected', 'cancelled', 'completed'):
+    is_reconfirm = (
+        plan.status == 'confirmed'
+        and getattr(plan, 'contact_1d_reconfirm_status', 'not_sent') == 'pending'
+    )
+
+    if plan.status in ('rejected', 'cancelled', 'completed') or (
+        plan.status == 'confirmed' and not is_reconfirm
+    ):
         return False, f"This schedule is already {plan.get_status_display().lower()}."
 
     now = timezone.now()
@@ -2077,38 +2156,112 @@ def apply_sales_plan_contact_decision(plan, action: str, reason: str = "", sende
     contact_name = (activity.target_name if activity and activity.target_name else '') or 'Contact Person'
 
     if action == 'confirm':
+        update_fields = ['status', 'contact_approval_status', 'updated_at']
         plan.status = 'confirmed'
         plan.contact_approval_status = 'confirmed'
-        plan.contact_responded_at = now
-        plan.save(update_fields=['status', 'contact_approval_status', 'contact_responded_at', 'updated_at'])
 
-        contact_reply = (
-            f"Thank you, {contact_name}! Your *{event_label}* on *{date_str}* "
-            f"({time_str}) at {place_str} has been *Confirmed*."
-        )
-        notif_title = f"Plan Confirmed: {event_label}"
-        notif_body = (
-            f"{contact_name} has CONFIRMED the {event_label} scheduled for "
-            f"{date_str} ({time_str}) at {place_str}."
-        )
-        sales_wa_body = (
-            f"Hello {salesperson_name},\n\n"
-            f"Good news! *{contact_name}* has *CONFIRMED* your scheduled *{event_label}*:\n"
-            f"Date: {date_str}\n"
-            f"Timing: {time_str}\n"
-            f"Venue: {place_str}"
-        )
-        result_msg = "Plan confirmed successfully."
+        if is_reconfirm:
+            plan.contact_1d_reconfirm_status = 'confirmed'
+            plan.contact_1d_responded_at = now
+            update_fields.extend(['contact_1d_reconfirm_status', 'contact_1d_responded_at'])
+
+            contact_reply = (
+                f"Thank you for re-confirming, {contact_name}! Your *{event_label}* on *{date_str}* "
+                f"({time_str}) at {place_str} remains *Confirmed*."
+            )
+            notif_title = f"Plan Re-Confirmed (1 Day Before): {event_label}"
+            notif_body = (
+                f"{contact_name} has RE-CONFIRMED the {event_label} scheduled for "
+                f"{date_str} ({time_str}) at {place_str}."
+            )
+            sales_wa_body = (
+                f"Hello {salesperson_name},\n\n"
+                f"Good news! *{contact_name}* has *RE-CONFIRMED* tomorrow's *{event_label}*:\n"
+                f"Date: {date_str}\n"
+                f"Timing: {time_str}\n"
+                f"Venue: {place_str}"
+            )
+            event_meta_type = 'sales_plan_reconfirmed'
+            result_msg = "Plan re-confirmed successfully."
+        else:
+            plan.contact_responded_at = now
+            update_fields.append('contact_responded_at')
+            # If they confirmed on the 1-day-before reminder itself, no duplicate 1-day re-confirmation needed
+            if getattr(plan, 'contact_reminder_1d_sent', False):
+                plan.contact_1d_reconfirm_sent = True
+                plan.contact_1d_reconfirm_status = 'confirmed'
+                plan.contact_1d_responded_at = now
+                update_fields.extend([
+                    'contact_1d_reconfirm_sent', 'contact_1d_reconfirm_status', 'contact_1d_responded_at'
+                ])
+
+            contact_reply = (
+                f"Thank you, {contact_name}! Your *{event_label}* on *{date_str}* "
+                f"({time_str}) at {place_str} has been *Confirmed*."
+            )
+            notif_title = f"Plan Confirmed: {event_label}"
+            notif_body = (
+                f"{contact_name} has CONFIRMED the {event_label} scheduled for "
+                f"{date_str} ({time_str}) at {place_str}."
+            )
+            sales_wa_body = (
+                f"Hello {salesperson_name},\n\n"
+                f"Good news! *{contact_name}* has *CONFIRMED* your scheduled *{event_label}*:\n"
+                f"Date: {date_str}\n"
+                f"Timing: {time_str}\n"
+                f"Venue: {place_str}"
+            )
+            event_meta_type = 'sales_plan_confirmed'
+            result_msg = "Plan confirmed successfully."
+
+        plan.save(update_fields=update_fields)
     else:
+        update_fields = [
+            'status', 'contact_approval_status',
+            'contact_rejection_reason', 'updated_at',
+        ]
         plan.status = 'rejected'
         plan.contact_approval_status = 'rejected'
-        plan.contact_responded_at = now
         if reason:
             plan.contact_rejection_reason = reason
-        plan.save(update_fields=[
-            'status', 'contact_approval_status', 'contact_responded_at',
-            'contact_rejection_reason', 'updated_at',
-        ])
+
+        if is_reconfirm:
+            plan.contact_1d_reconfirm_status = 'rejected'
+            plan.contact_1d_responded_at = now
+            update_fields.extend(['contact_1d_reconfirm_status', 'contact_1d_responded_at'])
+            notif_title = f"Plan Rejected (1 Day Before): {event_label}"
+            notif_body = (
+                f"{contact_name} has REJECTED the 1-day-before re-confirmation for "
+                f"{event_label} on {date_str} ({time_str}) at {place_str}."
+            )
+            sales_wa_body = (
+                f"Hello {salesperson_name},\n\n"
+                f"*{contact_name}* has *REJECTED* the 1-day-before confirmation for *{event_label}*:\n"
+                f"Date: {date_str}\n"
+                f"Timing: {time_str}\n"
+                f"Venue: {place_str}\n\n"
+                f"Please follow up immediately to reschedule."
+            )
+            event_meta_type = 'sales_plan_1d_rejected'
+        else:
+            plan.contact_responded_at = now
+            update_fields.append('contact_responded_at')
+            notif_title = f"Plan Rejected: {event_label}"
+            notif_body = (
+                f"{contact_name} has REJECTED the {event_label} scheduled for "
+                f"{date_str} ({time_str}) at {place_str}."
+            )
+            sales_wa_body = (
+                f"Hello {salesperson_name},\n\n"
+                f"*{contact_name}* has *REJECTED* your scheduled *{event_label}*:\n"
+                f"Date: {date_str}\n"
+                f"Timing: {time_str}\n"
+                f"Venue: {place_str}\n\n"
+                f"Please follow up to reschedule."
+            )
+            event_meta_type = 'sales_plan_rejected'
+
+        plan.save(update_fields=update_fields)
         # Mark linked activities cancelled so they do not auto-start or show as active
         plan.activities.exclude(status='cancelled').update(status='cancelled')
 
@@ -2116,19 +2269,6 @@ def apply_sales_plan_contact_decision(plan, action: str, reason: str = "", sende
             f"Thank you for letting us know, {contact_name}. The *{event_label}* on "
             f"*{date_str}* ({time_str}) has been marked as *Rejected*. "
             f"Our team ({salesperson_name}) will reach out to reschedule if needed."
-        )
-        notif_title = f"Plan Rejected: {event_label}"
-        notif_body = (
-            f"{contact_name} has REJECTED the {event_label} scheduled for "
-            f"{date_str} ({time_str}) at {place_str}."
-        )
-        sales_wa_body = (
-            f"Hello {salesperson_name},\n\n"
-            f"*{contact_name}* has *REJECTED* your scheduled *{event_label}*:\n"
-            f"Date: {date_str}\n"
-            f"Timing: {time_str}\n"
-            f"Venue: {place_str}\n\n"
-            f"Please follow up to reschedule."
         )
         result_msg = "Plan rejected."
 
@@ -2147,9 +2287,10 @@ def apply_sales_plan_contact_decision(plan, action: str, reason: str = "", sende
                 body=notif_body,
                 metadata={
                     'module': 'sales',
-                    'type': f'sales_plan_{plan.status}',
+                    'type': event_meta_type,
                     'plan_id': str(plan.id),
                     'status': plan.status,
+                    'is_1d_reconfirm': is_reconfirm,
                     'contact_name': contact_name,
                     'plan_date': str(plan.plan_date),
                     'skip_whatsapp': True,
@@ -2171,10 +2312,12 @@ def apply_sales_plan_contact_decision(plan, action: str, reason: str = "", sende
 def handle_sales_plan_whatsapp_approval(sender_wa_id, payload_str, text_str=""):
     """
     WhatsApp webhook handler for contact person Confirm / Reject replies
-    on scheduled SalesDailyPlan events (seminars, meetings, school visits, etc.).
+    on scheduled SalesDailyPlan events (initial approval, 3d/2d/1d reminders,
+    and 1-day-before re-confirmation).
     Returns True if the incoming message was handled as a sales plan response,
     False otherwise so other handlers can process it.
     """
+    from django.db.models import Q
     from chat.notifications import send_whatsapp_text
     from .models import SalesDailyPlan
 
@@ -2205,13 +2348,16 @@ def handle_sales_plan_whatsapp_approval(sender_wa_id, payload_str, text_str=""):
             )
             return True
     else:
-        # Static button text ('Confirm'/'Reject') without UUID — look up latest pending_approval
-        # plan whose linked activity target_number matches sender_wa_id.
+        # Static button text ('Confirm'/'Reject') without UUID — look up latest plan
+        # awaiting either initial confirmation OR 1-day-before re-confirmation.
         pending_plans = (
-            SalesDailyPlan.objects.filter(status='pending_approval')
+            SalesDailyPlan.objects.filter(
+                Q(status='pending_approval')
+                | Q(status='confirmed', contact_1d_reconfirm_status='pending')
+            )
             .select_related('user')
             .prefetch_related('activities')
-            .order_by('-created_at')
+            .order_by('-updated_at', '-created_at')
         )
         for candidate in pending_plans:
             candidate_numbers = [act.target_number for act in candidate.activities.all() if act.target_number]
@@ -2223,7 +2369,13 @@ def handle_sales_plan_whatsapp_approval(sender_wa_id, payload_str, text_str=""):
             # Not a pending sales plan for this sender — let other webhook handlers try
             return False
 
-    if plan.status in ('confirmed', 'rejected', 'cancelled', 'completed'):
+    is_reconfirm = (
+        plan.status == 'confirmed'
+        and getattr(plan, 'contact_1d_reconfirm_status', 'not_sent') == 'pending'
+    )
+    if plan.status in ('rejected', 'cancelled', 'completed') or (
+        plan.status == 'confirmed' and not is_reconfirm
+    ):
         send_whatsapp_text(
             to=sender_wa_id,
             body=f"This scheduled event has already been marked as {plan.get_status_display().lower()}.",

@@ -13,6 +13,7 @@ from .views import (
     SalesAttendanceApprovalRejectView,
     SalesEventsCalendarView,
     SalesEventsByDateView,
+    SalesPlanInventoryStatusView,
 )
 
 urlpatterns = [
@@ -27,6 +28,7 @@ urlpatterns = [
     path("sales/plans/", SalesDailyPlanView.as_view(), name="sales-daily-plans"),
     path("sales/plans/send-reminders/", TriggerSalesRemindersView.as_view(), name="sales-plans-send-reminders"),
     path("sales/plans/<uuid:pk>/", SalesDailyPlanDetailView.as_view(), name="sales-daily-plans-detail"),
+    path("sales/plans/<uuid:pk>/inventory-status/", SalesPlanInventoryStatusView.as_view(), name="sales-plan-inventory-status"),
     path("sales/activities/", SalesDailyActivityView.as_view(), name="sales-daily-activities"),
     path("sales/activities/<uuid:activity_id>/complete/", SalesDailyActivityCompleteView.as_view(), name="sales-activity-complete"),
     path("sales/photos/", SalesActivityPhotoView.as_view(), name="sales-general-photos"),

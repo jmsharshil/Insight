@@ -4652,6 +4652,132 @@ class PaymentRejectedNotificationTests(TestCase):
                 self.assertIsNone(email_ctx['admission_form_link'])
 
 
+class RazorpayPaymentLinkFatherWhatsappTests(TestCase):
+    """Verify Razorpay payment link WhatsApp alerts go to BOTH student and father numbers."""
+
+    def setUp(self):
+        self.student_user = User.objects.create_user(
+            username='stu_father_wa',
+            email='stu_father_wa@test.com',
+            password='pass',
+            role='student',
+            phone='9876500100',
+        )
+        self.admin_user = User.objects.create_user(
+            username='admin_father_wa',
+            email='admin_father_wa@test.com',
+            password='pass',
+            role='super_admin',
+        )
+        self.admission = Admission.objects.create(
+            first_name='Aarav',
+            surname='Patel',
+            email='stu_father_wa@test.com',
+            phone_student='9876500100',
+            phone_father='9876500200',
+            course='cs_executive',
+            group_module='all',
+            batch_attempt='june',
+            status='enrolled',
+        )
+        self.student = Student.objects.create(
+            admission=self.admission,
+            user=self.student_user,
+            first_name='Aarav',
+            surname='Patel',
+            father_name='Ramesh Patel',
+            mother_name='Meena Patel',
+            dob=date(2004, 1, 1),
+            category='gen',
+            email='stu_father_wa@test.com',
+            phone_student='9876500100',
+            phone_father='9876500200',
+            street='MG Road',
+            city='Ahmedabad',
+            state='Gujarat',
+            pincode='380001',
+            course='cs_executive',
+            group_module='all',
+            batch_attempt='june',
+            qualification='12th',
+            location='Ahmedabad',
+        )
+        self.course = Course.objects.create(name='CS Father WA')
+        self.fs = FeeStructure.objects.create(
+            name='FS Father WA',
+            course=self.course,
+            total_amount=Decimal('50000.00'),
+            token_amount=Decimal('10000.00'),
+        )
+        self.student_fee = StudentFee.objects.create(
+            student=self.student,
+            fee_structure=self.fs,
+            total_amount=Decimal('50000.00'),
+            amount_paid=Decimal('10000.00'),
+            status='partial',
+        )
+        self.stu_client = APIClient()
+        self.stu_client.force_authenticate(user=self.student_user)
+        self.admin_client = APIClient()
+        self.admin_client.force_authenticate(user=self.admin_user)
+
+    @patch('chat.notifications.send_whatsapp_with_fallback')
+    @patch('fees.razorpay_service.create_payment_link')
+    def test_portal_remaining_fee_razorpay_link_sends_to_student_and_father(
+        self, mock_create_link, mock_wa
+    ):
+        mock_create_link.return_value = {
+            'success': True,
+            'data': {
+                'id': 'plink_rem_both',
+                'short_url': 'https://rzp.io/i/remboth',
+                'status': 'created',
+            },
+        }
+        res = self.stu_client.post(
+            '/api/v1/fees/my-fees/',
+            {'payment_type': 'full_payment', 'payment_choice': 'online'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, 200, res.json())
+        self.assertEqual(mock_wa.call_count, 2)
+        self.assertEqual(
+            [c.kwargs['to'] for c in mock_wa.call_args_list],
+            ['919876500100', '919876500200'],
+        )
+        for c in mock_wa.call_args_list:
+            self.assertEqual(c.kwargs['template_name'], 'razorpay_link')
+            self.assertIn('40,000', c.kwargs['fallback_body'])
+            self.assertIn('https://rzp.io/i/remboth', c.kwargs['fallback_body'])
+
+    @patch('chat.notifications.send_whatsapp_with_fallback')
+    @patch('fees.views.create_payment_link')
+    def test_generate_payment_link_endpoint_sends_to_student_and_father(
+        self, mock_create_link, mock_wa
+    ):
+        mock_create_link.return_value = {
+            'success': True,
+            'data': {
+                'id': 'plink_gen_both',
+                'short_url': 'https://rzp.io/i/genboth',
+                'status': 'created',
+            },
+        }
+        res = self.admin_client.post(
+            '/api/v1/razorpay/generate-link/',
+            {'student_fee_id': str(self.student_fee.id), 'payment_type': 'token_full'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, 201, res.json())
+        self.assertEqual(mock_wa.call_count, 2)
+        self.assertEqual(
+            [c.kwargs['to'] for c in mock_wa.call_args_list],
+            ['919876500100', '919876500200'],
+        )
+        for c in mock_wa.call_args_list:
+            self.assertEqual(c.kwargs['template_name'], 'razorpay_link')
+
+
 
 
 

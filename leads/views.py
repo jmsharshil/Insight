@@ -371,6 +371,17 @@ def handle_inventory_allocations(activity, inventory_items_data):
                 reference=f"Allocated to {activity.user.name} for activity",
                 created_by=activity.user
             )
+            if activity.plan_id and (
+                activity.plan.inventory_status != 'pending'
+                or activity.plan.inventory_24h_reminder_sent
+            ):
+                activity.plan.inventory_status = 'pending'
+                activity.plan.inventory_24h_reminder_sent = False
+                activity.plan.inventory_24h_reminder_sent_at = None
+                activity.plan.save(update_fields=[
+                    'inventory_status', 'inventory_24h_reminder_sent',
+                    'inventory_24h_reminder_sent_at', 'updated_at',
+                ])
         except Item.DoesNotExist:
             pass
         except Exception as e:
@@ -530,6 +541,12 @@ class SalesDailyPlanView(APIView):
                 plan.contact_approval_status = 'pending'
                 plan.contact_responded_at = None
                 plan.contact_rejection_reason = ''
+                plan.contact_reminder_3d_sent = False
+                plan.contact_reminder_2d_sent = False
+                plan.contact_reminder_1d_sent = False
+                plan.contact_1d_reconfirm_sent = False
+                plan.contact_1d_reconfirm_status = 'not_sent'
+                plan.contact_1d_responded_at = None
                 should_send_contact_whatsapp = True
             plan.save()
             created = False
@@ -806,9 +823,18 @@ class SalesDailyPlanDetailView(APIView):
             updated_plan.contact_approval_status = 'pending'
             updated_plan.contact_responded_at = None
             updated_plan.contact_rejection_reason = ''
+            updated_plan.contact_reminder_3d_sent = False
+            updated_plan.contact_reminder_2d_sent = False
+            updated_plan.contact_reminder_1d_sent = False
+            updated_plan.contact_1d_reconfirm_sent = False
+            updated_plan.contact_1d_reconfirm_status = 'not_sent'
+            updated_plan.contact_1d_responded_at = None
             updated_plan.save(update_fields=[
                 'status', 'contact_approval_status', 'contact_responded_at',
-                'contact_rejection_reason', 'updated_at',
+                'contact_rejection_reason',
+                'contact_reminder_3d_sent', 'contact_reminder_2d_sent', 'contact_reminder_1d_sent',
+                'contact_1d_reconfirm_sent', 'contact_1d_reconfirm_status', 'contact_1d_responded_at',
+                'updated_at',
             ])
             should_send_contact_whatsapp = True
         
@@ -3418,6 +3444,11 @@ SALES_CALENDAR_DETAIL_ROLES = {
     'branch_manager',
 }
 
+SALES_CALENDAR_INVENTORY_ROLES = SALES_CALENDAR_DETAIL_ROLES | {
+    'front_desk',
+    'receptionist',
+}
+
 SALES_CALENDAR_VIEWER_ROLES = (
     SALES_ROLES
     | ODOMETER_APPROVER_ROLES
@@ -3545,6 +3576,77 @@ def _build_event_title(event_type, name, place, include_place=True):
     return primary
 
 
+def _serialize_plan_inventory_data(plan):
+    """Build inventory items and front-desk readiness info for a SalesDailyPlan."""
+    items = []
+    seen_alloc_ids = set()
+    for act in plan.activities.all():
+        for alloc in act.inventory_allocations.all():
+            if alloc.id in seen_alloc_ids:
+                continue
+            seen_alloc_ids.add(alloc.id)
+            items.append({
+                'allocation_id': str(alloc.id),
+                'item_id': str(alloc.item_id),
+                'item_name': alloc.item.name if getattr(alloc, 'item', None) else '',
+                'item_category': (
+                    alloc.item.category.name
+                    if getattr(alloc, 'item', None) and getattr(alloc.item, 'category', None)
+                    else ''
+                ),
+                'quantity': alloc.quantity,
+                'allocation_status': alloc.status,
+                'notes': alloc.notes or '',
+            })
+
+    updated_by = getattr(plan, 'inventory_updated_by', None)
+    return {
+        'has_inventory': bool(items),
+        'inventory_status': plan.inventory_status,
+        'inventory_status_display': plan.get_inventory_status_display(),
+        'inventory_notes': plan.inventory_notes or '',
+        'inventory_updated_by': str(plan.inventory_updated_by_id) if plan.inventory_updated_by_id else None,
+        'inventory_updated_by_name': (
+            (getattr(updated_by, 'name', '') or getattr(updated_by, 'email', ''))
+            if updated_by
+            else ''
+        ),
+        'inventory_updated_at': plan.inventory_updated_at.isoformat() if plan.inventory_updated_at else None,
+        'inventory_24h_reminder_sent': bool(plan.inventory_24h_reminder_sent),
+        'inventory_items': items,
+    }
+
+
+def _serialize_activity_inventory_data(activity):
+    """Build inventory items for a standalone SalesDailyActivity (plan=None)."""
+    items = []
+    for alloc in activity.inventory_allocations.all():
+        items.append({
+            'allocation_id': str(alloc.id),
+            'item_id': str(alloc.item_id),
+            'item_name': alloc.item.name if getattr(alloc, 'item', None) else '',
+            'item_category': (
+                alloc.item.category.name
+                if getattr(alloc, 'item', None) and getattr(alloc.item, 'category', None)
+                else ''
+            ),
+            'quantity': alloc.quantity,
+            'allocation_status': alloc.status,
+            'notes': alloc.notes or '',
+        })
+    return {
+        'has_inventory': bool(items),
+        'inventory_status': None,
+        'inventory_status_display': None,
+        'inventory_notes': '',
+        'inventory_updated_by': None,
+        'inventory_updated_by_name': '',
+        'inventory_updated_at': None,
+        'inventory_24h_reminder_sent': False,
+        'inventory_items': items,
+    }
+
+
 def _build_restricted_calendar_event(
     *,
     event_id,
@@ -3562,12 +3664,16 @@ def _build_restricted_calendar_event(
     user_name,
     created_at,
     selected_date=None,
+    inventory_data=None,
+    can_view_inventory=False,
+    can_update_inventory=False,
 ):
     """
-    Restricted event representation for sales roles who can view the full team
-    calendar (including events created by other salespersons) but cannot open
-    full event details — exposes only event name/type, timing, dates, status,
-    and creator name.
+    Restricted event representation for calendar viewers without full detail access:
+      - Regular sales roles: event name/type, timing, dates, status, creator name.
+      - Front Desk (`can_view_inventory=True`): same non-sensitive schedule fields
+        PLUS inventory items & readiness status (`inventory_status`, `inventory_items`,
+        `can_update_inventory`), keeping all private/contact/seminar details hidden.
     """
     payload = {
         'id': str(event_id),
@@ -3585,8 +3691,12 @@ def _build_restricted_calendar_event(
         'user': str(user_id),
         'user_name': user_name,
         'can_view_details': False,
+        'can_view_inventory': can_view_inventory,
+        'can_update_inventory': can_update_inventory,
         'created_at': created_at.isoformat() if created_at else None,
     }
+    if can_view_inventory and inventory_data is not None:
+        payload.update(inventory_data)
     if selected_date is not None:
         payload['selected_date'] = selected_date
         payload['day_start_time'] = _format_time_value(occ_start)
@@ -3621,31 +3731,38 @@ def _user_has_calendar_module(user):
 
 def _get_scoped_sales_calendar_querysets(request, window_start, window_end):
     """
-    Returns (plans_qs, standalone_activities_qs, can_view_details, error_response).
+    Returns (plans_qs, standalone_activities_qs, can_view_details, can_view_inventory, error_response).
 
     Visibility rules:
       - Access requires the `'calendar'` module (default for sales roles +
-        `super_admin`, `cmo`, `branch_manager`, or explicitly ticked in
-        `accessible_modules` during Add User / Update User).
+        `super_admin`, `cmo`, `branch_manager`, `front_desk`, or explicitly
+        ticked in `accessible_modules` during Add User / Update User).
       - All authorized calendar users see the FULL organization calendar,
         including events created by other salespersons.
-      - Only `super_admin`, `cmo`, and `branch_manager` (plus superusers) have
-        `can_view_details = True` to view full event details; all other roles
-        only receive event name + timing (restricted summary).
+      - `super_admin`, `cmo`, and `branch_manager` (plus superusers) have
+        `can_view_details = True` AND `can_view_inventory = True`.
+      - `front_desk` / `receptionist` have `can_view_details = False` and
+        `can_view_inventory = True` (see event name + timing + inventory items
+        & readiness status, and can mark inventory ready/not_ready).
+      - All other roles have `can_view_details = False` and
+        `can_view_inventory = False` (only event name + timing).
     """
     user = request.user
     roles = _get_user_all_roles(user)
     is_superuser = bool(getattr(user, 'is_superuser', False))
 
     if not _user_has_calendar_module(user):
-        return None, None, False, Response(
+        return None, None, False, False, Response(
             {'detail': 'Access denied. You do not have access to the calendar module.'},
             status=status.HTTP_403_FORBIDDEN,
         )
 
     can_view_details = is_superuser or bool(roles & SALES_CALENDAR_DETAIL_ROLES)
+    can_view_inventory = can_view_details or bool(roles & SALES_CALENDAR_INVENTORY_ROLES)
 
-    plans_qs = SalesDailyPlan.objects.select_related('user', 'user__branch').prefetch_related(
+    plans_qs = SalesDailyPlan.objects.select_related(
+        'user', 'user__branch', 'inventory_updated_by'
+    ).prefetch_related(
         'activities',
         'activities__timings',
     )
@@ -3657,17 +3774,19 @@ def _get_scoped_sales_calendar_querysets(request, window_start, window_end):
         'timings',
     )
 
+    if can_view_inventory:
+        plans_qs = plans_qs.prefetch_related('activities__inventory_allocations__item__category')
+        activities_qs = activities_qs.prefetch_related('inventory_allocations__item__category')
+
     if can_view_details:
         plans_qs = plans_qs.prefetch_related(
             'activities__photos',
             'activities__odometer_reading',
-            'activities__inventory_allocations',
             'activities__attendance_approvals',
             'custom_reminders',
         )
         activities_qs = activities_qs.select_related('odometer_reading').prefetch_related(
             'photos',
-            'inventory_allocations',
             'attendance_approvals',
         )
 
@@ -3758,7 +3877,7 @@ def _get_scoped_sales_calendar_querysets(request, window_start, window_end):
         | Q(to_date__range=(window_start, window_end), from_date__isnull=True)
     ).distinct()
 
-    return plans_qs, activities_qs, can_view_details, None
+    return plans_qs, activities_qs, can_view_details, can_view_inventory, None
 
 
 def _event_sort_key(item):
@@ -3815,7 +3934,7 @@ class SalesEventsCalendarView(APIView):
         month_start = date_cls(year, month, 1)
         month_end = date_cls(year, month, last_day)
 
-        plans_qs, activities_qs, can_view_details, err = _get_scoped_sales_calendar_querysets(
+        plans_qs, activities_qs, can_view_details, can_view_inventory, err = _get_scoped_sales_calendar_querysets(
             request, month_start, month_end
         )
         if err is not None:
@@ -3836,6 +3955,7 @@ class SalesEventsCalendarView(APIView):
                 plan.place,
                 include_place=can_view_details,
             )
+            plan_inventory = _serialize_plan_inventory_data(plan) if can_view_inventory else None
 
             for occ_date, (occ_start, occ_end) in occurrences.items():
                 if not (month_start <= occ_date <= month_end):
@@ -3860,11 +3980,14 @@ class SalesEventsCalendarView(APIView):
                             user_id=plan.user_id,
                             user_name=user_name,
                             created_at=plan.created_at,
+                            inventory_data=plan_inventory,
+                            can_view_inventory=can_view_inventory,
+                            can_update_inventory=can_view_inventory,
                         )
                     )
                     continue
 
-                days_map.setdefault(date_key, []).append({
+                entry = {
                     'id': str(plan.id),
                     'source': 'plan',
                     'plan_id': str(plan.id),
@@ -3898,14 +4021,20 @@ class SalesEventsCalendarView(APIView):
                     'contact_approval_status': plan.contact_approval_status,
                     'contact_responded_at': plan.contact_responded_at.isoformat() if plan.contact_responded_at else None,
                     'can_view_details': True,
+                    'can_view_inventory': True,
+                    'can_update_inventory': True,
                     'created_at': plan.created_at.isoformat() if plan.created_at else None,
-                })
+                }
+                if plan_inventory:
+                    entry.update(plan_inventory)
+                days_map.setdefault(date_key, []).append(entry)
 
         for activity in activities_qs:
             occurrences, min_date, max_date = _get_standalone_activity_occurrences(activity)
             is_multi_day = bool(min_date and max_date and max_date > min_date)
             user_name = getattr(activity.user, 'name', '') or getattr(activity.user, 'email', '')
             event_title = _build_event_title('', activity.name, '', include_place=False)
+            act_inventory = _serialize_activity_inventory_data(activity) if can_view_inventory else None
 
             for occ_date, (occ_start, occ_end) in occurrences.items():
                 if not (month_start <= occ_date <= month_end):
@@ -3930,11 +4059,14 @@ class SalesEventsCalendarView(APIView):
                             user_id=activity.user_id,
                             user_name=user_name,
                             created_at=activity.created_at,
+                            inventory_data=act_inventory,
+                            can_view_inventory=can_view_inventory,
+                            can_update_inventory=False,
                         )
                     )
                     continue
 
-                days_map.setdefault(date_key, []).append({
+                entry = {
                     'id': str(activity.id),
                     'source': 'activity',
                     'plan_id': None,
@@ -3965,8 +4097,13 @@ class SalesEventsCalendarView(APIView):
                     'seminar_reference_by': activity.seminar_reference_by or '',
                     'target_name': activity.target_name or '',
                     'can_view_details': True,
+                    'can_view_inventory': True,
+                    'can_update_inventory': False,
                     'created_at': activity.created_at.isoformat() if activity.created_at else None,
-                })
+                }
+                if act_inventory:
+                    entry.update(act_inventory)
+                days_map.setdefault(date_key, []).append(entry)
 
         sorted_dates = sorted(days_map.keys())
         calendar_list = []
@@ -3989,6 +4126,8 @@ class SalesEventsCalendarView(APIView):
             'start_date': month_start.isoformat(),
             'end_date': month_end.isoformat(),
             'can_view_details': can_view_details,
+            'can_view_inventory': can_view_inventory,
+            'can_update_inventory': can_view_inventory,
             'total_events': len(unique_event_keys),
             'total_event_days': len(sorted_dates),
             'dates_with_events': sorted_dates,
@@ -4025,7 +4164,7 @@ class SalesEventsByDateView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-        plans_qs, activities_qs, can_view_details, err = _get_scoped_sales_calendar_querysets(
+        plans_qs, activities_qs, can_view_details, can_view_inventory, err = _get_scoped_sales_calendar_querysets(
             request, target_date, target_date
         )
         if err is not None:
@@ -4042,6 +4181,7 @@ class SalesEventsByDateView(APIView):
             primary_activity = next(iter(plan.activities.all()), None)
             is_multi_day = bool(min_date and max_date and max_date > min_date)
             user_name = getattr(plan.user, 'name', '') or getattr(plan.user, 'email', '')
+            plan_inventory = _serialize_plan_inventory_data(plan) if can_view_inventory else None
 
             if not can_view_details:
                 detailed_events.append(
@@ -4061,6 +4201,9 @@ class SalesEventsByDateView(APIView):
                         user_name=user_name,
                         created_at=plan.created_at,
                         selected_date=target_date.isoformat(),
+                        inventory_data=plan_inventory,
+                        can_view_inventory=can_view_inventory,
+                        can_update_inventory=can_view_inventory,
                     )
                 )
                 continue
@@ -4084,7 +4227,11 @@ class SalesEventsByDateView(APIView):
                 'user_phone': getattr(plan.user, 'phone', '') or '',
                 'seminar_details': _extract_seminar_details(primary_activity),
                 'can_view_details': True,
+                'can_view_inventory': True,
+                'can_update_inventory': True,
             })
+            if plan_inventory:
+                serialized.update(plan_inventory)
             detailed_events.append(serialized)
 
         for activity in activities_qs:
@@ -4095,6 +4242,7 @@ class SalesEventsByDateView(APIView):
             occ_start, occ_end = occurrences[target_date]
             is_multi_day = bool(min_date and max_date and max_date > min_date)
             user_name = getattr(activity.user, 'name', '') or getattr(activity.user, 'email', '')
+            act_inventory = _serialize_activity_inventory_data(activity) if can_view_inventory else None
 
             if not can_view_details:
                 detailed_events.append(
@@ -4114,12 +4262,15 @@ class SalesEventsByDateView(APIView):
                         user_name=user_name,
                         created_at=activity.created_at,
                         selected_date=target_date.isoformat(),
+                        inventory_data=act_inventory,
+                        can_view_inventory=can_view_inventory,
+                        can_update_inventory=False,
                     )
                 )
                 continue
 
             act_data = SalesDailyActivitySerializer(activity, context={'request': request}).data
-            detailed_events.append({
+            act_entry = {
                 'id': str(activity.id),
                 'source': 'activity',
                 'plan_id': None,
@@ -4153,9 +4304,14 @@ class SalesEventsByDateView(APIView):
                 'check_in_method': act_data.get('check_in_method'),
                 'check_in_required': act_data.get('check_in_required', True),
                 'can_view_details': True,
+                'can_view_inventory': True,
+                'can_update_inventory': False,
                 'created_at': act_data.get('created_at'),
                 'updated_at': act_data.get('updated_at'),
-            })
+            }
+            if act_inventory:
+                act_entry.update(act_inventory)
+            detailed_events.append(act_entry)
 
         detailed_events.sort(key=_event_sort_key)
 
@@ -4163,6 +4319,148 @@ class SalesEventsByDateView(APIView):
             'date': target_date.isoformat(),
             'day_of_week': target_date.strftime('%A'),
             'can_view_details': can_view_details,
+            'can_view_inventory': can_view_inventory,
+            'can_update_inventory': can_view_inventory,
             'total_events': len(detailed_events),
             'events': detailed_events,
         })
+
+
+class SalesPlanInventoryStatusView(APIView):
+    """
+    POST / PATCH /api/v1/sales/plans/<uuid:pk>/inventory-status/
+
+    Allows Front Desk (and Super Admin / CMO / Branch Manager) to mark the
+    inventory requested for a scheduled SalesDailyPlan as 'ready' or 'not_ready'.
+
+    Request Body:
+      - inventory_status (or status): 'ready' | 'not_ready'  (required)
+      - notes (or inventory_notes): optional remarks
+    """
+    permission_classes = [IsAuthenticated]
+    parser_classes = [JSONParser, FormParser, MultiPartParser]
+
+    def _handle_update(self, request, pk):
+        user = request.user
+        roles = _get_user_all_roles(user)
+        is_superuser = bool(getattr(user, 'is_superuser', False))
+
+        if not (is_superuser or bool(roles & SALES_CALENDAR_INVENTORY_ROLES)):
+            return Response(
+                {'detail': 'Permission denied. Only Front Desk or managers can update inventory readiness.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        try:
+            plan = SalesDailyPlan.objects.select_related(
+                'user', 'user__branch', 'inventory_updated_by'
+            ).prefetch_related(
+                'activities', 'activities__inventory_allocations__item__category'
+            ).get(pk=pk)
+        except SalesDailyPlan.DoesNotExist:
+            return Response({'detail': 'Sales plan not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        # Organization scope check
+        user_org = getattr(user, 'organization_id', None)
+        plan_org = getattr(plan.user, 'organization_id', None)
+        if user_org and plan_org and user_org != plan_org and not is_superuser:
+            return Response({'detail': 'Sales plan not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        if plan.status in ('cancelled', 'rejected'):
+            return Response(
+                {'detail': f'Cannot update inventory readiness for a {plan.status} plan.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        inv_data = _serialize_plan_inventory_data(plan)
+        if not inv_data['has_inventory']:
+            return Response(
+                {'detail': 'This plan does not have any inventory items attached.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        raw_status = (
+            request.data.get('inventory_status')
+            or request.data.get('status')
+            or ''
+        ).strip().lower()
+        if raw_status not in ('ready', 'not_ready'):
+            return Response(
+                {'detail': "Invalid inventory_status. Must be 'ready' or 'not_ready'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        notes = request.data.get('notes')
+        if notes is None:
+            notes = request.data.get('inventory_notes', '')
+        notes = str(notes or '').strip()
+
+        plan.inventory_status = raw_status
+        plan.inventory_notes = notes
+        plan.inventory_updated_by = user
+        plan.inventory_updated_at = timezone.now()
+        plan.save(update_fields=[
+            'inventory_status', 'inventory_notes',
+            'inventory_updated_by', 'inventory_updated_at', 'updated_at',
+        ])
+
+        # Notify the salesperson who created the plan (in-app + WhatsApp)
+        event_label = plan.type or 'Sales Event'
+        date_str = plan.plan_date.strftime('%d %b %Y') if plan.plan_date else ''
+        actor_name = getattr(user, 'name', None) or getattr(user, 'email', None) or 'Front Desk'
+        status_label = 'Ready' if raw_status == 'ready' else 'Not Ready'
+        items_summary = ', '.join(
+            f"{i['item_name']} (x{i['quantity']})" for i in inv_data['inventory_items']
+        )
+        notes_line = f"\nNote: {notes}" if notes else ""
+
+        if plan.user_id and plan.user_id != user.id:
+            try:
+                send_system_notification(
+                    user_id=str(plan.user_id),
+                    title=f"Event Inventory {status_label}: {event_label}",
+                    body=(
+                        f"{actor_name} marked inventory for {event_label} on {date_str} "
+                        f"as {status_label}. Items: {items_summary}.{notes_line}"
+                    ),
+                    metadata={
+                        'module': 'sales',
+                        'type': f'sales_plan_inventory_{raw_status}',
+                        'plan_id': str(plan.id),
+                        'inventory_status': raw_status,
+                        'plan_date': str(plan.plan_date),
+                        'skip_whatsapp': True,
+                    },
+                    notification_type='inventory',
+                )
+            except Exception as exc:
+                logger.error("Failed sending inventory readiness in-app notification for plan %s: %s", plan.id, exc)
+
+            if getattr(plan.user, 'phone', None):
+                try:
+                    from chat.notifications import send_whatsapp_text
+                    wa_body = (
+                        f"Hello {getattr(plan.user, 'name', '') or 'Team'},\n\n"
+                        f"Inventory update for your scheduled *{event_label}* ({date_str}):\n"
+                        f"Status: *{status_label}* (updated by {actor_name})\n"
+                        f"Items: {items_summary}{notes_line}"
+                    )
+                    send_whatsapp_text(to=plan.user.phone, body=wa_body, user_id=str(plan.user_id))
+                except Exception as exc:
+                    logger.error("Failed sending inventory readiness WhatsApp for plan %s: %s", plan.id, exc)
+
+        updated_inv = _serialize_plan_inventory_data(plan)
+        return Response({
+            'success': True,
+            'message': f'Inventory status marked as {status_label.lower()}.',
+            'plan_id': str(plan.id),
+            'plan_date': plan.plan_date.isoformat() if plan.plan_date else None,
+            'type': plan.type or '',
+            **updated_inv,
+        }, status=status.HTTP_200_OK)
+
+    def post(self, request, pk):
+        return self._handle_update(request, pk)
+
+    def patch(self, request, pk):
+        return self._handle_update(request, pk)

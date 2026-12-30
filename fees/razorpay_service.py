@@ -363,6 +363,138 @@ def create_payment_link(
         return {"success": False, "error": str(exc)}
 
 
+def collect_student_and_father_phones(*, admission=None, student=None, fallback_phone=None) -> list:
+    """
+    Collect cleaned, deduplicated WhatsApp phone numbers for both the student
+    and the student's father (student first, then father).
+    """
+    from core.sender import WhatsAppSender
+
+    student_candidates = []
+    father_candidates = []
+
+    if student is not None:
+        if getattr(student, 'phone_student', None):
+            student_candidates.append(student.phone_student)
+        elif getattr(student, 'phone', None):
+            student_candidates.append(student.phone)
+        else:
+            student_user = getattr(student, 'user', None)
+            if student_user and getattr(student_user, 'phone', None):
+                student_candidates.append(student_user.phone)
+
+        if getattr(student, 'phone_father', None):
+            father_candidates.append(student.phone_father)
+
+    if admission is not None:
+        if not student_candidates and getattr(admission, 'phone_student', None):
+            student_candidates.append(admission.phone_student)
+        if not father_candidates and getattr(admission, 'phone_father', None):
+            father_candidates.append(admission.phone_father)
+
+    if not father_candidates and student is not None and getattr(student, 'pk', None):
+        try:
+            from students.models import ParentLink
+            father_link = (
+                ParentLink.objects.select_related('parent')
+                .filter(student=student, relationship='father')
+                .first()
+            )
+            if father_link and getattr(father_link.parent, 'phone', None):
+                father_candidates.append(father_link.parent.phone)
+        except Exception:
+            pass
+
+    if not student_candidates and fallback_phone:
+        student_candidates.append(fallback_phone)
+
+    phones = []
+    seen = set()
+    for raw in student_candidates + father_candidates:
+        cleaned = WhatsAppSender.clean_phone(raw)
+        if cleaned and len(cleaned) >= 10 and cleaned not in seen:
+            seen.add(cleaned)
+            phones.append(cleaned)
+    return phones
+
+
+def send_razorpay_payment_link_whatsapp(
+    *,
+    link_url: str,
+    amount,
+    admission=None,
+    student=None,
+    fallback_phone=None,
+    phones=None,
+    log_context: str = "",
+) -> list:
+    """
+    Send the `razorpay_link` WhatsApp template (with plain-text fallback) to both
+    the student and the student's father (deduplicated).
+    """
+    if not link_url:
+        return []
+
+    target_phones = (
+        list(phones)
+        if phones is not None
+        else collect_student_and_father_phones(
+            admission=admission,
+            student=student,
+            fallback_phone=fallback_phone,
+        )
+    )
+    if not target_phones:
+        return []
+
+    from chat.notifications import send_whatsapp_with_fallback
+
+    rzp_suffix = str(link_url).strip()
+    for prefix in ("https://rzp.io/", "http://rzp.io/", "rzp.io/"):
+        if rzp_suffix.startswith(prefix):
+            rzp_suffix = rzp_suffix[len(prefix):]
+            break
+
+    amount_str = f"{float(amount):,.0f}"
+    components = [
+        {
+            "type": "body",
+            "parameters": [
+                {"type": "text", "text": amount_str},
+            ],
+        },
+        {
+            "type": "button",
+            "sub_type": "url",
+            "index": 0,
+            "parameters": [
+                {"type": "text", "text": rzp_suffix},
+            ],
+        },
+    ]
+    fallback_body = (
+        f"INSIGHT INSTITUTE OF PROFESSIONAL STUDIES has requested payment of INR {amount_str}. "
+        f"You can pay through clicking below: {link_url}"
+    )
+
+    sent_phones = []
+    ctx = f" ({log_context})" if log_context else ""
+    for phone in target_phones:
+        try:
+            send_whatsapp_with_fallback(
+                to=phone,
+                template_name="razorpay_link",
+                language_code="en",
+                components=components,
+                fallback_body=fallback_body,
+            )
+            sent_phones.append(phone)
+            logger.info(f"WhatsApp razorpay_link dispatched to {phone}{ctx}")
+        except Exception as wa_err:
+            logger.error(f"Failed to send WhatsApp razorpay_link to {phone}{ctx}: {wa_err}")
+    return sent_phones
+
+
 def build_upi_link(*, upi_id, amount, payee_name="Insight Institute", note="Fee Payment") -> str:
     """
     Build a UPI deep-link (works on mobile; opens GPay / PhonePe / Paytm).
