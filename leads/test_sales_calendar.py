@@ -22,6 +22,7 @@ from leads.tasks import (
 )
 from leads.utils import (
     handle_sales_plan_whatsapp_approval,
+    send_sales_plan_confirmed_reminder_whatsapp,
     send_sales_plan_contact_approval_whatsapp,
 )
 
@@ -595,7 +596,11 @@ class SalesCalendarAPITests(TestCase):
         kwargs = fake_sender.send_template.call_args.kwargs
         self.assertEqual(kwargs['template_name'], 'sales_plan_confirmation')
         self.assertEqual(kwargs['language_code'], 'en')
-        self.assertEqual(len(kwargs['components'][0]['parameters']), 6)
+        # 10 seminar confirmation form parameters
+        self.assertEqual(len(kwargs['components'][0]['parameters']), 10)
+        self.assertEqual(kwargs['components'][0]['parameters'][0]['text'], 'Test School')
+        self.assertEqual(kwargs['components'][0]['parameters'][4]['text'], 'Principal')
+        self.assertEqual(kwargs['components'][0]['parameters'][5]['text'], '9825012345')
         self.assertEqual(
             kwargs['components'][1]['parameters'][0]['payload'],
             f'sales_plan_approve:{plan.id}',
@@ -604,6 +609,57 @@ class SalesCalendarAPITests(TestCase):
             kwargs['components'][2]['parameters'][0]['payload'],
             f'sales_plan_reject:{plan.id}',
         )
+
+    def test_send_confirmed_reminder_uses_buttonless_template_and_plain_text_fallback(self):
+        plan = SalesDailyPlan.objects.create(
+            user=self.sales1,
+            plan_date=datetime.date(2026, 12, 28),
+            type='Seminar',
+            start_time=datetime.time(10, 0),
+            end_time=datetime.time(12, 0),
+            place='St. Xavier School',
+            status='confirmed',
+            contact_approval_status='confirmed',
+        )
+        SalesDailyActivity.objects.create(
+            user=self.sales1,
+            plan=plan,
+            activity_date=plan.plan_date,
+            name='CS Seminar',
+            target_name='Principal Desai',
+            target_number='9825012345',
+            students_expected=120,
+            standard='12th',
+            board='cbse',
+            medium='english',
+        )
+        # 1. Uses button-less `sales_plan_reminder` template with 10 body params and ZERO button components
+        fake_sender = MagicMock()
+        with patch('core.utils._get_sender', return_value=fake_sender):
+            ok = send_sales_plan_confirmed_reminder_whatsapp(plan, days_before=7)
+        self.assertTrue(ok)
+        fake_sender.send_template.assert_called_once()
+        kwargs = fake_sender.send_template.call_args.kwargs
+        self.assertEqual(kwargs['template_name'], 'sales_plan_reminder')
+        self.assertEqual(kwargs['language_code'], 'en')
+        self.assertEqual(len(kwargs['components']), 1)  # body only, NO buttons!
+        self.assertEqual(len(kwargs['components'][0]['parameters']), 10)
+        self.assertEqual(kwargs['components'][0]['parameters'][6]['text'], '120')
+        self.assertEqual(kwargs['components'][0]['parameters'][7]['text'], 'English')
+        self.assertEqual(kwargs['components'][0]['parameters'][8]['text'], '12th')
+        self.assertEqual(kwargs['components'][0]['parameters'][9]['text'], 'CBSE')
+        fake_sender.send_interactive_buttons.assert_not_called()
+
+        # 2. If reminder template fails, falls back to plain text (NO buttons)
+        fake_sender2 = MagicMock()
+        fake_sender2.send_template.side_effect = RuntimeError("Reminder template not approved yet")
+        with patch('core.utils._get_sender', return_value=fake_sender2), patch(
+            'chat.notifications.send_whatsapp_text', return_value=None
+        ) as mock_plain:
+            ok2 = send_sales_plan_confirmed_reminder_whatsapp(plan, days_before=3)
+        self.assertTrue(ok2)
+        fake_sender2.send_interactive_buttons.assert_not_called()
+        mock_plain.assert_called_once()
 
     def test_front_desk_calendar_sees_only_name_timing_and_inventory_data(self):
         self.client.force_authenticate(user=self.front_desk)
@@ -766,33 +822,51 @@ class SalesCalendarAPITests(TestCase):
         self.assertEqual(res2['reminded_plans'], 0)
         self.assertEqual(mock_sys_notif.call_count, 1)
 
+    @patch('leads.utils.send_sales_plan_confirmed_reminder_whatsapp', return_value=True)
     @patch('leads.utils.send_sales_plan_contact_approval_whatsapp', return_value=True)
     @patch('chat.notifications.send_system_notification', return_value=None)
     @patch('chat.notifications.send_whatsapp_text', return_value=None)
-    def test_approved_plan_gets_1d_reconfirmation_confirm_keeps_approved_and_reject_rejects(
-        self, mock_wa_text, mock_sys_notif, mock_send_template
+    def test_approved_plan_gets_7d_3d_buttonless_reminders_and_1d_buttons_reconfirmation(
+        self, mock_wa_text, mock_sys_notif, mock_send_with_buttons, mock_send_without_buttons
     ):
         now = timezone.localtime(timezone.now())
         old_created = now - datetime.timedelta(hours=30)
 
-        # Plan 1: Initially approved, 60h away -> should NOT get 3d/2d reminders
-        future_60h = now + datetime.timedelta(hours=60)
-        p_far = SalesDailyPlan.objects.create(
+        # Plan 1: Confirmed, 156h (7 days) away -> SHOULD get 7d button-less reminder
+        future_7d = now + datetime.timedelta(hours=156)
+        p_7d = SalesDailyPlan.objects.create(
             user=self.sales1,
-            plan_date=future_60h.date(),
-            start_time=future_60h.time().replace(second=0, microsecond=0),
+            plan_date=future_7d.date(),
+            start_time=future_7d.time().replace(second=0, microsecond=0),
             type='Seminar',
-            place='Far School',
+            place='7d School',
             status='confirmed',
             contact_approval_status='confirmed',
         )
         SalesDailyActivity.objects.create(
-            user=self.sales1, plan=p_far, activity_date=p_far.plan_date,
-            name='Far Seminar', target_name='Mrs. Far', target_number='9825011111',
+            user=self.sales1, plan=p_7d, activity_date=p_7d.plan_date,
+            name='7d Seminar', target_name='Mrs. Seven', target_number='9825011110',
         )
-        SalesDailyPlan.objects.filter(pk=p_far.pk).update(created_at=old_created)
+        SalesDailyPlan.objects.filter(pk=p_7d.pk).update(created_at=old_created)
 
-        # Plan 2: Initially approved, 18h away -> SHOULD get 1-day-before re-confirmation (will Confirm again)
+        # Plan 2: Confirmed, 60h (3 days) away -> SHOULD get 3d button-less reminder
+        future_3d = now + datetime.timedelta(hours=60)
+        p_3d = SalesDailyPlan.objects.create(
+            user=self.sales1,
+            plan_date=future_3d.date(),
+            start_time=future_3d.time().replace(second=0, microsecond=0),
+            type='Seminar',
+            place='3d School',
+            status='confirmed',
+            contact_approval_status='confirmed',
+        )
+        SalesDailyActivity.objects.create(
+            user=self.sales1, plan=p_3d, activity_date=p_3d.plan_date,
+            name='3d Seminar', target_name='Mrs. Three', target_number='9825011111',
+        )
+        SalesDailyPlan.objects.filter(pk=p_3d.pk).update(created_at=old_created)
+
+        # Plan 3: Confirmed, 18h (1 day) away -> SHOULD get 1d WITH buttons re-confirmation (will Approve again)
         future_18h = now + datetime.timedelta(hours=18)
         p_reconfirm_yes = SalesDailyPlan.objects.create(
             user=self.sales1,
@@ -809,7 +883,7 @@ class SalesCalendarAPITests(TestCase):
         )
         SalesDailyPlan.objects.filter(pk=p_reconfirm_yes.pk).update(created_at=old_created)
 
-        # Plan 3: Initially approved, 16h away -> SHOULD get 1-day-before re-confirmation (will Reject)
+        # Plan 4: Confirmed, 16h (1 day) away -> SHOULD get 1d WITH buttons re-confirmation (will Reject)
         future_16h = now + datetime.timedelta(hours=16)
         p_reconfirm_no = SalesDailyPlan.objects.create(
             user=self.sales1,
@@ -827,23 +901,31 @@ class SalesCalendarAPITests(TestCase):
         SalesDailyPlan.objects.filter(pk=p_reconfirm_no.pk).update(created_at=old_created)
 
         counts = send_sales_plan_contact_reminders_and_reconfirmations()
+        self.assertEqual(counts['confirmed_reminder_7d_sent'], 1)
+        self.assertEqual(counts['confirmed_reminder_3d_sent'], 1)
         self.assertEqual(counts['reconfirm_1d_sent'], 2)
         self.assertEqual(counts['reminder_3d_sent'], 0)
         self.assertEqual(counts['reminder_2d_sent'], 0)
         self.assertEqual(counts['reminder_1d_sent'], 0)
+        self.assertEqual(mock_send_without_buttons.call_count, 2)
+        self.assertEqual(mock_send_with_buttons.call_count, 2)
 
-        p_far.refresh_from_db()
+        p_7d.refresh_from_db()
+        p_3d.refresh_from_db()
         p_reconfirm_yes.refresh_from_db()
         p_reconfirm_no.refresh_from_db()
-        self.assertFalse(p_far.contact_1d_reconfirm_sent)
+        self.assertTrue(p_7d.contact_confirmed_reminder_7d_sent)
+        self.assertFalse(p_7d.contact_1d_reconfirm_sent)
+        self.assertTrue(p_3d.contact_confirmed_reminder_3d_sent)
+        self.assertFalse(p_3d.contact_1d_reconfirm_sent)
         self.assertTrue(p_reconfirm_yes.contact_1d_reconfirm_sent)
         self.assertEqual(p_reconfirm_yes.contact_1d_reconfirm_status, 'pending')
         self.assertTrue(p_reconfirm_no.contact_1d_reconfirm_sent)
         self.assertEqual(p_reconfirm_no.contact_1d_reconfirm_status, 'pending')
 
-        # Target A taps Confirm on 1-day-before re-confirmation -> stays confirmed
+        # Target A taps Approve on 1-day-before re-confirmation -> stays confirmed
         handled_yes = handle_sales_plan_whatsapp_approval(
-            '919825022222', f'sales_plan_approve:{p_reconfirm_yes.id}', 'Confirm'
+            '919825022222', f'sales_plan_approve:{p_reconfirm_yes.id}', 'Approve'
         )
         self.assertTrue(handled_yes)
         p_reconfirm_yes.refresh_from_db()

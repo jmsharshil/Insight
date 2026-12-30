@@ -544,6 +544,8 @@ class SalesDailyPlanView(APIView):
                 plan.contact_reminder_3d_sent = False
                 plan.contact_reminder_2d_sent = False
                 plan.contact_reminder_1d_sent = False
+                plan.contact_confirmed_reminder_7d_sent = False
+                plan.contact_confirmed_reminder_3d_sent = False
                 plan.contact_1d_reconfirm_sent = False
                 plan.contact_1d_reconfirm_status = 'not_sent'
                 plan.contact_1d_responded_at = None
@@ -826,6 +828,8 @@ class SalesDailyPlanDetailView(APIView):
             updated_plan.contact_reminder_3d_sent = False
             updated_plan.contact_reminder_2d_sent = False
             updated_plan.contact_reminder_1d_sent = False
+            updated_plan.contact_confirmed_reminder_7d_sent = False
+            updated_plan.contact_confirmed_reminder_3d_sent = False
             updated_plan.contact_1d_reconfirm_sent = False
             updated_plan.contact_1d_reconfirm_status = 'not_sent'
             updated_plan.contact_1d_responded_at = None
@@ -833,6 +837,7 @@ class SalesDailyPlanDetailView(APIView):
                 'status', 'contact_approval_status', 'contact_responded_at',
                 'contact_rejection_reason',
                 'contact_reminder_3d_sent', 'contact_reminder_2d_sent', 'contact_reminder_1d_sent',
+                'contact_confirmed_reminder_7d_sent', 'contact_confirmed_reminder_3d_sent',
                 'contact_1d_reconfirm_sent', 'contact_1d_reconfirm_status', 'contact_1d_responded_at',
                 'updated_at',
             ])

@@ -408,6 +408,14 @@ class SalesDailyPlan(models.Model):
         default=False,
         help_text="True once the 1-day-before no-action WhatsApp reminder was sent to the target person"
     )
+    contact_confirmed_reminder_7d_sent = models.BooleanField(
+        default=False,
+        help_text="True once the 7-days-before button-less WhatsApp reminder was sent after approval"
+    )
+    contact_confirmed_reminder_3d_sent = models.BooleanField(
+        default=False,
+        help_text="True once the 3-days-before button-less WhatsApp reminder was sent after approval"
+    )
     contact_1d_reconfirm_sent = models.BooleanField(
         default=False,
         help_text="True once the 1-day-before re-confirmation WhatsApp template was sent after initial approval"

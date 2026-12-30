@@ -532,50 +532,112 @@ When a salesperson creates a plan (`POST /api/v1/sales/plans/`) or updates it (`
 2. **When the Contact Person Replies on WhatsApp:**
    - **Tap Confirm / Approve** → `status = "confirmed"`, `contact_approval_status = "confirmed"`, `contact_responded_at` is recorded, confirmation WhatsApp is sent back, and the salesperson receives an in-app + WhatsApp notification.
    - **Tap Reject** → `status = "rejected"`, `contact_approval_status = "rejected"`, linked activities are marked `cancelled` (so they do not auto-start or block rescheduling the time slot), and the salesperson receives an in-app + WhatsApp notification. Rejected plans are hidden from the calendar by default.
-3. **Automated Follow-up Reminders & 1-Day-Before Re-Confirmation** (`send_sales_plan_contact_reminders_and_reconfirmations` in `leads/tasks.py`, scheduled every 15 minutes in `scheduler/apps.py`, reusing the same `sales_plan_confirmation` template; triggers only after 24 hours from plan creation):
+3. **Automated Follow-up Reminders & 1-Day-Before Re-Confirmation** (`send_sales_plan_contact_reminders_and_reconfirmations` in `leads/tasks.py`, scheduled every 15 minutes in `scheduler/apps.py`; triggers only after 24 hours from plan creation):
    - **If Approved First Time (`status = "confirmed"`):**
-     - **1 day before the event** (`<= 24h` before event start), the target person receives the `sales_plan_confirmation` template again for final re-confirmation (`contact_1d_reconfirm_sent = true`, `contact_1d_reconfirm_status = "pending"`).
-     - If they tap **Confirm** again → stays `"confirmed"` (`contact_1d_reconfirm_status = "confirmed"`), salesperson is notified.
-     - If they tap **Reject** 1 day before → changes to `"rejected"` (`contact_1d_reconfirm_status = "rejected"`), linked activities are marked `"cancelled"`, and salesperson is notified immediately.
+     - **7 days before** (`144h–168h` before seminar): sends `sales_plan_reminder` (**WITHOUT buttons**, `contact_confirmed_reminder_7d_sent = true`).
+     - **3 days before** (`48h–72h` before seminar): sends `sales_plan_reminder` (**WITHOUT buttons**, `contact_confirmed_reminder_3d_sent = true`).
+     - **1 day before** (`0h–24h` before seminar): sends `sales_plan_confirmation` (**WITH Approve / Reject buttons**, `contact_1d_reconfirm_sent = true`, `contact_1d_reconfirm_status = "pending"`).
+       - If they tap **Approve** again → stays `"confirmed"` (`contact_1d_reconfirm_status = "confirmed"`), salesperson is notified.
+       - If they tap **Reject** 1 day before → changes to `"rejected"` (`contact_1d_reconfirm_status = "rejected"`), linked activities are marked `"cancelled"`, and salesperson is notified immediately.
    - **If No Action Taken (`status = "pending_approval"`):**
-     - Target person receives the `sales_plan_confirmation` reminder template **3 days before** (`48h–72h`), **2 days before** (`24h–48h`), and **1 day before** (`0h–24h`) the event (each at most once, and only after 24h from creation).
-     - If they confirm on the 1-day-before reminder itself, no duplicate 1-day re-confirmation is sent.
+     - Target person receives `sales_plan_confirmation` (**WITH Approve / Reject buttons**) **3 days before** (`48h–72h`), **2 days before** (`24h–48h`), and **1 day before** (`0h–24h`) the seminar.
+     - If they approve on the 1-day-before reminder itself, no duplicate 1-day re-confirmation is sent.
    - **If Rejected First Time (`status = "rejected"`):**
-     - **No** 3-day / 2-day / 1-day reminders and **no** 1-day-before re-confirmation are sent.
+     - **No** reminders (7d / 3d / 2d / 1d) and **no** 1-day-before re-confirmation are sent.
 
-### Meta WhatsApp Template Setup Guide
+### Meta WhatsApp Template Setup Guide (2 Templates, Hardcoded in `leads/utils.py`)
 
-Create the following **Utility** template in **Meta Business Manager → WhatsApp Manager → Message Templates → Create Template**:
+#### Template 1 — `sales_plan_confirmation` (WITH Approve / Reject Buttons)
+
+Create in **Meta Business Manager → WhatsApp Manager → Message Templates → Create Template**:
 
 - **Category:** `Utility`
 - **Template Name:** `sales_plan_confirmation`
 - **Language:** `English` (`en`)
-- **Header:** None *(optional: Text header `Schedule Confirmation`)*
-- **Body Text (exact 6 variables):**
+- **Body Text (exact 10 variables):**
   ```text
-  Hello {{1}},
+  INSIGHT INSTITUTE OF PROFESSIONAL STUDIES
+  📋 SEMINAR CONFIRMATION FORM
 
-  We have scheduled a {{2}} with you:
-  Date: {{3}}
-  Timing: {{4}}
-  Venue: {{5}}
-  Coordinator: {{6}}
+  Dear Sir/Madam,
 
-  Please confirm or reject this schedule using the buttons below.
+  Greetings from Insight Institute!
+
+  Kindly confirm the following details regarding the seminar:
+
+  🏫 1. School / Institute Name: {{1}}
+  📅 2. Date of Seminar: {{2}}
+  📆 3. Day of Seminar: {{3}}
+  ⏰ 4. Time of Seminar: {{4}}
+  👤 5. Name of Contact Person: {{5}}
+  📞 6. Contact Person’s Mobile Number: {{6}}
+  👥 7. Expected / Confirmed Number of Attendees: {{7}}
+  📚 8. Medium: {{8}}
+  🎓 9. Standard: {{9}}
+  🏛️ 10. Board: {{10}}
+
+  Kindly verify and confirm the above details so that we can make the necessary arrangements for the seminar.
+
+  Thank you for your valuable cooperation.
+
+  Team INSIGHT Institute
+  Ahmedabad
   ```
-- **Sample Values for Meta Review:**
-  - `{{1}}` → `Principal Desai` *(Contact Name)*
-  - `{{2}}` → `Seminar` *(Event Type / Name)*
-  - `{{3}}` → `10 Dec 2026` *(Date / Date Range)*
-  - `{{4}}` → `10:00 AM - 12:00 PM` *(Timing)*
-  - `{{5}}` → `St. Xavier High School` *(Venue / Place)*
-  - `{{6}}` → `Rahul Sharma` *(Salesperson Name)*
 - **Buttons (2 Quick Reply Buttons):**
-  1. Button 1 (Quick Reply): **`Confirm`**
+  1. Button 1 (Quick Reply): **`Approve`**
   2. Button 2 (Quick Reply): **`Reject`**
+
+#### Template 2 — `sales_plan_reminder` (WITHOUT Buttons — for 7-Day & 3-Day Confirmed Reminders)
+
+- **Category:** `Utility`
+- **Template Name:** `sales_plan_reminder`
+- **Language:** `English` (`en`)
+- **Body Text (same 10 variables, NO buttons):**
+  ```text
+  INSIGHT INSTITUTE OF PROFESSIONAL STUDIES
+  📋 SEMINAR REMINDER
+
+  Dear Sir/Madam,
+
+  Greetings from Insight Institute!
+
+  This is a gentle reminder regarding your confirmed seminar:
+
+  🏫 1. School / Institute Name: {{1}}
+  📅 2. Date of Seminar: {{2}}
+  📆 3. Day of Seminar: {{3}}
+  ⏰ 4. Time of Seminar: {{4}}
+  👤 5. Name of Contact Person: {{5}}
+  📞 6. Contact Person’s Mobile Number: {{6}}
+  👥 7. Expected / Confirmed Number of Attendees: {{7}}
+  📚 8. Medium: {{8}}
+  🎓 9. Standard: {{9}}
+  🏛️ 10. Board: {{10}}
+
+  We look forward to conducting a wonderful seminar at your institute.
+
+  Thank you for your valuable cooperation.
+
+  Team INSIGHT Institute
+  Ahmedabad
+  ```
+- **Buttons:** **None**
+
+#### Sample Values for Both Templates (Meta Review)
+- `{{1}}` → `St. Xavier High School`
+- `{{2}}` → `10 Dec 2026`
+- `{{3}}` → `Thursday`
+- `{{4}}` → `10:00 AM - 12:00 PM`
+- `{{5}}` → `Principal Desai`
+- `{{6}}` → `9825012345`
+- `{{7}}` → `150`
+- `{{8}}` → `English`
+- `{{9}}` → `12th`
+- `{{10}}` → `CBSE`
+
 - **Code Configuration (no `.env` needed):**
-  - `SALES_PLAN_CONFIRMATION_TEMPLATE = "sales_plan_confirmation"` and `SALES_PLAN_CONFIRMATION_LANG = "en"` are configured directly in `leads/utils.py`.
-  - If the template is not yet approved on Meta, the backend automatically falls back to WhatsApp Interactive Confirm/Reject buttons, and to plain-text fallback if needed.
+  - `SALES_PLAN_CONFIRMATION_TEMPLATE = "sales_plan_confirmation"`, `SALES_PLAN_REMINDER_TEMPLATE = "sales_plan_reminder"`, and `SALES_PLAN_CONFIRMATION_LANG = "en"` are configured directly in `leads/utils.py`.
+  - If a template is not yet approved on Meta, `sales_plan_confirmation` falls back to WhatsApp Interactive Approve/Reject buttons, and `sales_plan_reminder` falls back to a button-less plain-text WhatsApp message.
 
 ---
 

@@ -658,29 +658,36 @@ def send_sales_plan_contact_reminders_and_reconfirmations():
     """
     Periodic background task (runs every 15 minutes).
 
-    Handles follow-up WhatsApp confirmation templates (`sales_plan_confirmation`)
-    for scheduled SalesDailyPlan events that have a target person (`target_number`):
+    Handles follow-up WhatsApp messages for scheduled SalesDailyPlan events
+    that have a target person (`target_number`), firing only after at least
+    24 hours from plan creation (`created_at <= now - 24h`):
 
       1. Target person took NO action (`status == 'pending_approval'`):
-         Sends reminder template (with Confirm / Reject buttons) after at least
-         24 hours since plan creation at:
+         Sends `sales_plan_confirmation` (WITH Approve / Reject buttons) at:
            - 3 days before event (48h < hours_until_event <= 72h)
            - 2 days before event (24h < hours_until_event <= 48h)
            - 1 day before event  (0h  < hours_until_event <= 24h)
 
       2. Target person APPROVED initially (`status == 'confirmed'`):
-         Sends a 1-day-before re-confirmation template (0h < hours_until_event <= 24h,
-         and at least 24h after creation) with Confirm / Reject buttons.
-         Sets `contact_1d_reconfirm_sent = True` and `contact_1d_reconfirm_status = 'pending'`.
-         - If target confirms again -> plan stays `confirmed`.
-         - If target rejects -> plan flips to `rejected` and activities are cancelled.
+           - 7 days before event (144h < hours_until_event <= 168h):
+             sends `sales_plan_reminder` (WITHOUT Approve / Reject buttons)
+           - 3 days before event (48h < hours_until_event <= 72h):
+             sends `sales_plan_reminder` (WITHOUT Approve / Reject buttons)
+           - 1 day before event  (0h < hours_until_event <= 24h):
+             sends `sales_plan_confirmation` (WITH Approve / Reject buttons)
+             and sets `contact_1d_reconfirm_status = 'pending'`.
+             - If target taps Approve -> stays `confirmed`.
+             - If target taps Reject  -> flips to `rejected` & cancels activities.
 
       3. Target person REJECTED initially (`status == 'rejected'`) or plan is
          cancelled/completed:
          Skipped completely — NO reminders and NO 1-day-before re-confirmation.
     """
     from datetime import datetime, time as dt_time
-    from .utils import send_sales_plan_contact_approval_whatsapp
+    from .utils import (
+        send_sales_plan_confirmed_reminder_whatsapp,
+        send_sales_plan_contact_approval_whatsapp,
+    )
 
     now = timezone.now()
     min_age_cutoff = now - timedelta(hours=24)
@@ -701,6 +708,8 @@ def send_sales_plan_contact_reminders_and_reconfirmations():
         'reminder_3d_sent': 0,
         'reminder_2d_sent': 0,
         'reminder_1d_sent': 0,
+        'confirmed_reminder_7d_sent': 0,
+        'confirmed_reminder_3d_sent': 0,
         'reconfirm_1d_sent': 0,
     }
 
@@ -749,8 +758,18 @@ def send_sales_plan_contact_reminders_and_reconfirmations():
                         'contact_1d_reconfirm_sent', 'contact_1d_reconfirm_status', 'updated_at'
                     ])
                     counts['reconfirm_1d_sent'] += 1
+            elif 48 < hours_until_event <= 72 and not plan.contact_confirmed_reminder_3d_sent:
+                if send_sales_plan_confirmed_reminder_whatsapp(plan, activity=activity, days_before=3):
+                    plan.contact_confirmed_reminder_3d_sent = True
+                    plan.save(update_fields=['contact_confirmed_reminder_3d_sent', 'updated_at'])
+                    counts['confirmed_reminder_3d_sent'] += 1
+            elif 144 < hours_until_event <= 168 and not plan.contact_confirmed_reminder_7d_sent:
+                if send_sales_plan_confirmed_reminder_whatsapp(plan, activity=activity, days_before=7):
+                    plan.contact_confirmed_reminder_7d_sent = True
+                    plan.save(update_fields=['contact_confirmed_reminder_7d_sent', 'updated_at'])
+                    counts['confirmed_reminder_7d_sent'] += 1
 
     total_sent = sum(counts.values())
     if total_sent > 0:
-        logger.info("[WA SALES PLAN REMINDERS] Dispatched %d contact confirmation(s): %s", total_sent, counts)
+        logger.info("[WA SALES PLAN REMINDERS] Dispatched %d contact message(s): %s", total_sent, counts)
     return counts

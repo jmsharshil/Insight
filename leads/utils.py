@@ -1858,6 +1858,7 @@ def handle_inquiry_feedback_flow_response(
 # ═══════════════════════════════════════════════════════════════════════════════
 
 SALES_PLAN_CONFIRMATION_TEMPLATE = "sales_plan_confirmation"
+SALES_PLAN_REMINDER_TEMPLATE = "sales_plan_reminder"
 SALES_PLAN_CONFIRMATION_LANG = "en"
 
 
@@ -1915,16 +1916,161 @@ def _format_plan_schedule_for_whatsapp(plan, activity=None):
     return event_label, date_str, time_str, place_str, salesperson_name
 
 
+def _build_seminar_template_details(plan, activity=None):
+    """
+    Build the exact 10 ordered parameters for `sales_plan_confirmation` (with
+    Approve/Reject buttons) and `sales_plan_reminder` (without buttons):
+      1. School / Institute Name
+      2. Date of Seminar
+      3. Day of Seminar
+      4. Time of Seminar
+      5. Name of Contact Person
+      6. Contact Person's Mobile Number
+      7. Expected / Confirmed Number of Attendees
+      8. Medium
+      9. Standard
+     10. Board
+    """
+    if activity is None and getattr(plan, 'pk', None):
+        activity = plan.activities.exclude(target_number='').first() or plan.activities.first()
+
+    school_name = (
+        (getattr(plan, 'place', '') or '').strip()
+        or (getattr(activity, 'name', '') if activity else '').strip()
+        or 'As discussed'
+    )
+
+    from_date = getattr(activity, 'from_date', None) if activity else None
+    to_date = getattr(activity, 'to_date', None) if activity else None
+    if from_date and to_date and to_date > from_date:
+        date_str = f"{from_date.strftime('%d %b %Y')} to {to_date.strftime('%d %b %Y')}"
+        day_str = f"{from_date.strftime('%A')} to {to_date.strftime('%A')}"
+    elif getattr(plan, 'plan_date', None):
+        date_str = plan.plan_date.strftime('%d %b %Y')
+        day_str = plan.plan_date.strftime('%A')
+    elif activity and getattr(activity, 'activity_date', None):
+        date_str = activity.activity_date.strftime('%d %b %Y')
+        day_str = activity.activity_date.strftime('%A')
+    else:
+        date_str = 'As discussed'
+        day_str = 'As discussed'
+
+    start_time = getattr(plan, 'start_time', None)
+    end_time = getattr(plan, 'end_time', None)
+    if start_time and end_time:
+        time_str = f"{start_time.strftime('%I:%M %p').lstrip('0')} - {end_time.strftime('%I:%M %p').lstrip('0')}"
+    elif start_time:
+        time_str = start_time.strftime('%I:%M %p').lstrip('0')
+    else:
+        time_str = 'As discussed'
+
+    contact_name = (
+        (getattr(activity, 'target_name', '') if activity else '') or 'Sir/Madam'
+    ).strip()
+    contact_number = (
+        (getattr(activity, 'target_number', '') if activity else '') or ''
+    ).strip()
+
+    attendees_val = getattr(activity, 'students_expected', None) if activity else None
+    if attendees_val is None and activity:
+        attendees_val = getattr(activity, 'students_attended', None)
+    attendees_str = str(attendees_val) if attendees_val not in (None, '') else 'To be confirmed'
+
+    if activity and getattr(activity, 'medium', None):
+        medium_str = activity.get_medium_display()
+    else:
+        medium_str = 'N/A'
+
+    if activity and getattr(activity, 'standard', None):
+        standard_str = activity.get_standard_display()
+    else:
+        standard_str = 'N/A'
+
+    if activity and getattr(activity, 'board', None):
+        board_str = activity.get_board_display()
+    else:
+        board_str = 'N/A'
+
+    return {
+        'school_name': school_name,
+        'date_str': date_str,
+        'day_str': day_str,
+        'time_str': time_str,
+        'contact_name': contact_name,
+        'contact_number': contact_number,
+        'attendees_str': attendees_str,
+        'medium_str': medium_str,
+        'standard_str': standard_str,
+        'board_str': board_str,
+        'params': [
+            str(school_name)[:60],
+            str(date_str)[:60],
+            str(day_str)[:60],
+            str(time_str)[:60],
+            str(contact_name)[:60],
+            str(contact_number)[:60],
+            str(attendees_str)[:60],
+            str(medium_str)[:60],
+            str(standard_str)[:60],
+            str(board_str)[:60],
+        ],
+    }
+
+
+def _format_seminar_confirmation_body(details, is_reminder_without_buttons=False, days_before=None):
+    header_line = (
+        f"📋 SEMINAR REMINDER ({days_before} Days to Go)"
+        if is_reminder_without_buttons and days_before
+        else ("📋 SEMINAR REMINDER" if is_reminder_without_buttons else "📋 SEMINAR CONFIRMATION FORM")
+    )
+    intro_line = (
+        "This is a gentle reminder for your confirmed seminar with the following details:"
+        if is_reminder_without_buttons
+        else "Kindly confirm the following details regarding the seminar:"
+    )
+    closing_line = (
+        "We look forward to conducting a wonderful seminar at your institute."
+        if is_reminder_without_buttons
+        else "Kindly verify and confirm the above details so that we can make the necessary arrangements for the seminar."
+    )
+    return (
+        f"INSIGHT INSTITUTE OF PROFESSIONAL STUDIES\n"
+        f"{header_line}\n\n"
+        f"Dear Sir/Madam,\n\n"
+        f"Greetings from Insight Institute!\n\n"
+        f"{intro_line}\n\n"
+        f"🏫 1. School / Institute Name: {details['school_name']}\n"
+        f"📅 2. Date of Seminar: {details['date_str']}\n"
+        f"📆 3. Day of Seminar: {details['day_str']}\n"
+        f"⏰ 4. Time of Seminar: {details['time_str']}\n"
+        f"👤 5. Name of Contact Person: {details['contact_name']}\n"
+        f"📞 6. Contact Person’s Mobile Number: {details['contact_number']}\n"
+        f"👥 7. Expected / Confirmed Number of Attendees: {details['attendees_str']}\n"
+        f"📚 8. Medium: {details['medium_str']}\n"
+        f"🎓 9. Standard: {details['standard_str']}\n"
+        f"🏛️ 10. Board: {details['board_str']}\n\n"
+        f"{closing_line}\n\n"
+        f"Thank you for your valuable cooperation.\n\n"
+        f"Team INSIGHT Institute\n"
+        f"Ahmedabad"
+    )
+
+
 def send_sales_plan_contact_approval_whatsapp(plan, activity=None):
     """
-    Sends a WhatsApp confirmation request (Approve / Reject) to the contact person
-    entered on a SalesDailyPlan / SalesDailyActivity.
+    Sends the Seminar Confirmation Form WhatsApp template WITH Approve / Reject
+    buttons to the target person (`activity.target_number`).
+
+    Used for:
+      - Initial confirmation when plan is created
+      - No-action reminders (3d / 2d / 1d before)
+      - 1-day-before re-confirmation after initial approval
 
     Delivery order:
-      1. Official Meta WhatsApp template (`SALES_PLAN_CONFIRMATION_TEMPLATE = "sales_plan_confirmation"`,
-         lang `"en"`) with 6 body variables and 2 Quick Reply buttons.
-      2. WhatsApp Interactive Buttons (`Confirm` / `Reject`) fallback.
-      3. Plain text message fallback instructing how to reply.
+      1. Official Meta WhatsApp template (`sales_plan_confirmation`, lang `en`)
+         with 10 body variables and 2 Quick Reply buttons (`Approve` / `Reject`).
+      2. WhatsApp Interactive Buttons (`Approve` / `Reject`) fallback.
+      3. Plain text message fallback.
     """
     from chat.notifications import send_whatsapp_text
 
@@ -1935,27 +2081,12 @@ def send_sales_plan_contact_approval_whatsapp(plan, activity=None):
             else None
         )
 
-    contact_number = (getattr(activity, 'target_number', '') if activity else '' or '').strip()
+    details = _build_seminar_template_details(plan, activity=activity)
+    contact_number = details['contact_number']
     if not contact_number:
         return False
 
-    contact_name = (
-        (getattr(activity, 'target_name', '') if activity else '') or 'Sir/Madam'
-    ).strip()
-
-    event_label, date_str, time_str, place_str, salesperson_name = _format_plan_schedule_for_whatsapp(
-        plan, activity=activity
-    )
-
-    body_text = (
-        f"Hello {contact_name},\n\n"
-        f"We have scheduled a *{event_label}* with you:\n"
-        f"Date: *{date_str}*\n"
-        f"Timing: *{time_str}*\n"
-        f"Venue: {place_str}\n"
-        f"Coordinator: {salesperson_name}\n\n"
-        f"Please tap Confirm to approve this schedule or Reject if it does not work for you."
-    )
+    body_text = _format_seminar_confirmation_body(details, is_reminder_without_buttons=False)
 
     approve_payload = f"sales_plan_approve:{plan.id}"
     reject_payload = f"sales_plan_reject:{plan.id}"
@@ -1963,7 +2094,7 @@ def send_sales_plan_contact_approval_whatsapp(plan, activity=None):
     template_name = SALES_PLAN_CONFIRMATION_TEMPLATE
     template_lang = SALES_PLAN_CONFIRMATION_LANG
 
-    # 1. Try Meta WhatsApp template if configured
+    # 1. Try Meta WhatsApp template (10 params + Approve / Reject buttons)
     if template_name:
         try:
             from core.utils import _get_sender
@@ -1971,14 +2102,7 @@ def send_sales_plan_contact_approval_whatsapp(plan, activity=None):
             components = [
                 {
                     "type": "body",
-                    "parameters": [
-                        {"type": "text", "text": str(contact_name)[:60]},
-                        {"type": "text", "text": str(event_label)[:60]},
-                        {"type": "text", "text": str(date_str)[:60]},
-                        {"type": "text", "text": str(time_str)[:60]},
-                        {"type": "text", "text": str(place_str)[:60]},
-                        {"type": "text", "text": str(salesperson_name)[:60]},
-                    ],
+                    "parameters": [{"type": "text", "text": val} for val in details['params']],
                 },
                 {
                     "type": "button",
@@ -2016,12 +2140,12 @@ def send_sales_plan_contact_approval_whatsapp(plan, activity=None):
         sender = _get_sender()
         sender.send_interactive_buttons(
             to=contact_number,
-            body_text=body_text,
+            body_text=body_text[:1024],
             buttons=[
-                {"id": approve_payload, "title": "Confirm"},
+                {"id": approve_payload, "title": "Approve"},
                 {"id": reject_payload, "title": "Reject"},
             ],
-            footer_text="Insight Institute of Professional Studies",
+            footer_text="Team INSIGHT Institute, Ahmedabad",
         )
         logger.info(
             "[WA SALES PLAN] Sent interactive buttons confirmation for plan %s to %s",
@@ -2038,7 +2162,7 @@ def send_sales_plan_contact_approval_whatsapp(plan, activity=None):
     try:
         text_fallback = (
             f"{body_text}\n\n"
-            f"Reply 'Confirm' to approve or 'Reject' to decline."
+            f"Reply 'Approve' to confirm or 'Reject' to decline."
         )
         send_whatsapp_text(to=contact_number, body=text_fallback)
         logger.info(
@@ -2049,6 +2173,83 @@ def send_sales_plan_contact_approval_whatsapp(plan, activity=None):
     except Exception as exc:
         logger.error(
             "[WA SALES PLAN] Failed all WhatsApp sends for plan %s to %s: %s",
+            plan.id, contact_number, exc,
+        )
+        return False
+
+
+def send_sales_plan_confirmed_reminder_whatsapp(plan, activity=None, days_before=None):
+    """
+    Sends a button-less Seminar Reminder WhatsApp message to the target person
+    AFTER initial approval (used for 7-days-before and 3-days-before reminders).
+
+    Delivery order:
+      1. Official Meta WhatsApp template (`sales_plan_reminder`, lang `en`)
+         with 10 body variables and NO Approve/Reject buttons.
+      2. Plain text reminder fallback (NO buttons).
+    """
+    from chat.notifications import send_whatsapp_text
+
+    if activity is None:
+        activity = (
+            plan.activities.exclude(target_number='').first() or plan.activities.first()
+            if getattr(plan, 'pk', None)
+            else None
+        )
+
+    details = _build_seminar_template_details(plan, activity=activity)
+    contact_number = details['contact_number']
+    if not contact_number:
+        return False
+
+    body_text = _format_seminar_confirmation_body(
+        details,
+        is_reminder_without_buttons=True,
+        days_before=days_before,
+    )
+
+    template_name = SALES_PLAN_REMINDER_TEMPLATE
+    template_lang = SALES_PLAN_CONFIRMATION_LANG
+
+    # 1. Try Meta WhatsApp button-less reminder template (10 body params, NO buttons)
+    if template_name:
+        try:
+            from core.utils import _get_sender
+            sender = _get_sender()
+            components = [
+                {
+                    "type": "body",
+                    "parameters": [{"type": "text", "text": val} for val in details['params']],
+                },
+            ]
+            sender.send_template(
+                to=contact_number,
+                template_name=template_name,
+                language_code=template_lang,
+                components=components,
+            )
+            logger.info(
+                "[WA SALES PLAN] Sent button-less template '%s' (%sd reminder) for plan %s to %s",
+                template_name, days_before, plan.id, contact_number,
+            )
+            return True
+        except Exception as exc:
+            logger.warning(
+                "[WA SALES PLAN] Reminder template '%s' failed for plan %s (%s) — falling back to plain text.",
+                template_name, plan.id, exc,
+            )
+
+    # 2. Fallback to plain text reminder (NO buttons)
+    try:
+        send_whatsapp_text(to=contact_number, body=body_text)
+        logger.info(
+            "[WA SALES PLAN] Sent plain-text button-less reminder (%sd) for plan %s to %s",
+            days_before, plan.id, contact_number,
+        )
+        return True
+    except Exception as exc:
+        logger.error(
+            "[WA SALES PLAN] Failed sending button-less reminder for plan %s to %s: %s",
             plan.id, contact_number, exc,
         )
         return False
