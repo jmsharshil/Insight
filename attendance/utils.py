@@ -42,7 +42,7 @@ def compute_attendance_percentage(student_id, month=None, batch_id=None):
     return present_count, total_count, percentage
 
 
-def get_batch_attendance_sheet(batch_id=None, month=None, branch_id=None):
+def get_batch_attendance_sheet(batch_id=None, month=None, branch_id=None, is_topper=None):
     """
     Build an attendance pivot sheet for a batch (or all), supporting MULTIPLE
     records/sessions per student per date via timetable_slot.
@@ -81,9 +81,13 @@ def get_batch_attendance_sheet(batch_id=None, month=None, branch_id=None):
 
     student_qs = Student.objects.filter(is_active=True)
     if batch_id:
-        student_qs = student_qs.filter(batch_id=batch_id)
+        student_qs = student_qs.filter(
+            Q(batch_id=batch_id) | Q(batch_enrollments__batch_id=batch_id)
+        ).distinct()
     if branch_id:
         student_qs = student_qs.filter(branch_id=branch_id)
+    if is_topper is not None:
+        student_qs = student_qs.filter(is_topper=is_topper)
 
     sheet = {}
     for st in student_qs:
@@ -93,6 +97,7 @@ def get_batch_attendance_sheet(batch_id=None, month=None, branch_id=None):
             'roll_number': st.roll_number or '',
             'branch_name': st.branch.name if st.branch else '',
             'batch_name': st.batch.name if st.batch else '',
+            'is_topper': st.is_topper,
             'dates': {},
         }
 
@@ -105,9 +110,13 @@ def get_batch_attendance_sheet(batch_id=None, month=None, branch_id=None):
     )
 
     if batch_id:
-        records = records.filter(student__batch_id=batch_id)
+        records = records.filter(
+            Q(batch_id=batch_id) | Q(student__batch_id=batch_id) | Q(student__batch_enrollments__batch_id=batch_id)
+        ).distinct()
     if branch_id:
         records = records.filter(student__branch_id=branch_id)
+    if is_topper is not None:
+        records = records.filter(student__is_topper=is_topper)
 
     records = records.order_by('student', 'date', 'checked_in_at')
 

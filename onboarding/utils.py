@@ -951,15 +951,7 @@ def sync_admission_payment(admission, request=None, force=False, new_payment=Fal
                 "fee structure is missing."
             )
             return None
-        if admission.payment_type == 'token':
-            configured_amount = fee_structure.token_amount
-        else:
-            module_fee = get_module_fee(
-                fee_structure,
-                admission.group_module,
-                icsi_fees_payment=getattr(admission, 'icsi_fees_payment', None),
-            )
-            configured_amount = module_fee if module_fee > Decimal('0') else fee_structure.total_amount
+        configured_amount = admission.get_effective_payment_amount()
         pay_amount = Decimal(str(configured_amount or 0))
         if pay_amount <= 0:
             logger.error(
@@ -984,12 +976,20 @@ def sync_admission_payment(admission, request=None, force=False, new_payment=Fal
         pay_amount = default_course_fees.get(admission.course, Decimal('0'))
 
     # Keep the admission amount in sync even when the proof form omits it.
-    # This prevents payment history and fee-payment records from recording 0.
+    # Avoid writing fallback course defaults (e.g. 1000) into payment_amount before
+    # a fee_structure or payment details are actually selected.
     configured_payment_amount = fee_structure and admission.payment_type in ('token', 'full_payment')
+    has_any_payment_context = bool(
+        fee_structure
+        or admission.payment_type
+        or admission.payment_choice
+        or admission.payment_screenshot
+        or admission.transaction_id
+    )
     if configured_payment_amount and Decimal(str(admission.payment_amount or 0)) != Decimal(str(pay_amount)):
         admission.payment_amount = pay_amount
         admission.save(update_fields=['payment_amount', 'updated_at'])
-    elif pay_amount and Decimal(str(pay_amount)) > 0 and (
+    elif has_any_payment_context and pay_amount and Decimal(str(pay_amount)) > 0 and (
         not admission.payment_amount or Decimal(str(admission.payment_amount)) <= 0
     ):
         admission.payment_amount = pay_amount
@@ -1175,7 +1175,11 @@ def sync_admission_payment(admission, request=None, force=False, new_payment=Fal
                 body=f"Payment details submitted for admission #{admission.id} ({admission.first_name} {admission.surname}). Level 1 approval required.",
                 organization=admission.branch.organization if getattr(admission, 'branch', None) else None,
                 branch=admission.branch if getattr(admission, 'branch', None) else None,
-                metadata={'admission_id': str(admission.id), 'step': 'level_1_approval'},
+                metadata={
+                    'admission_id': str(admission.id),
+                    'step': 'level_1_approval',
+                    'skip_whatsapp': True,
+                },
                 notification_type='admission',
                 action_required=True,
             )

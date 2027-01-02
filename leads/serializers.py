@@ -2,9 +2,10 @@
 
 from decimal import Decimal
 from rest_framework import serializers
-from .models import (Lead, LeadAssignmentLog, LeadTransferRequest, LeadFeedback, SalesDailyPlan, SalesDailyActivity, SalesActivityPhoto, OdometerReading, SalesPlanReminder, SalesDailyActivityTiming, SalesAttendanceApproval, FORM_TYPE_CHOICES, COURSE_TYPE_CHOICES, GROUP_MODULE_CHOICES,
+from .models import (Lead, LeadAssignmentLog, LeadTransferRequest, LeadFeedback, LeadScholarship, SalesDailyPlan, SalesDailyActivity, SalesActivityPhoto, OdometerReading, SalesPlanReminder, SalesDailyActivityTiming, SalesAttendanceApproval, FORM_TYPE_CHOICES, COURSE_TYPE_CHOICES, GROUP_MODULE_CHOICES,
                      ATTEMPT_TYPE_CHOICES, STAGE_CHOICES, QUALIFICATION_TYPE_CHOICES,
-                     BOARD_TYPE_CHOICES, REFERENCE_TYPE_CHOICES, MEDIUM_TYPE_CHOICES,)
+                     BOARD_TYPE_CHOICES, REFERENCE_TYPE_CHOICES, MEDIUM_TYPE_CHOICES,
+                     SCHOLARSHIP_CRITERIA_CHOICES, SCHOLARSHIP_STATUS_CHOICES,)
 from auth_user.models import User
 from dateutil import parser
 from django.utils import timezone
@@ -1105,6 +1106,273 @@ def get_lead_serializer(form_type: str, data, files=None):
 
 # ── Stage / List / Detail / Update Serializers ───────────────────────────────
 
+SCHOLARSHIP_CRITERIA_ALIASES = {
+    '90_and_above': '90_and_above',
+    '90% & above': '90_and_above',
+    '90% and above': '90_and_above',
+    '90 & above': '90_and_above',
+    '90 and above': '90_and_above',
+    '85_and_above': '85_and_above',
+    '85% & above': '85_and_above',
+    '85% and above': '85_and_above',
+    '85 & above': '85_and_above',
+    '85 and above': '85_and_above',
+    'twelfth_tutor_reference': 'twelfth_tutor_reference',
+    '12th tutor reference': 'twelfth_tutor_reference',
+    '12th_tutor_reference': 'twelfth_tutor_reference',
+    'student_reference': 'student_reference',
+    "student's reference": 'student_reference',
+    'students reference': 'student_reference',
+    'student reference': 'student_reference',
+    'cash_discount': 'cash_discount',
+    'cash discount': 'cash_discount',
+}
+
+
+def normalize_scholarship_criteria(value):
+    """Normalize either canonical key or display label to a valid criteria key."""
+    if value in (None, ''):
+        return ''
+    cleaned = str(value).strip().replace('\u2019', "'").replace('\u2018', "'")
+    lowered = ' '.join(cleaned.lower().split())
+    return SCHOLARSHIP_CRITERIA_ALIASES.get(lowered, cleaned)
+
+
+def _normalize_scholarship_input_dict(data):
+    mutable = data.dict() if hasattr(data, 'dict') else dict(data)
+    for key in ('scholarship_1_criteria', 'scholarship_2_criteria'):
+        if key in mutable:
+            val = mutable.get(key)
+            if val in (None, ''):
+                mutable[key] = ''
+            else:
+                mutable[key] = normalize_scholarship_criteria(val)
+    for key in ('scholarship_1_amount', 'scholarship_2_amount'):
+        if key in mutable and mutable.get(key) in ('', None):
+            mutable[key] = None
+    if 'student_reference_name' not in mutable and 'reference_student_name' in mutable:
+        mutable['student_reference_name'] = mutable.get('reference_student_name')
+    return mutable
+
+
+def _validate_scholarship_slots(attrs, require_at_least_one=False):
+    c1 = (attrs.get('scholarship_1_criteria') or '').strip()
+    a1 = attrs.get('scholarship_1_amount')
+    c2 = (attrs.get('scholarship_2_criteria') or '').strip()
+    a2 = attrs.get('scholarship_2_amount')
+
+    errors = {}
+
+    if c1:
+        if a1 is None or Decimal(str(a1)) <= Decimal('0'):
+            errors['scholarship_1_amount'] = 'Scholarship 1 amount must be greater than 0 when criteria is selected.'
+    elif a1 is not None and Decimal(str(a1)) > Decimal('0'):
+        errors['scholarship_1_criteria'] = 'Scholarship 1 criteria is required when scholarship 1 amount is provided.'
+
+    if c2:
+        if a2 is None or Decimal(str(a2)) <= Decimal('0'):
+            errors['scholarship_2_amount'] = 'Scholarship 2 amount must be greater than 0 when criteria is selected.'
+    elif a2 is not None and Decimal(str(a2)) > Decimal('0'):
+        errors['scholarship_2_criteria'] = 'Scholarship 2 criteria is required when scholarship 2 amount is provided.'
+
+    if errors:
+        raise serializers.ValidationError(errors)
+
+    amt1 = Decimal(str(a1)).quantize(Decimal('0.01')) if (c1 and a1 is not None) else Decimal('0.00')
+    amt2 = Decimal(str(a2)).quantize(Decimal('0.01')) if (c2 and a2 is not None) else Decimal('0.00')
+
+    # Promote slot 2 to slot 1 if only slot 2 was supplied
+    if not c1 and c2:
+        c1, amt1 = c2, amt2
+        c2, amt2 = '', Decimal('0.00')
+
+    if c1 and c2 and c1 == c2:
+        raise serializers.ValidationError({
+            'scholarship_2_criteria': 'Scholarship 1 and Scholarship 2 must use two different criteria.'
+        })
+
+    student_ref_name = (attrs.get('student_reference_name') or '').strip()
+    uses_student_ref = 'student_reference' in (c1, c2)
+    if uses_student_ref and not student_ref_name:
+        raise serializers.ValidationError({
+            'student_reference_name': "Referring student's name is required when 'Student's Reference' scholarship criterion is selected."
+        })
+    if not uses_student_ref:
+        student_ref_name = ''
+
+    has_scholarship = bool(c1)
+    if require_at_least_one and not has_scholarship:
+        raise serializers.ValidationError({
+            'scholarship_1_criteria': 'At least one scholarship criterion and positive amount is required.'
+        })
+
+    attrs['has_scholarship'] = has_scholarship
+    attrs['scholarship_1_criteria'] = c1
+    attrs['scholarship_1_amount'] = amt1
+    attrs['scholarship_2_criteria'] = c2
+    attrs['scholarship_2_amount'] = amt2
+    attrs['student_reference_name'] = student_ref_name
+    attrs['total_scholarship_amount'] = (amt1 + amt2).quantize(Decimal('0.01'))
+    return attrs
+
+
+class LeadScholarshipSerializer(serializers.ModelSerializer):
+    lead_name = serializers.SerializerMethodField()
+    lead_phone = serializers.CharField(source='lead.phone_student', read_only=True, allow_null=True)
+    lead_course = serializers.CharField(source='lead.course', read_only=True, allow_null=True)
+    lead_course_display = serializers.CharField(source='lead.get_course_display', read_only=True, allow_null=True)
+    lead_branch_id = serializers.SerializerMethodField()
+    lead_branch_name = serializers.SerializerMethodField()
+    admission_id = serializers.SerializerMethodField()
+    admission_code = serializers.SerializerMethodField()
+    scholarship_1_criteria_display = serializers.SerializerMethodField()
+    scholarship_2_criteria_display = serializers.SerializerMethodField()
+    status_display = serializers.CharField(source='get_status_display', read_only=True)
+    is_approved = serializers.BooleanField(read_only=True)
+    applied_scholarship_amount = serializers.DecimalField(
+        source='applied_amount', max_digits=10, decimal_places=2, read_only=True
+    )
+    items = serializers.SerializerMethodField()
+    requested_by_id = serializers.UUIDField(source='requested_by.id', read_only=True, allow_null=True)
+    requested_by_name = serializers.CharField(source='requested_by.name', read_only=True, allow_null=True)
+    reviewed_by_id = serializers.UUIDField(source='reviewed_by.id', read_only=True, allow_null=True)
+    reviewed_by_name = serializers.CharField(source='reviewed_by.name', read_only=True, allow_null=True)
+
+    def get_lead_name(self, obj):
+        if not obj.lead:
+            return None
+        return f"{obj.lead.first_name} {obj.lead.surname or ''}".strip() or f"Lead #{obj.lead_id}"
+
+    def get_lead_branch_id(self, obj):
+        return str(obj.lead.branch_id) if (obj.lead and obj.lead.branch_id) else None
+
+    def get_lead_branch_name(self, obj):
+        return obj.lead.branch.name if (obj.lead and obj.lead.branch_id and obj.lead.branch) else None
+
+    def _get_admission(self, obj):
+        try:
+            return obj.lead.admission if obj.lead else None
+        except Exception:
+            return None
+
+    def get_admission_id(self, obj):
+        adm = self._get_admission(obj)
+        return adm.id if adm else None
+
+    def get_admission_code(self, obj):
+        adm = self._get_admission(obj)
+        return adm.admission_code if adm else None
+
+    def get_scholarship_1_criteria_display(self, obj):
+        return obj.get_scholarship_1_criteria_display() if obj.scholarship_1_criteria else None
+
+    def get_scholarship_2_criteria_display(self, obj):
+        return obj.get_scholarship_2_criteria_display() if obj.scholarship_2_criteria else None
+
+    def get_items(self, obj):
+        result = []
+        for item in obj.scholarship_items:
+            entry = {
+                'slot': item['slot'],
+                'criteria': item['criteria'],
+                'criteria_display': item['criteria_display'],
+                'amount': f"{item['amount']:.2f}",
+            }
+            if item.get('student_reference_name'):
+                entry['student_reference_name'] = item['student_reference_name']
+            result.append(entry)
+        return result
+
+    class Meta:
+        model = LeadScholarship
+        fields = [
+            'id', 'lead', 'lead_name', 'lead_phone', 'lead_course', 'lead_course_display',
+            'lead_branch_id', 'lead_branch_name', 'admission_id', 'admission_code',
+            'scholarship_1_criteria', 'scholarship_1_criteria_display', 'scholarship_1_amount',
+            'scholarship_2_criteria', 'scholarship_2_criteria_display', 'scholarship_2_amount',
+            'student_reference_name',
+            'total_scholarship_amount', 'applied_scholarship_amount', 'items',
+            'status', 'status_display', 'is_approved',
+            'note', 'review_note',
+            'requested_by_id', 'requested_by_name',
+            'reviewed_by_id', 'reviewed_by_name', 'reviewed_at',
+            'created_at', 'updated_at',
+        ]
+        read_only_fields = fields
+
+
+class LeadScholarshipApproveSerializer(serializers.Serializer):
+    scholarship_1_criteria = serializers.ChoiceField(
+        choices=SCHOLARSHIP_CRITERIA_CHOICES, required=False, allow_blank=True, allow_null=True
+    )
+    scholarship_1_amount = serializers.DecimalField(
+        max_digits=10, decimal_places=2, required=False, allow_null=True, min_value=Decimal('0.00')
+    )
+    scholarship_2_criteria = serializers.ChoiceField(
+        choices=SCHOLARSHIP_CRITERIA_CHOICES, required=False, allow_blank=True, allow_null=True
+    )
+    scholarship_2_amount = serializers.DecimalField(
+        max_digits=10, decimal_places=2, required=False, allow_null=True, min_value=Decimal('0.00')
+    )
+    student_reference_name = serializers.CharField(
+        max_length=150, required=False, allow_blank=True, allow_null=True
+    )
+    review_note = serializers.CharField(required=False, allow_blank=True, default='')
+
+    def to_internal_value(self, data):
+        mutable = _normalize_scholarship_input_dict(data or {})
+        if 'review_note' not in mutable and 'note' in mutable:
+            mutable['review_note'] = mutable.get('note') or ''
+        return super().to_internal_value(mutable)
+
+    def validate(self, attrs):
+        adjustment_keys = (
+            'scholarship_1_criteria', 'scholarship_1_amount',
+            'scholarship_2_criteria', 'scholarship_2_amount',
+            'student_reference_name',
+        )
+        if any(k in attrs for k in adjustment_keys):
+            instance = self.context.get('scholarship')
+            merged = {
+                'scholarship_1_criteria': attrs.get(
+                    'scholarship_1_criteria',
+                    instance.scholarship_1_criteria if instance else '',
+                ),
+                'scholarship_1_amount': attrs.get(
+                    'scholarship_1_amount',
+                    instance.scholarship_1_amount if instance else None,
+                ),
+                'scholarship_2_criteria': attrs.get(
+                    'scholarship_2_criteria',
+                    instance.scholarship_2_criteria if instance else '',
+                ),
+                'scholarship_2_amount': attrs.get(
+                    'scholarship_2_amount',
+                    instance.scholarship_2_amount if instance else None,
+                ),
+                'student_reference_name': attrs.get(
+                    'student_reference_name',
+                    instance.student_reference_name if instance else '',
+                ),
+            }
+            validated_slots = _validate_scholarship_slots(merged, require_at_least_one=True)
+            attrs.update(validated_slots)
+            attrs['has_adjustments'] = True
+        else:
+            attrs['has_adjustments'] = False
+        return attrs
+
+
+class LeadScholarshipRejectSerializer(serializers.Serializer):
+    review_note = serializers.CharField(required=False, allow_blank=True, default='')
+
+    def to_internal_value(self, data):
+        mutable = data.dict() if hasattr(data, 'dict') else dict(data or {})
+        if 'review_note' not in mutable:
+            mutable['review_note'] = mutable.get('reason') or mutable.get('note') or ''
+        return super().to_internal_value(mutable)
+
+
 class LeadStageUpdateSerializer(serializers.Serializer):
     stage = serializers.ChoiceField(choices=STAGE_CHOICES)
     note = serializers.CharField(required=False, allow_blank=True)
@@ -1123,6 +1391,43 @@ class LeadStageUpdateSerializer(serializers.Serializer):
         required=False
     )
 
+    scholarship_1_criteria = serializers.ChoiceField(
+        choices=SCHOLARSHIP_CRITERIA_CHOICES,
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+    )
+    scholarship_1_amount = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        required=False,
+        allow_null=True,
+        min_value=Decimal('0.00'),
+    )
+    scholarship_2_criteria = serializers.ChoiceField(
+        choices=SCHOLARSHIP_CRITERIA_CHOICES,
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+    )
+    scholarship_2_amount = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        required=False,
+        allow_null=True,
+        min_value=Decimal('0.00'),
+    )
+    student_reference_name = serializers.CharField(
+        max_length=150,
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+    )
+
+    def to_internal_value(self, data):
+        mutable = _normalize_scholarship_input_dict(data or {})
+        return super().to_internal_value(mutable)
+
     def validate(self, attrs):
         stage = attrs.get("stage")
 
@@ -1137,7 +1442,22 @@ class LeadStageUpdateSerializer(serializers.Serializer):
             raise serializers.ValidationError({
                 "visit_date": "Visit date is required for visit stage."
             })
-        
+
+        scholarship_supplied = any(
+            attrs.get(k) not in (None, '', Decimal('0'), Decimal('0.00'))
+            for k in (
+                'scholarship_1_criteria', 'scholarship_1_amount',
+                'scholarship_2_criteria', 'scholarship_2_amount',
+                'student_reference_name',
+            )
+        )
+        if scholarship_supplied and stage != 'converted':
+            raise serializers.ValidationError({
+                'scholarship_1_criteria': "Scholarship can only be given when changing lead status to 'converted'."
+            })
+
+        _validate_scholarship_slots(attrs, require_at_least_one=False)
+
         return attrs
 
 class LeadListSerializer(serializers.ModelSerializer):
@@ -1161,6 +1481,15 @@ class LeadListSerializer(serializers.ModelSerializer):
     incentive_source_name = serializers.CharField(source='incentive_source.name', read_only=True, allow_null=True)
     school_name = serializers.SerializerMethodField()
     can_edit         = serializers.SerializerMethodField()
+    scholarship      = serializers.SerializerMethodField()
+    approved_scholarship_amount = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+
+    def get_scholarship(self, obj):
+        try:
+            scholarship = obj.scholarship
+        except LeadScholarship.DoesNotExist:
+            return None
+        return LeadScholarshipSerializer(scholarship).data
 
     def get_school_name(self, obj):
         if obj.school_id and obj.school:
@@ -1187,6 +1516,7 @@ class LeadListSerializer(serializers.ModelSerializer):
             'course_display', 'group_module_display', 'batch_attempt_display', 'qualification_display', 'reference_display', 'tenth_medium_display', 'tenth_board_display', 'twelfth_medium_display', 'twelfth_board_display', 'stage_display',
             'assigned_to_id', 'assigned_to_name', 'can_edit',
             'incentive_source', 'incentive_source_name', 'school', 'school_name', 'school_name_manual',
+            'scholarship', 'approved_scholarship_amount',
         ]
 
 
@@ -1282,28 +1612,58 @@ class LeadAssignmentLogSerializer(serializers.ModelSerializer):
 
 
 class LeadFeedbackSerializer(serializers.ModelSerializer):
+    lead_id = serializers.IntegerField(source='lead.id', read_only=True, allow_null=True)
     lead_name = serializers.SerializerMethodField()
     lead_phone = serializers.CharField(source='lead.phone_student', read_only=True, allow_null=True)
     lead_course = serializers.CharField(source='lead.course', read_only=True, allow_null=True)
+    counsellor_id = serializers.SerializerMethodField()
+    counsellor_name = serializers.SerializerMethodField()
     feedback_by_display = serializers.CharField(source='get_feedback_by_display', read_only=True)
     course_display = serializers.CharField(source='get_course_display', read_only=True)
     recommend_display = serializers.CharField(source='get_recommend_display', read_only=True)
     overall_rating = serializers.IntegerField(source='rating', read_only=True, allow_null=True)
     remarks = serializers.CharField(source='suggestion', read_only=True)
 
-    def get_lead_name(self, obj):
-        if not obj.lead:
+    @staticmethod
+    def _resolve_counsellor_user(obj):
+        lead = getattr(obj, 'lead', None)
+        if not lead:
             return None
-        name = f"{obj.lead.first_name} {obj.lead.surname or ''}".strip()
-        return name or f"Lead #{obj.lead_id}"
+        return getattr(lead, 'counsellor', None) or getattr(lead, 'assigned_to', None)
+
+    def get_lead_name(self, obj):
+        if obj.lead:
+            name = f"{obj.lead.first_name or ''} {obj.lead.surname or ''}".strip()
+            if name:
+                return name
+            return f"Lead #{obj.lead_id}"
+        return obj.student_name or obj.sender_name or None
+
+    def get_counsellor_id(self, obj):
+        user = self._resolve_counsellor_user(obj)
+        return str(user.id) if user else None
+
+    def get_counsellor_name(self, obj):
+        if obj.counsellor_name:
+            return obj.counsellor_name
+        user = self._resolve_counsellor_user(obj)
+        if not user:
+            return ''
+        return (
+            getattr(user, 'name', None)
+            or f"{getattr(user, 'first_name', '')} {getattr(user, 'last_name', '')}".strip()
+            or getattr(user, 'email', '')
+            or ''
+        ).strip()
 
     class Meta:
         model = LeadFeedback
         fields = [
-            'id', 'lead', 'lead_name', 'lead_phone', 'lead_course',
+            'id', 'lead', 'lead_id', 'lead_name', 'lead_phone', 'lead_course',
+            'counsellor_id', 'counsellor_name',
             'sender_wa_id', 'sender_name', 'wa_message_id', 'flow_token',
             'student_name', 'mobile', 'feedback_by', 'feedback_by_display',
-            'counsellor_name', 'course', 'course_display',
+            'course', 'course_display',
             'knowledge_rating', 'clarity_rating', 'fees_rating',
             'communication_rating', 'doubts_rating',
             'rating', 'overall_rating', 'remarks', 'suggestion',
@@ -1336,7 +1696,16 @@ class LeadDetailSerializer(serializers.ModelSerializer):
     assigned_telecaller = serializers.SerializerMethodField()
     assignment_history = LeadAssignmentLogSerializer(source='assignment_logs', many=True, read_only=True)
     feedbacks = LeadFeedbackSerializer(many=True, read_only=True)
+    scholarship = serializers.SerializerMethodField()
+    approved_scholarship_amount = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     can_edit         = serializers.SerializerMethodField()
+
+    def get_scholarship(self, obj):
+        try:
+            scholarship = obj.scholarship
+        except LeadScholarship.DoesNotExist:
+            return None
+        return LeadScholarshipSerializer(scholarship).data
 
     def get_school_name(self, obj):
         if obj.school_id and obj.school:

@@ -19,10 +19,11 @@ from core.utils import apply_filters
 from .models import Student, InventoryIssue, CourseUpgrade
 from .serializers import (
     StudentListSerializer, StudentDetailSerializer, StudentSelfProfileSerializer,
-    StudentUpdateSerializer, StudentStatusUpdateSerializer, BatchAllocateSerializer,
-    DocumentUploadSerializer, InventoryIssueCreateSerializer, InventoryIssueReadSerializer,
-    QRIdentitySerializer, CourseUpgradeInitiateSerializer, CourseUpgradeCompleteSerializer,
-    CourseUpgradeReadSerializer, CourseUpgradeCancelSerializer, AdmissionAcademicUpdateSerializer,
+    StudentUpdateSerializer, StudentStatusUpdateSerializer, StudentTopperUpdateSerializer,
+    BatchAllocateSerializer, DocumentUploadSerializer, InventoryIssueCreateSerializer,
+    InventoryIssueReadSerializer, QRIdentitySerializer, CourseUpgradeInitiateSerializer,
+    CourseUpgradeCompleteSerializer, CourseUpgradeReadSerializer, CourseUpgradeCancelSerializer,
+    AdmissionAcademicUpdateSerializer,
 )
 from .utils import StudentService
 
@@ -83,41 +84,175 @@ def _not_found(student_id):
 
 # ── GET  /api/students/  — list ───────────────────────────────────────────────
 
+def _get_student_list_queryset(request):
+    qs = Student.objects.select_related('branch', 'batch', 'batch__course').prefetch_related(
+        'batch_enrollments__batch__course'
+    ).all()
+    if getattr(request.user, 'organization', None):
+        user_org = request.user.organization
+        qs = qs.filter(
+            Q(branch__organization=user_org)
+            | Q(branch__isnull=True, user__organization=user_org)
+            | Q(branch__isnull=True, user__organization__isnull=True)
+        )
+
+    # Retain custom param mapping for backwards compatibility
+    batch_name = request.GET.get('batch_name')
+    batch = request.GET.get('batch') or request.GET.get('batch_id')
+    branch_id = request.GET.get('branch_id')
+    if batch_name:
+        qs = qs.filter(
+            Q(current_batch_name=batch_name)
+            | Q(batch__name=batch_name)
+            | Q(batch_enrollments__batch__name=batch_name)
+        ).distinct()
+    if batch:
+        qs = qs.filter(
+            Q(batch_id=batch) | Q(batch_enrollments__batch_id=batch)
+        ).distinct()
+    if branch_id:
+        qs = qs.filter(branch_id=branch_id)
+
+    if request.user.role == 'student':
+        qs = qs.filter(user=request.user)
+
+    if request.user.role == 'parents':
+        qs = qs.filter(parent_links__parent=request.user).distinct()
+
+    return qs
+
+
 class StudentListView(APIView):
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
-    filterset_fields = ['status', 'course', 'branch', 'current_batch_name','batch']
+    filterset_fields = ['status', 'course', 'branch', 'current_batch_name', 'is_topper']
     search_fields = ['first_name', 'surname', 'admission_number', 'email', 'phone_student']
     ordering_fields = '__all__'
 
     def get(self, request):
-        qs = Student.objects.select_related('branch', 'batch', 'batch__course').prefetch_related(
-            'batch_enrollments__batch__course'
-        ).all()
-        if getattr(request.user, 'organization', None):
-            user_org = request.user.organization
-            qs = qs.filter(
-                Q(branch__organization=user_org)
-                | Q(branch__isnull=True, user__organization=user_org)
-                | Q(branch__isnull=True, user__organization__isnull=True)
-            )
+        qs = _get_student_list_queryset(request)
+        qs = apply_filters(self, request, qs)
+        return paginate_queryset(qs, request, StudentListSerializer, serializer_context={'request': request})
 
-        # Retain custom param mapping for backwards compatibility
-        batch_name = request.GET.get('batch_name')
-        batch = request.GET.get('batch')
-        if batch_name:
-            qs = qs.filter(current_batch_name=batch_name)
-        if batch:
-            qs = qs.filter(batch=batch)
+
+# ── GET  /api/students/toppers/  — topper students list ──────────────────────
+
+class TopperStudentListView(APIView):
+    filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
+    filterset_fields = ['status', 'course', 'branch', 'current_batch_name']
+    search_fields = ['first_name', 'surname', 'admission_number', 'email', 'phone_student']
+    ordering_fields = '__all__'
+
+    def get(self, request):
+        qs = _get_student_list_queryset(request).filter(is_topper=True)
+        qs = apply_filters(self, request, qs)
+        return paginate_queryset(qs, request, StudentListSerializer, serializer_context={'request': request})
+
+
+# ── GET  /api/students/toppers/batch-wise/  — batch-wise topper students ─────
+
+class BatchWiseTopperStudentListView(APIView):
+    """
+    GET /api/v1/students/toppers/batch-wise/
+    Returns topper students grouped by batch.
+    Supports filters: branch / branch_id, course / course_id, batch / batch_id,
+    status, is_active (batch active flag), search, include_empty=true.
+    """
+    filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
+    filterset_fields = ['status', 'course', 'branch', 'current_batch_name']
+    search_fields = ['first_name', 'surname', 'admission_number', 'email', 'phone_student']
+    ordering_fields = '__all__'
+
+    def get(self, request):
+        from batches.models import Batch
+
+        toppers_qs = _get_student_list_queryset(request).filter(is_topper=True)
+        toppers_qs = apply_filters(self, request, toppers_qs)
+        toppers = list(toppers_qs)
+
+        batches_qs = Batch.objects.select_related('course', 'branch').all()
+        if getattr(request.user, 'organization', None):
+            batches_qs = batches_qs.filter(organization=request.user.organization)
+
+        branch_filter = request.GET.get('branch_id') or request.GET.get('branch')
+        batch_filter = request.GET.get('batch_id') or request.GET.get('batch')
+        course_id_filter = request.GET.get('course_id')
+        is_active_param = request.GET.get('is_active')
+        include_empty = request.GET.get('include_empty', '').lower() == 'true'
+
+        if branch_filter:
+            batches_qs = batches_qs.filter(branch_id=branch_filter)
+        if batch_filter:
+            batches_qs = batches_qs.filter(id=batch_filter)
+        if course_id_filter:
+            batches_qs = batches_qs.filter(course_id=course_id_filter)
+        if is_active_param is not None:
+            batches_qs = batches_qs.filter(is_active=is_active_param.lower() == 'true')
 
         if request.user.role == 'student':
-            qs = qs.filter(user=request.user)
+            batches_qs = batches_qs.filter(
+                Q(enrolled_students__user=request.user)
+                | Q(batch_students__student__user=request.user)
+            ).distinct()
+        elif request.user.role == 'parents':
+            batches_qs = batches_qs.filter(
+                Q(enrolled_students__parent_links__parent=request.user)
+                | Q(batch_students__student__parent_links__parent=request.user)
+            ).distinct()
 
-        if request.user.role == 'parents':
-            qs = qs.filter(parent_links__parent=request.user).distinct()
+        # Map each topper to all batches they belong to (primary batch + BatchStudent enrollments)
+        batch_toppers_map = {}
+        unassigned_toppers = []
+        for student in toppers:
+            student_batch_ids = set()
+            if student.batch_id:
+                student_batch_ids.add(student.batch_id)
+            for enrollment in student.batch_enrollments.all():
+                if enrollment.batch_id:
+                    student_batch_ids.add(enrollment.batch_id)
 
-        qs = apply_filters(self, request, qs)
+            if not student_batch_ids:
+                unassigned_toppers.append(student)
+            else:
+                for bid in student_batch_ids:
+                    batch_toppers_map.setdefault(bid, []).append(student)
 
-        return paginate_queryset(qs, request, StudentListSerializer, serializer_context={'request': request})
+        data = []
+        for b in batches_qs:
+            b_toppers = batch_toppers_map.get(b.id, [])
+            if not b_toppers and not include_empty:
+                continue
+            data.append({
+                'batch_id': str(b.id),
+                'batch_name': b.name,
+                'batch_code': b.batch_code,
+                'course_id': str(b.course_id) if b.course_id else None,
+                'course_name': b.course.name if b.course_id else None,
+                'branch_id': str(b.branch_id) if b.branch_id else None,
+                'branch_name': b.branch.name if b.branch_id else None,
+                'group_module': b.group_module,
+                'batch_attempt': b.batch_attempt,
+                'attempt_year': b.attempt_year,
+                'start_date': b.start_date.isoformat() if b.start_date else None,
+                'end_date': b.end_date.isoformat() if b.end_date else None,
+                'is_active': b.is_active,
+                'topper_count': len(b_toppers),
+                'students': StudentListSerializer(
+                    b_toppers, many=True, context={'request': request}
+                ).data,
+            })
+
+        response_payload = {
+            'success': True,
+            'count': len(data),
+            'total_toppers': len(toppers),
+            'data': data,
+        }
+        if unassigned_toppers and not batch_filter:
+            response_payload['unassigned_toppers'] = StudentListSerializer(
+                unassigned_toppers, many=True, context={'request': request}
+            ).data
+
+        return Response(response_payload, status=status.HTTP_200_OK)
 
 
 # ── GET / PATCH  /api/students/<id>/ ─────────────────────────────────────────
@@ -330,6 +465,60 @@ class StudentStatusUpdateView(APIView):
             },
             status=status.HTTP_200_OK,
         )
+
+
+# ── POST / PATCH  /api/students/<id>/topper/ ─────────────────────────────────
+
+class StudentTopperUpdateView(APIView):
+
+    def _update_topper(self, request, student_id):
+        if request.user.role in ('student', 'parents'):
+            return Response(
+                {'success': False, 'message': 'You do not have permission to update topper status.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        student = _get_student(request, student_id)
+        if not student:
+            return _not_found(student_id)
+
+        serializer = StudentTopperUpdateSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(
+                {'success': False, 'errors': serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if 'is_topper' in serializer.validated_data:
+            student.is_topper = serializer.validated_data['is_topper']
+        else:
+            student.is_topper = not student.is_topper
+
+        student.save(update_fields=['is_topper', 'updated_at'])
+
+        message = (
+            'Student marked as topper.'
+            if student.is_topper
+            else 'Student removed from topper list.'
+        )
+        return Response(
+            {
+                'success': True,
+                'message': message,
+                'data': {
+                    'student_id': student.id,
+                    'admission_number': student.admission_number,
+                    'full_name': student.full_name,
+                    'is_topper': student.is_topper,
+                },
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def post(self, request, student_id):
+        return self._update_topper(request, student_id)
+
+    def patch(self, request, student_id):
+        return self._update_topper(request, student_id)
 
 
 # ── POST /api/students/<id>/batch/ ────────────────────────────────────────────

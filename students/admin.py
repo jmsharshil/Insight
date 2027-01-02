@@ -3,9 +3,9 @@ from students.models import *
 
 @admin.register(Student)
 class StudentAdmin(admin.ModelAdmin):
-    list_display = ('id', 'admission_number', 'admission', 'user', 'branch', 'current_batch_name', 'batch', 'roll_number', 'is_active', 'qr_blocked',)
+    list_display = ('id', 'admission_number', 'admission', 'user', 'branch', 'current_batch_name', 'batch', 'roll_number', 'is_active', 'is_topper', 'qr_blocked',)
     search_fields = ('email',)
-    list_filter = ('enrolled_at', 'created_at', 'blood_group', 'status', 'branch', 'dob', 'qr_blocked', 'updated_at',)
+    list_filter = ('enrolled_at', 'created_at', 'blood_group', 'status', 'branch', 'dob', 'is_topper', 'qr_blocked', 'updated_at',)
 
 @admin.register(ParentLink)
 class ParentLinkAdmin(admin.ModelAdmin):
@@ -34,6 +34,6 @@ class StudentStatusHistoryAdmin(admin.ModelAdmin):
 
 @admin.register(StudentProfile)
 class StudentProfileAdmin(admin.ModelAdmin):
-    list_display = ('id', 'admission_number', 'admission', 'user', 'branch', 'current_batch_name', 'batch', 'roll_number', 'is_active', 'qr_blocked',)
+    list_display = ('id', 'admission_number', 'admission', 'user', 'branch', 'current_batch_name', 'batch', 'roll_number', 'is_active', 'is_topper', 'qr_blocked',)
     search_fields = ('email',)
-    list_filter = ('enrolled_at', 'created_at', 'blood_group', 'status', 'branch', 'dob', 'qr_blocked', 'updated_at',)
+    list_filter = ('enrolled_at', 'created_at', 'blood_group', 'status', 'branch', 'dob', 'is_topper', 'qr_blocked', 'updated_at',)

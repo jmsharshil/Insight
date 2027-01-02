@@ -90,6 +90,20 @@ REFERENCE_TYPE_CHOICES = [
 
 STAGE_NEW = 'new'
 
+SCHOLARSHIP_CRITERIA_CHOICES = [
+    ('90_and_above', '90% & Above'),
+    ('85_and_above', '85% & Above'),
+    ('twelfth_tutor_reference', '12th Tutor Reference'),
+    ('student_reference', "Student's Reference"),
+    ('cash_discount', 'Cash Discount'),
+]
+
+SCHOLARSHIP_STATUS_CHOICES = [
+    ('pending', 'Pending Approval'),
+    ('approved', 'Approved'),
+    ('rejected', 'Rejected'),
+]
+
 
 class Lead(models.Model):
 
@@ -127,6 +141,10 @@ class Lead(models.Model):
     reminder_1d_sent = models.BooleanField(default=False)
     reminder_2h_sent = models.BooleanField(default=False)
     last_overdue_reminder_sent = models.DateField(null=True, blank=True)
+    feedback_whatsapp_sent = models.BooleanField(
+        default=False,
+        help_text="True once the counselling_feedback WhatsApp Flow has been sent to this lead.",
+    )
 
     # ── Assignment (manual only — no auto-assignment) ──────────────────────────
     assigned_to = models.ForeignKey(
@@ -235,6 +253,17 @@ class Lead(models.Model):
 
     def __str__(self):
         return f"{self.first_name} {self.surname} | {self.form_type} | {self.current_stage}"
+
+    @property
+    def approved_scholarship_amount(self):
+        """Return approved scholarship amount for this lead, or 0.00 if none/unapproved."""
+        try:
+            scholarship = self.scholarship
+        except LeadScholarship.DoesNotExist:
+            return Decimal('0.00')
+        if scholarship and scholarship.status == 'approved':
+            return Decimal(str(scholarship.total_scholarship_amount or 0)).quantize(Decimal('0.01'))
+        return Decimal('0.00')
 
 
 class LeadAssignmentLog(models.Model):
@@ -1040,5 +1069,165 @@ class LeadFeedback(models.Model):
     def __str__(self):
         who = self.student_name or (f"Lead #{self.lead_id}" if self.lead_id else self.sender_wa_id)
         return f"Feedback ({self.rating}/5) - {who}"
+
+
+class LeadScholarship(models.Model):
+    """
+    Scholarship granted by a counsellor when converting a lead (up to 2 criteria
+    selected from the 5 predefined criteria). Starts in 'pending' status and must
+    be approved by a Super Admin before being deducted from institute fees.
+    """
+    lead = models.OneToOneField(
+        Lead,
+        on_delete=models.CASCADE,
+        related_name='scholarship',
+        help_text="Lead receiving this scholarship request.",
+    )
+    scholarship_1_criteria = models.CharField(
+        max_length=40,
+        choices=SCHOLARSHIP_CRITERIA_CHOICES,
+        blank=True,
+        default='',
+        help_text="First scholarship criterion selected by the counsellor.",
+    )
+    scholarship_1_amount = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        help_text="Scholarship amount for the first criterion.",
+    )
+    scholarship_2_criteria = models.CharField(
+        max_length=40,
+        choices=SCHOLARSHIP_CRITERIA_CHOICES,
+        blank=True,
+        default='',
+        help_text="Optional second scholarship criterion selected by the counsellor.",
+    )
+    scholarship_2_amount = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        help_text="Scholarship amount for the second criterion.",
+    )
+    student_reference_name = models.CharField(
+        max_length=150,
+        blank=True,
+        default='',
+        help_text="Referring student's name (required when 'Student's Reference' criterion is selected).",
+    )
+    total_scholarship_amount = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal('0.00'),
+        help_text="Auto-calculated sum of scholarship_1_amount + scholarship_2_amount.",
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=SCHOLARSHIP_STATUS_CHOICES,
+        default='pending',
+        db_index=True,
+        help_text="Approval status: pending, approved, or rejected by Super Admin.",
+    )
+    note = models.TextField(
+        blank=True,
+        default='',
+        help_text="Counsellor note submitted during lead conversion.",
+    )
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='requested_scholarships',
+    )
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='reviewed_scholarships',
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_note = models.TextField(
+        blank=True,
+        default='',
+        help_text="Optional approval/rejection note from Super Admin.",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'lead_scholarships'
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['status']),
+            models.Index(fields=['created_at']),
+        ]
+
+    def save(self, *args, **kwargs):
+        amt1 = Decimal(str(self.scholarship_1_amount or 0)).quantize(Decimal('0.01'))
+        amt2 = Decimal(str(self.scholarship_2_amount or 0)).quantize(Decimal('0.01'))
+        if not self.scholarship_1_criteria:
+            amt1 = Decimal('0.00')
+        if not self.scholarship_2_criteria:
+            amt2 = Decimal('0.00')
+        if 'student_reference' not in (self.scholarship_1_criteria, self.scholarship_2_criteria):
+            self.student_reference_name = ''
+        else:
+            self.student_reference_name = (self.student_reference_name or '').strip()
+        self.scholarship_1_amount = amt1
+        self.scholarship_2_amount = amt2
+        self.total_scholarship_amount = (amt1 + amt2).quantize(Decimal('0.01'))
+        super().save(*args, **kwargs)
+
+    @property
+    def is_approved(self):
+        return self.status == 'approved'
+
+    @property
+    def applied_amount(self):
+        if self.status == 'approved':
+            return Decimal(str(self.total_scholarship_amount or 0)).quantize(Decimal('0.01'))
+        return Decimal('0.00')
+
+    @property
+    def scholarship_items(self):
+        items = []
+        if self.scholarship_1_criteria and Decimal(str(self.scholarship_1_amount or 0)) > Decimal('0'):
+            item_1 = {
+                'slot': 1,
+                'criteria': self.scholarship_1_criteria,
+                'criteria_display': self.get_scholarship_1_criteria_display(),
+                'amount': Decimal(str(self.scholarship_1_amount)).quantize(Decimal('0.01')),
+            }
+            if self.scholarship_1_criteria == 'student_reference' and self.student_reference_name:
+                item_1['student_reference_name'] = self.student_reference_name
+            items.append(item_1)
+        if self.scholarship_2_criteria and Decimal(str(self.scholarship_2_amount or 0)) > Decimal('0'):
+            item_2 = {
+                'slot': 2,
+                'criteria': self.scholarship_2_criteria,
+                'criteria_display': self.get_scholarship_2_criteria_display(),
+                'amount': Decimal(str(self.scholarship_2_amount)).quantize(Decimal('0.01')),
+            }
+            if self.scholarship_2_criteria == 'student_reference' and self.student_reference_name:
+                item_2['student_reference_name'] = self.student_reference_name
+            items.append(item_2)
+        return items
+
+    @property
+    def discount_reason_text(self):
+        parts = []
+        for item in self.scholarship_items:
+            label = item['criteria_display']
+            if item.get('student_reference_name'):
+                label = f"{label} - {item['student_reference_name']}"
+            parts.append(f"{label} (₹{item['amount']})")
+        if not parts:
+            return ''
+        return f"Scholarship: {' + '.join(parts)}"[:255]
+
+    def __str__(self):
+        return f"Scholarship #{self.id} for Lead #{self.lead_id} — ₹{self.total_scholarship_amount} ({self.status})"
 
 

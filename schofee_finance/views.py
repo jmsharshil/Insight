@@ -387,6 +387,15 @@ def _resolve_admission_and_auto_populate(payload: Dict[str, Any]) -> Tuple[Optio
             "downpayment_amount": Decimal("0"),
         }
 
+    # Normalize discountAmount -> discount_amount if passed at top level or inside loan_terms
+    if "discountAmount" in loan_terms and "discount_amount" not in loan_terms:
+        loan_terms["discount_amount"] = loan_terms.pop("discountAmount")
+    top_discount = payload.get("discount_amount") if payload.get("discount_amount") not in (None, "") else payload.get("discountAmount")
+    if top_discount not in (None, "") and loan_terms.get("discount_amount") in (None, ""):
+        loan_terms["discount_amount"] = top_discount
+    if loan_terms.get("discount_amount") == "":
+        loan_terms["discount_amount"] = None
+
     # Resolve course_id from admission.fee_structure month plan first, then CourseMapping
     if not loan_terms.get("course_id"):
         from schofee_finance.services.course_sync import resolve_schofee_course_for_admission
@@ -890,12 +899,24 @@ class FinanceLoanCreateView(APIView):
       - number_of_emis (default 12)
       - number_of_advance_emi (default 0)
       - downpayment_amount (default 0)
-      - discount_amount / discount_percentage
+      - discount_amount (optional, sent to SchoFee as discountAmount)
     """
     permission_classes = [AllowAny]
 
     def post(self, request):
         parsed_payload = _parse_nested_form_data(request.data)
+        # Support camelCase aliases from frontend/Postman
+        if "discountAmount" in parsed_payload and "discount_amount" not in parsed_payload:
+            parsed_payload["discount_amount"] = parsed_payload["discountAmount"]
+        if parsed_payload.get("discount_amount") == "":
+            parsed_payload["discount_amount"] = None
+        if "downpaymentAmount" in parsed_payload and "downpayment_amount" not in parsed_payload:
+            parsed_payload["downpayment_amount"] = parsed_payload["downpaymentAmount"]
+        if "numberOfEmis" in parsed_payload and "number_of_emis" not in parsed_payload:
+            parsed_payload["number_of_emis"] = parsed_payload["numberOfEmis"]
+        if "numberOfAdvanceEmi" in parsed_payload and "number_of_advance_emi" not in parsed_payload:
+            parsed_payload["number_of_advance_emi"] = parsed_payload["numberOfAdvanceEmi"]
+
         serializer = CreateFinanceLoanSerializer(data=parsed_payload)
         if not serializer.is_valid():
             return Response(
@@ -1004,7 +1025,7 @@ class FinanceLoanCreateView(APIView):
             "number_of_advance_emi": validated_data.get("number_of_advance_emi", 0),
             "downpayment_amount": validated_data.get("downpayment_amount", Decimal("0")),
             "discount_amount": validated_data.get("discount_amount"),
-            "discount_percentage": validated_data.get("discount_percentage"),
+            "discount_percentage": None,
         }
 
         try:
@@ -1874,6 +1895,55 @@ class FinanceBankStatementReuploadView(APIView):
 
 # ── Reports, Loan 360 & CAM Readiness Views ──────────────────────────────────
 
+_POST_REPORT_STATUSES = {
+    FinanceApplicationStatus.EVALUATION_PROCESSING,
+    FinanceApplicationStatus.OFFERS_READY,
+    FinanceApplicationStatus.PAYMENT_PENDING,
+    FinanceApplicationStatus.PAYMENT_PAID,
+    FinanceApplicationStatus.SUBMITTED,
+    FinanceApplicationStatus.ENROLLED,
+    FinanceApplicationStatus.REJECTED,
+}
+
+
+def _sync_report_statuses(
+    finance_app: FinanceApplication,
+    *,
+    credit_status: Optional[str] = None,
+    banking_status: Optional[str] = None,
+) -> None:
+    """
+    Sync credit_status / banking_status (and application status when still in early stages)
+    from live SchoFee polling responses (reports / loan360 / camready), so DB status stays
+    accurate even when SchoFee webhooks are delayed or not configured.
+    """
+    update_fields: List[str] = []
+
+    if credit_status and finance_app.credit_status != credit_status:
+        finance_app.credit_status = credit_status
+        update_fields.append("credit_status")
+
+    if banking_status and finance_app.banking_status != banking_status:
+        finance_app.banking_status = banking_status
+        update_fields.append("banking_status")
+
+    if finance_app.status not in _POST_REPORT_STATUSES:
+        if banking_status in ("READY", "NOT_REQUIRED") and finance_app.credit_status in ("READY", "NO_HIT"):
+            if finance_app.status != FinanceApplicationStatus.BANKING_READY:
+                finance_app.status = FinanceApplicationStatus.BANKING_READY
+                update_fields.append("status")
+        elif credit_status in ("READY", "NO_HIT") and finance_app.status in (
+            FinanceApplicationStatus.OTP_VERIFIED,
+            FinanceApplicationStatus.CREDIT_PROCESSING,
+        ):
+            finance_app.status = FinanceApplicationStatus.CREDIT_READY
+            update_fields.append("status")
+
+    if update_fields:
+        update_fields.append("updated_at")
+        finance_app.save(update_fields=update_fields)
+
+
 class FinanceStudentReportsView(APIView):
     """
     Lists student credit, banking, and underwriting reports.
@@ -1890,6 +1960,13 @@ class FinanceStudentReportsView(APIView):
 
         try:
             res = pipeline_service.client.list_student_reports(finance_app.schofee_student_id)
+            reports = res.get("studentReports") or res.get("items") or []
+            report_types = {r.get("reportType") for r in reports if isinstance(r, dict)}
+            _sync_report_statuses(
+                finance_app,
+                credit_status="READY" if 1 in report_types else None,
+                banking_status="READY" if 3 in report_types else None,
+            )
             return Response({"success": True, "data": res}, status=status.HTTP_200_OK)
         except SchoFeeAPIError as e:
             return _handle_schofee_error(e)
@@ -1916,6 +1993,20 @@ class FinanceLoan360DetailView(APIView):
 
         try:
             res = pipeline_service.client.get_loan_360_detail(finance_app.schofee_loan_app_id)
+
+            # Sync credit & banking report statuses from live Loan 360 flags
+            synced_credit = "READY" if res.get("isCreditReportFetched") else None
+            if res.get("isBankingReportFetched"):
+                synced_banking = "READY"
+            elif res.get("isBankingReportRequired") is False:
+                synced_banking = "NOT_REQUIRED"
+            else:
+                synced_banking = None
+            _sync_report_statuses(
+                finance_app,
+                credit_status=synced_credit,
+                banking_status=synced_banking,
+            )
 
             # Check CIBIL < 700 or lender rejection status in Loan 360
             stu_detail = res.get("studentDetail") or {}
@@ -1957,6 +2048,31 @@ class FinanceCAMReadyCheckView(APIView):
             res = pipeline_service.client.check_cam_readiness(
                 loan_application_id=finance_app.schofee_loan_app_id,
                 student_id=finance_app.schofee_student_id,
+            )
+            # Sync credit & banking statuses from CAM readiness report list
+            synced_credit = None
+            synced_banking = None
+            for rep in res.get("reports") or []:
+                if not isinstance(rep, dict):
+                    continue
+                r_type = str(rep.get("reportType") or "").lower()
+                r_status = str(rep.get("status") or "").strip().lower()
+                mapped = None
+                if r_status == "completed":
+                    mapped = "READY"
+                elif r_status == "failed":
+                    mapped = "FAILED"
+                elif r_status == "not required":
+                    mapped = "NOT_REQUIRED"
+                if mapped:
+                    if "credit" in r_type:
+                        synced_credit = mapped
+                    elif "bank" in r_type:
+                        synced_banking = mapped
+            _sync_report_statuses(
+                finance_app,
+                credit_status=synced_credit,
+                banking_status=synced_banking,
             )
             return Response({"success": True, "data": res}, status=status.HTTP_200_OK)
         except SchoFeeAPIError as e:

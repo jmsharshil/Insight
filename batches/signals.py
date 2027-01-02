@@ -14,10 +14,10 @@ def update_subject_total_hours(sender, instance, created=False, **kwargs):
 @receiver(post_delete, sender=Chapter)
 def update_subject_total_hours_on_delete(sender, instance, **kwargs):
     """Update subject's total_hours when a chapter is deleted."""
-    if instance.subject and instance.subject.pk:
-        # Refresh the subject instance from DB in case it was deleted (though unlikely)
+    if instance.subject_id:
+        # Refresh the subject instance from DB in case it was cascade-deleted
         try:
-            subject = Subject.objects.get(pk=instance.subject.pk)
+            subject = Subject.objects.get(pk=instance.subject_id)
             subject.update_total_hours()
         except Subject.DoesNotExist:
             pass

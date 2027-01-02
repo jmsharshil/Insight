@@ -274,15 +274,10 @@ class CreateFinanceLoanSerializer(serializers.Serializer):
     number_of_advance_emi = serializers.IntegerField(required=False, default=0, min_value=0)
     downpayment_amount = serializers.DecimalField(required=False, default=Decimal("0"), max_digits=12, decimal_places=2, min_value=0)
     discount_amount = serializers.DecimalField(required=False, allow_null=True, max_digits=12, decimal_places=2, min_value=0)
-    discount_percentage = serializers.DecimalField(required=False, allow_null=True, max_digits=5, decimal_places=2, min_value=0, max_value=100)
 
     def validate(self, attrs):
         if not attrs.get("admission_id") and not attrs.get("schofee_student_id"):
             raise serializers.ValidationError("Either admission_id or schofee_student_id must be provided.")
-        disc_amt = attrs.get("discount_amount")
-        disc_pct = attrs.get("discount_percentage")
-        if disc_amt is not None and disc_pct is not None:
-            raise serializers.ValidationError("Provide either discount_amount OR discount_percentage, never both.")
         return attrs
 
 
@@ -407,6 +402,12 @@ def compute_finance_resume_step(finance_app: FinanceApplication) -> dict:
             "next_action": "Complete or check credit report status.",
         }
     if status_val in (FinanceApplicationStatus.CREDIT_READY, FinanceApplicationStatus.BANKING_PROCESSING):
+        if finance_app.banking_status == "NOT_REQUIRED":
+            return {
+                "resume_step": "OFFER_EVALUATION",
+                "is_completed": False,
+                "next_action": "Banking report not required; trigger offer evaluation via /offer-evaluations/.",
+            }
         if finance_app.banking_status == "PROCESSING":
             return {
                 "resume_step": "BANKING_REPORT_POLL",
@@ -483,6 +484,7 @@ class FinanceApplicationDetailSerializer(serializers.ModelSerializer):
             "number_of_emis",
             "number_of_advance_emi",
             "downpayment_amount",
+            "discount_amount",
             "estimated_emi_amount",
             # Extended flow fields
             "credit_request_id",

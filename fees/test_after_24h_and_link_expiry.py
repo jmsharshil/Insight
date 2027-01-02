@@ -172,10 +172,20 @@ class After24HourFeeAndLinkExpiryTest(TestCase):
         self.assertEqual(student_fee.total_amount, Decimal('53000.00'))
         self.assertEqual(student_fee.amount_due, Decimal('43000.00'))
 
-        # WhatsApp expiry alert sent once using student_payment_link_expired template with updated 43,000 remaining
-        self.assertEqual(mock_wa.call_count, 1)
-        wa_kwargs = mock_wa.call_args.kwargs
-        self.assertEqual(wa_kwargs.get('template_name'), 'student_payment_link_expired')
+        # Both WhatsApp alerts sent once: fee increased (any mode) + expired link
+        self.assertEqual(mock_wa.call_count, 2)
+        wa_by_tpl = {c.kwargs.get('template_name'): c.kwargs for c in mock_wa.call_args_list}
+        self.assertIn('student_fee_increased_after_24h', wa_by_tpl)
+        self.assertIn('student_payment_link_expired', wa_by_tpl)
+
+        inc_kwargs = wa_by_tpl['student_fee_increased_after_24h']
+        self.assertEqual(inc_kwargs.get('language_code'), 'en')
+        self.assertEqual(
+            [p['text'] for p in inc_kwargs['components'][0]['parameters']],
+            ['Riya Shah', '50,000', '53,000', '43,000'],
+        )
+
+        wa_kwargs = wa_by_tpl['student_payment_link_expired']
         self.assertEqual(wa_kwargs.get('language_code'), 'en')
         body_params = [p['text'] for p in wa_kwargs['components'][0]['parameters']]
         self.assertEqual(body_params, ['Riya Shah', '40,000', '43,000'])
@@ -183,9 +193,9 @@ class After24HourFeeAndLinkExpiryTest(TestCase):
         self.assertIn('expired', wa_body.lower())
         self.assertIn('43,000', wa_body)
 
-        # Duplicate webhook does NOT re-send WhatsApp
+        # Duplicate webhook does NOT re-send either WhatsApp
         process_payment_link_cancelled_event(expired_webhook)
-        self.assertEqual(mock_wa.call_count, 1)
+        self.assertEqual(mock_wa.call_count, 2)
 
         # 3) Student generates new link -> 43,000 with 15-day expiry
         mock_create_link.reset_mock()
@@ -308,9 +318,10 @@ class After24HourFeeAndLinkExpiryTest(TestCase):
         self.assertEqual(link_entries[0]['status'], 'expired')
         self.assertEqual(link_entries[1]['status'], 'payment_pending')
 
+    @patch('chat.notifications.send_whatsapp_with_fallback')
     @patch('core.utils.notify_users_by_role')
     @patch('core.sender.send_email')
-    def test_case_c_cash_cheque_24h_escalation_and_in_time_pending_protection(self, mock_email, mock_notify):
+    def test_case_c_cash_cheque_24h_escalation_and_in_time_pending_protection(self, mock_email, mock_notify, mock_wa):
         admission, student, student_fee = self._create_enrolled_token_student()
 
         # Submit cash proof of 40,000 BEFORE 24h deadline
@@ -329,14 +340,16 @@ class After24HourFeeAndLinkExpiryTest(TestCase):
         student_fee.save(update_fields=['token_paid_at'])
         Payment.objects.filter(pk=cash_payment_id).update(created_at=token_time + timedelta(hours=10))
 
-        # While pending approval, fee MUST NOT escalate
+        # While pending approval, fee MUST NOT escalate and NO fee-increase WhatsApp is sent
         escalated = sync_student_fee_after_24_hours(student_fee)
         self.assertFalse(escalated)
+        self.assertEqual(mock_wa.call_count, 0)
         student_fee.refresh_from_db()
         self.assertEqual(student_fee.total_amount, Decimal('50000.00'))
         self.assertEqual(student_fee.amount_due, Decimal('40000.00'))
 
-        # If that pending cash payment is rejected after 24h, fee immediately escalates to 53,000 (43,000 remaining)!
+        # If that pending cash payment is rejected after 24h, fee immediately escalates to 53,000 (43,000 remaining)
+        # AND student is notified via WhatsApp (even with Cash mode and no Razorpay link!)
         rej_res = self.admin_client.post(
             f'/api/v1/payments/{cash_payment_id}/verify/',
             {'status': 'rejected', 'note': 'Invalid cash receipt'},
@@ -347,6 +360,23 @@ class After24HourFeeAndLinkExpiryTest(TestCase):
         self.assertTrue(student_fee.after_24h_fee_applied)
         self.assertEqual(student_fee.total_amount, Decimal('53000.00'))
         self.assertEqual(student_fee.amount_due, Decimal('43000.00'))
+
+        # Verify fee-increase WhatsApp sent once with student_fee_increased_after_24h template
+        fee_inc_calls = [
+            c for c in mock_wa.call_args_list
+            if c.kwargs.get('template_name') == 'student_fee_increased_after_24h'
+        ]
+        self.assertEqual(len(fee_inc_calls), 1)
+        inc_params = [p['text'] for p in fee_inc_calls[0].kwargs['components'][0]['parameters']]
+        self.assertEqual(inc_params, ['Riya Shah', '50,000', '53,000', '43,000'])
+
+        # Calling sync again is idempotent and does NOT re-send WhatsApp
+        self.assertFalse(sync_student_fee_after_24_hours(student_fee))
+        fee_inc_calls_after = [
+            c for c in mock_wa.call_args_list
+            if c.kwargs.get('template_name') == 'student_fee_increased_after_24h'
+        ]
+        self.assertEqual(len(fee_inc_calls_after), 1)
 
         # Next cash submission defaults to 43,000
         resubmit = self.student_client.post('/api/v1/fees/my-fees/', {
@@ -388,7 +418,9 @@ class After24HourFeeAndLinkExpiryTest(TestCase):
         student_fee.refresh_from_db()
         self.assertEqual(student_fee.total_amount, Decimal('53000.00'))
         self.assertEqual(student_fee.amount_due, Decimal('43000.00'))
-        self.assertEqual(mock_wa.call_count, 1)
+        self.assertEqual(mock_wa.call_count, 2)
+        tpls = {c.kwargs.get('template_name') for c in mock_wa.call_args_list}
+        self.assertEqual(tpls, {'student_fee_increased_after_24h', 'student_payment_link_expired'})
 
         # Legacy admission created before expire_by tracking MUST NOT receive expiry WhatsApp
         legacy_adm = Admission.objects.create(
@@ -507,7 +539,8 @@ class After24HourFeeAndLinkExpiryTest(TestCase):
         second_delta = mock_create_link.call_args.kwargs['expire_by'] - int(timezone.now().timestamp())
         self.assertTrue(58 * 60 <= second_delta <= 62 * 60, f"Expected ~60m (1h) expiry, got {second_delta}s")
 
-    def test_remaining_fee_receipt_shows_full_payment_not_installment(self):
+    @patch('chat.notifications.send_whatsapp_with_fallback')
+    def test_remaining_fee_receipt_shows_full_payment_not_installment(self, mock_wa):
         from fees.pdf_services import resolve_receipt_payment_type_and_installment, _reportlab_receipt_pdf
         from fees.utils import update_student_fee_status, create_installment_plan_from_fee_structure
         from django.template.loader import get_template

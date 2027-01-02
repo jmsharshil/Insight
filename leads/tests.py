@@ -203,7 +203,7 @@ class ContactFormBrochureWhatsAppTests(TestCase):
         brochure_kwargs = mock_wa.call_args_list[0].kwargs
         self.assertEqual(brochure_kwargs['to'], '9876543210')
         self.assertEqual(brochure_kwargs['template_name'], 'contact_form_brochure__')
-        self.assertEqual(brochure_kwargs['language_code'], 'en_US')
+        self.assertEqual(brochure_kwargs['language_code'], 'en')
         self.assertEqual(
             brochure_kwargs['components'],
             [
@@ -310,44 +310,28 @@ class ContactFormBrochureWhatsAppTests(TestCase):
         self.assertEqual(lead.current_stage, 'visited')
         self.assertTrue(lead.is_visited)
         self.assertIsNone(lead.converted_at)
+        self.assertFalse(lead.feedback_whatsapp_sent)
 
         student_calls = [
             call.kwargs for call in mock_wa.call_args_list
             if call.kwargs.get('to') == '9876543215'
         ]
-        self.assertEqual(len(student_calls), 4)
+        # Exact order on inquiry submission: brochure (0s) -> video (3s) -> admission (6s), NO feedback
+        self.assertEqual(len(student_calls), 3)
         self.assertEqual(
             [c['template_name'] for c in student_calls],
             [
-                'admission_process',
                 'contact_form_brochure__',
                 'contact_form_video_',
-                'counselling_feedback',
+                'admission_process',
             ],
         )
         self.assertEqual(student_calls[0].get('delay_seconds', 0), 0)
+        self.assertEqual(student_calls[0]['language_code'], 'en')
         self.assertEqual(student_calls[1]['delay_seconds'], 3)
+        self.assertEqual(student_calls[1]['language_code'], 'en_US')
         self.assertEqual(student_calls[2]['delay_seconds'], 6)
-        self.assertEqual(student_calls[3]['delay_seconds'], 9)
-        self.assertEqual(student_calls[3]['language_code'], 'en')
-        self.assertEqual(
-            student_calls[3]['components'],
-            [
-                {
-                    'type': 'button',
-                    'sub_type': 'flow',
-                    'index': '0',
-                    'parameters': [
-                        {
-                            'type': 'action',
-                            'action': {
-                                'flow_token': f'lead_feedback_{lead.id}',
-                            },
-                        }
-                    ],
-                }
-            ],
-        )
+        self.assertEqual(student_calls[2]['language_code'], 'en')
 
     def test_lead_status_change_to_converted_sends_no_whatsapp(self):
         from unittest.mock import patch
@@ -441,6 +425,148 @@ class ContactFormBrochureWhatsAppTests(TestCase):
         self.assertEqual(contact_lead.current_stage, 'converted')
         self.assertIsNotNone(contact_lead.converted_at)
         mock_wa2.assert_not_called()
+
+    def test_feedback_whatsapp_sent_once_on_followup_or_converted_when_counsellor_assigned(self):
+        from unittest.mock import patch
+
+        organization = Organization.objects.create(name='Feedback Stage Org')
+        admin = User.objects.create_user(
+            username='fb-stage-admin',
+            email='fb-stage-admin@example.com',
+            password='password',
+            role='super_admin',
+            organization=organization,
+        )
+        counsellor = User.objects.create_user(
+            username='fb-counsellor',
+            email='fb-counsellor@example.com',
+            password='password',
+            role='counsellor',
+            organization=organization,
+        )
+        telecaller = User.objects.create_user(
+            username='fb-telecaller',
+            email='fb-telecaller@example.com',
+            password='password',
+            role='tele_caller',
+            organization=organization,
+        )
+
+        # Case 1: Inquiry lead with counsellor assigned:
+        # visited -> follow_up sends feedback ONCE; follow_up -> converted does NOT re-send.
+        inquiry_lead = Lead.objects.create(
+            form_type='inquiry',
+            first_name='Aarav',
+            surname='Joshi',
+            phone_student='9876543301',
+            course='cseet',
+            consent=True,
+            current_stage='visited',
+            is_visited=True,
+            assigned_to=counsellor,
+            counsellor=counsellor,
+        )
+        with patch('chat.notifications.send_whatsapp_with_fallback', return_value='task-fb-1') as mock_wa, \
+             patch('core.sender.send_email'), \
+             patch('core.utils.notify_users_by_role'), \
+             patch('chat.notifications.send_system_notification'):
+            req_fu = APIRequestFactory().patch(
+                f'/api/v1/leads/{inquiry_lead.id}/status/',
+                {'stage': 'follow_up', 'followup_date': '2027-01-05T11:00:00Z', 'note': 'Follow up scheduled'},
+                format='json',
+            )
+            force_authenticate(req_fu, user=admin)
+            resp_fu = LeadStatusUpdateView.as_view()(req_fu, lead_id=inquiry_lead.id)
+
+            self.assertEqual(resp_fu.status_code, 200, resp_fu.data)
+            inquiry_lead.refresh_from_db()
+            self.assertTrue(inquiry_lead.feedback_whatsapp_sent)
+            self.assertEqual(mock_wa.call_count, 1)
+            self.assertEqual(mock_wa.call_args.kwargs['template_name'], 'counselling_feedback')
+            self.assertEqual(mock_wa.call_args.kwargs['to'], '9876543301')
+            self.assertEqual(mock_wa.call_args.kwargs['delay_seconds'], 0)
+
+            # Now move follow_up -> converted: feedback must NOT be sent again!
+            mock_wa.reset_mock()
+            req_conv = APIRequestFactory().patch(
+                f'/api/v1/leads/{inquiry_lead.id}/status/',
+                {'stage': 'converted', 'note': 'Confirmed admission'},
+                format='json',
+            )
+            force_authenticate(req_conv, user=admin)
+            resp_conv = LeadStatusUpdateView.as_view()(req_conv, lead_id=inquiry_lead.id)
+
+            self.assertEqual(resp_conv.status_code, 200, resp_conv.data)
+            mock_wa.assert_not_called()
+
+        # Case 2: Contact lead with counsellor assigned moving directly visited -> converted
+        # sends counselling_feedback ONCE (and does NOT send admission_process).
+        contact_with_counsellor = Lead.objects.create(
+            form_type='contact',
+            first_name='Meera',
+            surname='Desai',
+            phone_student='9876543302',
+            course='cseet',
+            consent=True,
+            current_stage='visited',
+            assigned_to=counsellor,
+        )
+        with patch('chat.notifications.send_whatsapp_with_fallback', return_value='task-fb-2') as mock_wa2, \
+             patch('core.sender.send_email'), \
+             patch('core.utils.notify_users_by_role'), \
+             patch('chat.notifications.send_system_notification'):
+            req_direct = APIRequestFactory().patch(
+                f'/api/v1/leads/{contact_with_counsellor.id}/status/',
+                {'stage': 'converted', 'note': 'Direct conversion'},
+                format='json',
+            )
+            force_authenticate(req_direct, user=admin)
+            resp_direct = LeadStatusUpdateView.as_view()(req_direct, lead_id=contact_with_counsellor.id)
+
+        self.assertEqual(resp_direct.status_code, 200, resp_direct.data)
+        contact_with_counsellor.refresh_from_db()
+        self.assertTrue(contact_with_counsellor.feedback_whatsapp_sent)
+        self.assertEqual(mock_wa2.call_count, 1)
+        self.assertEqual(mock_wa2.call_args.kwargs['template_name'], 'counselling_feedback')
+
+        # Case 3: Lead with ONLY a telecaller (no counsellor assigned) moving to follow_up
+        # and then converted sends NO feedback WhatsApp.
+        tele_lead = Lead.objects.create(
+            form_type='contact',
+            first_name='Karan',
+            surname='Patel',
+            phone_student='9876543303',
+            course='cseet',
+            consent=True,
+            current_stage='contacted',
+            assigned_to=telecaller,
+            tele_caller=telecaller,
+        )
+        with patch('chat.notifications.send_whatsapp_with_fallback', return_value='task-fb-3') as mock_wa3, \
+             patch('core.sender.send_email'), \
+             patch('core.utils.notify_users_by_role'), \
+             patch('chat.notifications.send_system_notification'):
+            req_t1 = APIRequestFactory().patch(
+                f'/api/v1/leads/{tele_lead.id}/status/',
+                {'stage': 'follow_up', 'followup_date': '2027-01-06T11:00:00Z', 'note': 'Call back'},
+                format='json',
+            )
+            force_authenticate(req_t1, user=admin)
+            resp_t1 = LeadStatusUpdateView.as_view()(req_t1, lead_id=tele_lead.id)
+            self.assertEqual(resp_t1.status_code, 200, resp_t1.data)
+
+            req_t2 = APIRequestFactory().patch(
+                f'/api/v1/leads/{tele_lead.id}/status/',
+                {'stage': 'converted', 'note': 'Converted without counsellor'},
+                format='json',
+            )
+            force_authenticate(req_t2, user=admin)
+            resp_t2 = LeadStatusUpdateView.as_view()(req_t2, lead_id=tele_lead.id)
+            self.assertEqual(resp_t2.status_code, 200, resp_t2.data)
+
+        tele_lead.refresh_from_db()
+        self.assertFalse(tele_lead.feedback_whatsapp_sent)
+        mock_wa3.assert_not_called()
 
 
 class LeadFeedbackWebhookAndAPITests(TestCase):
@@ -681,7 +807,7 @@ class LeadFeedbackWebhookAndAPITests(TestCase):
         self.assertEqual(resp.status_code, 200)
         fb = LeadFeedback.objects.get(wa_message_id='wamid.feedback.meta.builder.001')
         self.assertEqual(fb.lead_id, lead.id)
-        self.assertEqual(fb.student_name, 'Tulsi kerai')
+        self.assertEqual(fb.student_name, 'Tulsi Kerai')
         self.assertEqual(fb.mobile, '7490021566')
         self.assertEqual(fb.feedback_by, 'student')
         self.assertEqual(fb.counsellor_name, 'Sgehhd')
@@ -694,4 +820,74 @@ class LeadFeedbackWebhookAndAPITests(TestCase):
         self.assertEqual(fb.rating, 3)
         self.assertEqual(fb.recommend, '')
         self.assertEqual(fb.suggestion, 'Jdjdjdn')
+
+    def test_webhook_questions_only_flow_autofills_lead_and_assigned_counsellor(self):
+        import json
+        from unittest.mock import patch
+        from django.test import Client, override_settings
+
+        organization = Organization.objects.create(name='Questions Only Org')
+        counsellor = User.objects.create_user(
+            username='assigned-counsellor',
+            email='assigned-counsellor@example.com',
+            password='password',
+            name='Priya Sharma',
+            role='counsellor',
+            organization=organization,
+        )
+        lead = Lead.objects.create(
+            form_type='inquiry',
+            first_name='Dev',
+            surname='Patel',
+            phone_student='9876543399',
+            course='cs_executive',
+            consent=True,
+            current_stage='follow_up',
+            assigned_to=counsellor,
+            counsellor=counsellor,
+        )
+
+        # Questions-only WhatsApp Flow response (no student_name, mobile, feedback_by, counsellor, or course)
+        questions_only_response = {
+            "flow_token": f"lead_feedback_{lead.id}",
+            "knowledge": "5",
+            "clarity": "4",
+            "fees": "5",
+            "communication": "5",
+            "doubts": "4",
+            "overall": "5",
+            "remarks": "Great counselling session!",
+        }
+        payload = self._meta_flow_payload(
+            sender_from='919876543399',
+            sender_name='Dev WA',
+            msg_id='wamid.feedback.questions.only.001',
+            response_dict=questions_only_response,
+        )
+
+        client = Client()
+        with override_settings(WHATSAPP_CRM_WEBHOOK_URL=''), \
+             patch('chat.webhook.WhatsAppWebhookView._mark_as_read'), \
+             patch('auditlog.blob_service.upload_log_file', create=True):
+            resp = client.post(
+                '/api/v1/whatsapp/webhook/',
+                data=json.dumps(payload),
+                content_type='application/json',
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        fb = LeadFeedback.objects.get(wa_message_id='wamid.feedback.questions.only.001')
+        self.assertEqual(fb.lead_id, lead.id)
+        self.assertEqual(fb.student_name, 'Dev Patel')
+        self.assertEqual(fb.mobile, '9876543399')
+        self.assertEqual(fb.counsellor_name, 'Priya Sharma')
+        self.assertEqual(fb.course, 'executive')
+        self.assertEqual(fb.feedback_by, '')
+        self.assertEqual(fb.knowledge_rating, 5)
+        self.assertEqual(fb.clarity_rating, 4)
+        self.assertEqual(fb.fees_rating, 5)
+        self.assertEqual(fb.communication_rating, 5)
+        self.assertEqual(fb.doubts_rating, 4)
+        self.assertEqual(fb.rating, 5)
+        self.assertEqual(fb.suggestion, 'Great counselling session!')
 

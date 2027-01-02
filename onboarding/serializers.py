@@ -419,9 +419,14 @@ class AdmissionListSerializer(serializers.ModelSerializer):
     twelfth_medium_display = serializers.CharField(source="get_twelfth_medium_display", read_only=True)
     twelfth_board_display = serializers.CharField(source="get_twelfth_board_display", read_only=True)
     fee_structure_display = serializers.CharField(source="get_fee_structure_display", read_only=True)
+    fee_structure_name = serializers.CharField(source="fee_structure.name", read_only=True, allow_null=True)
     payment_type_display = serializers.CharField(source="get_payment_type_display", read_only=True)
     payment_choice_display = serializers.CharField(source="get_payment_choice_display", read_only=True)
     icsi_fees_payment_display = serializers.CharField(source="get_icsi_fees_payment_display", read_only=True)
+    original_total_fees = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    scholarship_amount = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    scholarship = serializers.SerializerMethodField()
+    fee_breakdown = serializers.SerializerMethodField()
     total_fees = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     paid_amount = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     remaining_fees = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
@@ -445,6 +450,16 @@ class AdmissionListSerializer(serializers.ModelSerializer):
             return obj.school.name
         return obj.school_name_manual or None
 
+    def get_scholarship(self, obj):
+        sch = obj.scholarship
+        if sch is None:
+            return None
+        from leads.serializers import LeadScholarshipSerializer
+        return LeadScholarshipSerializer(sch).data
+
+    def get_fee_breakdown(self, obj):
+        return obj.fee_breakdown
+
     def get_payment_history(self, obj):
         request = self.context.get('request')
         return obj.get_payment_history_list(request=request)
@@ -454,8 +469,9 @@ class AdmissionListSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'admission_code', 'branch', 'first_name', 'surname', 'email', 'phone_student', 'phone_father', 'phone_father_2', 'phone_mother', 'mother_phone',
             'gender', 'gender_display',
-            'course', 'batch_attempt', 'attempt_year', 'fee_structure', 'payment_type', 'payment_choice', 'payment_choice_display', 'icsi_fees_payment', 'status', 'status_display', 'location',
+            'course', 'batch_attempt', 'attempt_year', 'fee_structure', 'fee_structure_name', 'payment_type', 'payment_choice', 'payment_choice_display', 'icsi_fees_payment', 'status', 'status_display', 'location',
             'assigned_counsellor', 'note', 'submitted_at',
+            'original_total_fees', 'scholarship_amount', 'scholarship', 'fee_breakdown',
             'total_fees', 'paid_amount', 'remaining_fees',
             'icsi_registration_fees', 'icsi_exam_fees', 'icsi_discount_percent',
             'icsi_fees_total', 'icsi_fees_paid', 'icsi_fees_remaining', 'icsi_fees_status',
@@ -484,9 +500,14 @@ class AdmissionDetailSerializer(serializers.ModelSerializer):
     twelfth_board_display = serializers.CharField(source="get_twelfth_board_display", read_only=True)
     status_display = serializers.CharField(source="get_status_display", read_only=True)
     fee_structure_display = serializers.CharField(source="get_fee_structure_display", read_only=True)
+    fee_structure_name = serializers.CharField(source="fee_structure.name", read_only=True, allow_null=True)
     payment_type_display = serializers.CharField(source="get_payment_type_display", read_only=True)
     payment_choice_display = serializers.CharField(source="get_payment_choice_display", read_only=True)
     icsi_fees_payment_display = serializers.CharField(source="get_icsi_fees_payment_display", read_only=True)
+    original_total_fees = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    scholarship_amount = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    scholarship = serializers.SerializerMethodField()
+    fee_breakdown = serializers.SerializerMethodField()
     total_fees = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     paid_amount = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     remaining_fees = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
@@ -509,6 +530,16 @@ class AdmissionDetailSerializer(serializers.ModelSerializer):
         if obj.school_id and obj.school:
             return obj.school.name
         return obj.school_name_manual or None
+
+    def get_scholarship(self, obj):
+        sch = obj.scholarship
+        if sch is None:
+            return None
+        from leads.serializers import LeadScholarshipSerializer
+        return LeadScholarshipSerializer(sch).data
+
+    def get_fee_breakdown(self, obj):
+        return obj.fee_breakdown
     combo_future_batch_attempt = serializers.SerializerMethodField()
     combo_future_attempt_year = serializers.SerializerMethodField()
     schofee_month_plans = serializers.SerializerMethodField()
@@ -587,6 +618,34 @@ class AdmissionUpdateSerializer(serializers.ModelSerializer):
             else:
                 mutable['branch'] = raw_branch
             mutable.pop('branch_id', None)
+
+        has_fs = 'fee_structure' in mutable
+        has_fs_id = 'fee_structure_id' in mutable
+        if has_fs or has_fs_id:
+            raw_fs = mutable.get('fee_structure')
+            if raw_fs in (None, '', 'null', 'undefined') and has_fs_id:
+                raw_fs = mutable.get('fee_structure_id')
+            if isinstance(raw_fs, dict):
+                raw_fs = raw_fs.get('id') or raw_fs.get('pk') or raw_fs.get('name')
+            if raw_fs in (None, '', 'null', 'undefined'):
+                mutable.pop('fee_structure', None)
+            else:
+                raw_fs_str = str(raw_fs).strip()
+                resolved_fs_id = raw_fs_str
+                import uuid as _uuid
+                try:
+                    _uuid.UUID(raw_fs_str)
+                except (ValueError, TypeError, AttributeError):
+                    from fees.models import FeeStructure
+                    matched_fs = (
+                        FeeStructure.objects.filter(name__iexact=raw_fs_str, is_active=True)
+                        .order_by('-created_at')
+                        .first()
+                    )
+                    if matched_fs is not None:
+                        resolved_fs_id = str(matched_fs.id)
+                mutable['fee_structure'] = resolved_fs_id
+            mutable.pop('fee_structure_id', None)
         return super().to_internal_value(mutable)
 
     def validate_branch(self, value):

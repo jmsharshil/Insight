@@ -179,7 +179,7 @@ class StudentListSerializer(serializers.ModelSerializer):
             'id', 'admission_number', 'full_name', 'email', 'phone_student',
             'course', 'group_module', 'batch_attempt',
             'branch', 'branch_name', 'batch_name', 'enrolled_batches',
-            'status', 'status_display', 'enrolled_at', 'photo_url', 'qr_image_url',
+            'status', 'status_display', 'is_topper', 'enrolled_at', 'photo_url', 'qr_image_url',
             'gender_display', 'blood_group_display', 'emergency_contact_relationship_display']
         
          
@@ -296,7 +296,7 @@ class StudentSelfProfileSerializer(serializers.ModelSerializer):
             'emergency_contact_name', 'emergency_contact_phone', 'emergency_contact_relationship',
             'course', 'group_module', 'batch_attempt', 'qualification', 'location',
             'branch', 'current_batch_name', 'enrolled_batches',
-            'photo_url', 'status', 'status_display', 'enrolled_at',
+            'photo_url', 'status', 'status_display', 'is_topper', 'enrolled_at',
             'parent_links', 'id_card', 'id_card_ready',
          'gender_display', 'blood_group_display', 'emergency_contact_relationship_display', 'status_display']
 
@@ -345,6 +345,12 @@ class StudentUpdateSerializer(serializers.ModelSerializer):
 class StudentStatusUpdateSerializer(serializers.Serializer):
     status = serializers.ChoiceField(choices=STUDENT_STATUS_CHOICES)
     reason = serializers.CharField(required=False, allow_blank=True)
+
+
+# ── Student Topper Update Serializer ─────────────────────────────────────────
+
+class StudentTopperUpdateSerializer(serializers.Serializer):
+    is_topper = serializers.BooleanField(required=False)
 
 
 # ── Inventory Issue Create Serializer ─────────────────────────────────────────

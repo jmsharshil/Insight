@@ -1,6 +1,7 @@
+from django import forms
 from django.contrib import admin
 from django.contrib import messages
-from django.db import models as db_models
+from django.db import models as db_models, transaction
 from django.db.models import ProtectedError
 from batches.models import *
 
@@ -85,12 +86,78 @@ class CourseLevelAdmin(admin.ModelAdmin):
     search_fields = ('name',)
     list_filter = ('course', 'course_type', 'organization', 'is_active',)
 
+class SyllabusAdminForm(forms.ModelForm):
+    existing_syllabus = forms.ModelChoiceField(
+        queryset=Syllabus.objects.select_related('level', 'level__course').order_by(
+            'level__course__name', 'level__name', 'name'
+        ),
+        required=False,
+        label='Existing syllabus',
+        help_text=(
+            'Optional: select an existing syllabus to copy its active modules, '
+            'subjects, and chapters into this new syllabus.'
+        ),
+    )
+
+    class Meta:
+        model = Syllabus
+        fields = '__all__'
+
+
 @admin.register(Syllabus)
 class SyllabusAdmin(admin.ModelAdmin):
     list_display = ('id', 'organization', 'level', 'name', 'year', 'is_active', 'created_at', 'subject_count', 'batch_count',)
     search_fields = ('name',)
     list_filter = ('level', 'year', 'organization', 'is_active',)
     list_editable = ['is_active', 'year']
+
+    def get_form(self, request, obj=None, **kwargs):
+        if obj is None:
+            kwargs['form'] = SyllabusAdminForm
+        form = super().get_form(request, obj, **kwargs)
+        if obj is None and 'existing_syllabus' in form.base_fields:
+            qs = Syllabus.objects.select_related('level', 'level__course').order_by(
+                'level__course__name', 'level__name', 'name'
+            )
+            if getattr(request.user, 'organization', None) and not request.user.is_superuser:
+                qs = qs.filter(
+                    db_models.Q(organization=request.user.organization)
+                    | db_models.Q(
+                        organization__isnull=True,
+                        level__course__organization=request.user.organization,
+                    )
+                    | db_models.Q(
+                        organization__isnull=True,
+                        level__course__organization__isnull=True,
+                    )
+                )
+            form.base_fields['existing_syllabus'].queryset = qs
+        return form
+
+    def get_fields(self, request, obj=None):
+        fields = list(super().get_fields(request, obj))
+        if obj is None and 'existing_syllabus' in fields:
+            # Place 'existing_syllabus' prominently right after 'level'
+            fields.remove('existing_syllabus')
+            insert_idx = fields.index('level') + 1 if 'level' in fields else len(fields)
+            fields.insert(insert_idx, 'existing_syllabus')
+        return fields
+
+    def save_model(self, request, obj, form, change):
+        existing_syllabus = form.cleaned_data.get('existing_syllabus') if not change else None
+        with transaction.atomic():
+            super().save_model(request, obj, form, change)
+            if existing_syllabus:
+                from batches.services import copy_syllabus_data
+                summary = copy_syllabus_data(existing_syllabus, obj)
+                self.message_user(
+                    request,
+                    f"Copied data from '{existing_syllabus.name}': "
+                    f"{summary['modules_copied']} module(s), "
+                    f"{summary['subjects_copied']} subject(s), and "
+                    f"{summary['chapters_copied']} chapter(s).",
+                    messages.INFO,
+                )
 
     def subject_count(self, obj):
         return obj.subjects.count()

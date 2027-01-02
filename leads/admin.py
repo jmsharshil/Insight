@@ -31,7 +31,21 @@ class SalesDailyActivityAdmin(admin.ModelAdmin):
     search_fields = ('user__name', 'user__email', 'notes',)
 
 
-from leads.models import LeadTransferRequest, LeadFeedback, SalesDailyActivityTiming, SalesActivityPhoto, OdometerReading, SalesPlanReminder
+from leads.models import LeadTransferRequest, LeadFeedback, LeadScholarship, SalesDailyActivityTiming, SalesActivityPhoto, OdometerReading, SalesPlanReminder
+
+@admin.register(LeadScholarship)
+class LeadScholarshipAdmin(admin.ModelAdmin):
+    list_display = (
+        'id', 'lead', 'scholarship_1_criteria', 'scholarship_1_amount',
+        'scholarship_2_criteria', 'scholarship_2_amount', 'student_reference_name',
+        'total_scholarship_amount', 'status', 'requested_by', 'reviewed_by', 'created_at',
+    )
+    list_filter = ('status', 'scholarship_1_criteria', 'scholarship_2_criteria', 'created_at')
+    search_fields = (
+        'lead__first_name', 'lead__surname', 'lead__phone_student',
+        'student_reference_name', 'note', 'review_note',
+    )
+    readonly_fields = ('total_scholarship_amount', 'created_at', 'updated_at')
 
 @admin.register(LeadFeedback)
 class LeadFeedbackAdmin(admin.ModelAdmin):

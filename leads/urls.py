@@ -2,6 +2,8 @@ from django.urls import path
 from .views import (
     LeadStatusUpdateView, LeadListView, LeadDetailView, LeadReassignView, LeadAssignView,
     LeadTransferRequestListCreateView, LeadTransferRequestReviewView, LeadFeedbackListView,
+    ScholarshipCriteriaListView, LeadScholarshipListView, LeadScholarshipDetailView,
+    LeadScholarshipApproveView, LeadScholarshipRejectView,
     SalesDailyPlanView, SalesDailyPlanDetailView, TriggerSalesRemindersView,
     SalesDailyActivityView, SalesDailyActivityCompleteView, SalesActivityPhotoView,
     OdometerReadingListView, OdometerReadingDetailView,
@@ -19,6 +21,11 @@ from .views import (
 urlpatterns = [
     path("leads/", LeadListView.as_view(), name="lead-list"),
     path("leads/feedbacks/", LeadFeedbackListView.as_view(), name="lead-feedback-list"),
+    path("leads/scholarships/criteria/", ScholarshipCriteriaListView.as_view(), name="lead-scholarship-criteria"),
+    path("leads/scholarships/", LeadScholarshipListView.as_view(), name="lead-scholarship-list"),
+    path("leads/scholarships/<int:pk>/", LeadScholarshipDetailView.as_view(), name="lead-scholarship-detail"),
+    path("leads/scholarships/<int:pk>/approve/", LeadScholarshipApproveView.as_view(), name="lead-scholarship-approve"),
+    path("leads/scholarships/<int:pk>/reject/", LeadScholarshipRejectView.as_view(), name="lead-scholarship-reject"),
     path("leads/<int:lead_id>/", LeadDetailView.as_view(), name="lead-detail"),
     path("leads/<int:lead_id>/status/", LeadStatusUpdateView.as_view(), name="lead-status-update"),
     path("leads/<int:lead_id>/assign/", LeadAssignView.as_view(), name="lead-assign"),

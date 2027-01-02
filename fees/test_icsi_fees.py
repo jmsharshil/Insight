@@ -160,6 +160,7 @@ class ICSIFeesCashFlowTest(TestCase):
         self.assertEqual(summary['icsi_fees_total'], '9000.00')
         self.assertEqual(summary['icsi_fees_paid'], '0.00')
         self.assertEqual(summary['icsi_fees_remaining'], '9000.00')
+        self.assertEqual(summary['total_remaining_fees'], '49000.00')
         self.assertEqual(summary['icsi_fees_status'], 'pending')
 
         # Check My Fees GET before paying remaining 40,000
@@ -251,6 +252,7 @@ class ICSIFeesCashFlowTest(TestCase):
         self.assertEqual(detail['icsi_fees_total'], '9000.00')
         self.assertEqual(detail['icsi_fees_paid'], '0.00')
         self.assertEqual(detail['icsi_fees_remaining'], '9000.00')
+        self.assertEqual(detail['total_remaining_fees'], '9000.00')
         self.assertEqual(detail['icsi_fees_status'], 'approval_pending')
         self.assertEqual(detail['payment_count'], 3)
 
@@ -520,6 +522,7 @@ class ICSIFeesCashFlowTest(TestCase):
         self.assertEqual(pay_detail['remaining_fees'], '40000.00')
         self.assertEqual(pay_detail['icsi_fees_total'], '4500.00')
         self.assertEqual(pay_detail['icsi_fees_remaining'], '4500.00')
+        self.assertEqual(pay_detail['total_remaining_fees'], '44500.00')
         self.assertEqual(pay_detail['icsi_fees_status'], 'pending')
 
         # My Fees API reflects 50% SC/ST concession (3,750 + 750 = 4,500)

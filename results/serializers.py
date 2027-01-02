@@ -233,6 +233,7 @@ class RecheckRequestSerializer(serializers.ModelSerializer):
 class PublishedResultSerializer(serializers.ModelSerializer):
     student_name = serializers.SerializerMethodField()
     roll_number = serializers.SerializerMethodField()
+    is_topper = serializers.BooleanField(source='student.is_topper', read_only=True)
     recheck_requests = serializers.SerializerMethodField()
     mcq_breakdown = serializers.SerializerMethodField()
     question_marks = serializers.SerializerMethodField()
@@ -242,7 +243,7 @@ class PublishedResultSerializer(serializers.ModelSerializer):
     class Meta:
         model = PublishedResult
         fields = [
-            'id', 'exam', 'student', 'student_name', 'roll_number',
+            'id', 'exam', 'student', 'student_name', 'roll_number', 'is_topper',
             'marks_obtained', 'total_marks', 'percentage', 'percentile',
             'grade_status',
             'is_pass',
@@ -412,3 +413,25 @@ class CheckerQuerySerializer(serializers.ModelSerializer):
         if obj.evidence:
             return obj.evidence.url
         return None
+
+
+class TopperStudentResultSerializer(PublishedResultSerializer):
+    """Published result row enriched with exam/subject/batch/branch metadata for topper results list."""
+    admission_number = serializers.CharField(source='student.admission_number', read_only=True)
+    exam_title = serializers.CharField(source='exam.title', read_only=True)
+    exam_type = serializers.CharField(source='exam.exam_type', read_only=True)
+    exam_mode = serializers.CharField(source='exam.exam_mode', read_only=True)
+    scheduled_date = serializers.DateField(source='exam.scheduled_date', read_only=True)
+    subject_id = serializers.UUIDField(source='exam.subject_id', read_only=True)
+    subject_name = serializers.CharField(source='exam.subject.name', default=None, read_only=True)
+    batch_id = serializers.UUIDField(source='exam.batch_id', read_only=True)
+    batch_name = serializers.CharField(source='exam.batch.name', default=None, read_only=True)
+    branch_id = serializers.UUIDField(source='exam.branch_id', read_only=True)
+    branch_name = serializers.CharField(source='exam.branch.name', default=None, read_only=True)
+
+    class Meta(PublishedResultSerializer.Meta):
+        fields = PublishedResultSerializer.Meta.fields + [
+            'admission_number', 'exam_title', 'exam_type', 'exam_mode',
+            'scheduled_date', 'subject_id', 'subject_name',
+            'batch_id', 'batch_name', 'branch_id', 'branch_name',
+        ]
