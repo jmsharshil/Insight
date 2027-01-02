@@ -194,7 +194,10 @@ class SyllabusListView(APIView):
             data['organization'] = str(org.id)
         serializer = SyllabusSerializer(data=data, context={'request': request})
         if serializer.is_valid():
-            serializer.save(organization=org)
+            if org:
+                serializer.save(organization=org)
+            else:
+                serializer.save()
             return Response({'success': True, 'message': 'Syllabus created.', 'data': serializer.data}, status=status.HTTP_201_CREATED)
         return Response({'success': False, 'message': 'Please fix the errors below.', 'errors': serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
 

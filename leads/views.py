@@ -25,15 +25,17 @@ from django.conf import settings
 from .serializers import (
     get_lead_serializer, LeadStageUpdateSerializer, LeadListSerializer,
     LeadDetailSerializer, LeadUpdateSerializer, LeadReassignSerializer, LeadFeedbackSerializer,
+    LeadScholarshipSerializer, LeadScholarshipApproveSerializer, LeadScholarshipRejectSerializer,
     SalesDailyPlanSerializer, SalesDailyActivitySerializer, SalesActivityPhotoSerializer,
     OdometerReadingSerializer, OdometerApproveSerializer, OdometerRejectSerializer,
     MonthlyOdometerApproveSerializer, MonthlyOdometerRejectSerializer, SERIALIZER_MAP,
 )
-from .utils import LeadService
+from .utils import LeadService, apply_approved_scholarship_to_admission_and_fees
 from .models import (
-    Lead, LeadStage, LeadAssignmentLog, LeadFeedback, SalesDailyPlan, SalesDailyActivity, SalesActivityPhoto, SalesDailyActivityTiming,
+    Lead, LeadStage, LeadAssignmentLog, LeadFeedback, LeadScholarship,
+    SalesDailyPlan, SalesDailyActivity, SalesActivityPhoto, SalesDailyActivityTiming,
     OdometerReading, FORM_TYPE_CHOICES, STAGE_CHOICES, COURSE_TYPE_CHOICES,
-    GROUP_MODULE_CHOICES, ATTEMPT_TYPE_CHOICES,
+    GROUP_MODULE_CHOICES, ATTEMPT_TYPE_CHOICES, SCHOLARSHIP_CRITERIA_CHOICES,
 )
 from django.db.models import Q
 import re
@@ -388,6 +390,34 @@ def handle_inventory_allocations(activity, inventory_items_data):
             raise ValidationError({"inventory_items": str(e)})
 
 
+def _reset_plan_for_contact_reconfirmation(plan):
+    """
+    Reset a SalesDailyPlan back to `pending_approval` and clear all previous
+    contact reminder / 1-day re-confirmation flags so a fresh confirmation
+    lifecycle starts after any of the 10 seminar details are updated.
+    """
+    plan.status = 'pending_approval'
+    plan.contact_approval_status = 'pending'
+    plan.contact_responded_at = None
+    plan.contact_rejection_reason = ''
+    plan.contact_reminder_3d_sent = False
+    plan.contact_reminder_2d_sent = False
+    plan.contact_reminder_1d_sent = False
+    plan.contact_confirmed_reminder_7d_sent = False
+    plan.contact_confirmed_reminder_3d_sent = False
+    plan.contact_1d_reconfirm_sent = False
+    plan.contact_1d_reconfirm_status = 'not_sent'
+    plan.contact_1d_responded_at = None
+    plan.save(update_fields=[
+        'status', 'contact_approval_status', 'contact_responded_at',
+        'contact_rejection_reason',
+        'contact_reminder_3d_sent', 'contact_reminder_2d_sent', 'contact_reminder_1d_sent',
+        'contact_confirmed_reminder_7d_sent', 'contact_confirmed_reminder_3d_sent',
+        'contact_1d_reconfirm_sent', 'contact_1d_reconfirm_status', 'contact_1d_responded_at',
+        'updated_at',
+    ])
+
+
 class SalesDailyPlanView(APIView):
     """
     GET  /api/v1/sales/plans/        — List daily plans (with nested activities).
@@ -510,11 +540,14 @@ class SalesDailyPlanView(APIView):
             return fallback
 
         existing_first_act = existing_plan.activities.first() if existing_plan else None
+        old_seminar_params = None
+        if existing_plan:
+            from .utils import _build_seminar_template_details
+            old_seminar_params = _build_seminar_template_details(
+                existing_plan, activity=existing_first_act
+            )['params']
+
         old_target_number = (existing_first_act.target_number if existing_first_act else '') or ''
-        resolved_target_name = _pick_target(
-            'target_name',
-            fallback=(existing_first_act.target_name if existing_first_act else '') or '',
-        )
         resolved_target_number = _pick_target(
             'target_number',
             fallback=old_target_number,
@@ -532,24 +565,6 @@ class SalesDailyPlanView(APIView):
             plan.place = place
             plan.status = plan_status
             plan.self_vehicle = self_vehicle
-            if (
-                resolved_target_number
-                and plan.status not in ('cancelled', 'completed', 'rejected')
-                and (resolved_target_number != old_target_number or resend_flag)
-            ):
-                plan.status = 'pending_approval'
-                plan.contact_approval_status = 'pending'
-                plan.contact_responded_at = None
-                plan.contact_rejection_reason = ''
-                plan.contact_reminder_3d_sent = False
-                plan.contact_reminder_2d_sent = False
-                plan.contact_reminder_1d_sent = False
-                plan.contact_confirmed_reminder_7d_sent = False
-                plan.contact_confirmed_reminder_3d_sent = False
-                plan.contact_1d_reconfirm_sent = False
-                plan.contact_1d_reconfirm_status = 'not_sent'
-                plan.contact_1d_responded_at = None
-                should_send_contact_whatsapp = True
             plan.save()
             created = False
         else:
@@ -730,13 +745,26 @@ class SalesDailyPlanView(APIView):
         if plan.status in ('cancelled', 'rejected'):
             plan.activities.exclude(status='cancelled').update(status='cancelled')
 
-        # Refresh from DB to include newly created nested activity in response
+        # Refresh from DB to include newly created/updated nested activity
         plan = SalesDailyPlan.objects.prefetch_related('activities', 'activities__photos', 'activities__odometer_reading').get(pk=plan.pk)
+        primary_activity = plan.activities.exclude(target_number='').first() or plan.activities.first()
+
+        # On edit of an existing active plan, if ANY of the 10 seminar confirmation
+        # fields changed (or resend_confirmation=true), reset status to pending_approval
+        # and re-send the WhatsApp confirmation template to the target person.
+        if not created and plan.status not in ('cancelled', 'completed', 'rejected'):
+            from .utils import _build_seminar_template_details
+            new_details = _build_seminar_template_details(plan, activity=primary_activity)
+            if new_details['contact_number'] and (
+                new_details['params'] != old_seminar_params or resend_flag
+            ):
+                _reset_plan_for_contact_reconfirmation(plan)
+                should_send_contact_whatsapp = True
 
         if should_send_contact_whatsapp:
             try:
                 from .utils import send_sales_plan_contact_approval_whatsapp
-                send_sales_plan_contact_approval_whatsapp(plan, activity=plan.activities.first())
+                send_sales_plan_contact_approval_whatsapp(plan, activity=primary_activity)
             except Exception as exc:
                 logger.error("Failed sending sales plan contact approval WhatsApp for plan %s: %s", plan.id, exc)
 
@@ -783,8 +811,9 @@ class SalesDailyPlanDetailView(APIView):
         if not plan:
             return Response({'detail': 'Sales plan not found or permission denied.'}, status=status.HTTP_404_NOT_FOUND)
 
-        existing_activity = plan.activities.first()
-        old_target_number = (existing_activity.target_number if existing_activity else '') or ''
+        from .utils import _build_seminar_template_details
+        existing_activity = plan.activities.exclude(target_number='').first() or plan.activities.first()
+        old_seminar_params = _build_seminar_template_details(plan, activity=existing_activity)['params']
 
         serializer = SalesDailyPlanSerializer(plan, data=request.data, partial=True, context={'request': request})
         serializer.is_valid(raise_exception=True)
@@ -809,39 +838,6 @@ class SalesDailyPlanDetailView(APIView):
             return False, None
 
         resend_flag = str(request.data.get('resend_confirmation', '')).strip().lower() in ('1', 'true', 'yes')
-        should_send_contact_whatsapp = False
-        has_tnum, tnum_val = get_patch_val('target_number')
-        new_target_number = (
-            ('' if tnum_val in (None, 'null', 'undefined') else str(tnum_val).strip())
-            if has_tnum
-            else old_target_number.strip()
-        )
-        if (
-            new_target_number
-            and updated_plan.status not in ('cancelled', 'completed', 'rejected')
-            and (new_target_number != old_target_number.strip() or resend_flag)
-        ):
-            updated_plan.status = 'pending_approval'
-            updated_plan.contact_approval_status = 'pending'
-            updated_plan.contact_responded_at = None
-            updated_plan.contact_rejection_reason = ''
-            updated_plan.contact_reminder_3d_sent = False
-            updated_plan.contact_reminder_2d_sent = False
-            updated_plan.contact_reminder_1d_sent = False
-            updated_plan.contact_confirmed_reminder_7d_sent = False
-            updated_plan.contact_confirmed_reminder_3d_sent = False
-            updated_plan.contact_1d_reconfirm_sent = False
-            updated_plan.contact_1d_reconfirm_status = 'not_sent'
-            updated_plan.contact_1d_responded_at = None
-            updated_plan.save(update_fields=[
-                'status', 'contact_approval_status', 'contact_responded_at',
-                'contact_rejection_reason',
-                'contact_reminder_3d_sent', 'contact_reminder_2d_sent', 'contact_reminder_1d_sent',
-                'contact_confirmed_reminder_7d_sent', 'contact_confirmed_reminder_3d_sent',
-                'contact_1d_reconfirm_sent', 'contact_1d_reconfirm_status', 'contact_1d_responded_at',
-                'updated_at',
-            ])
-            should_send_contact_whatsapp = True
         
         activity = updated_plan.activities.first()
         if activity:
@@ -901,12 +897,18 @@ class SalesDailyPlanDetailView(APIView):
 
         # Refresh to include updated nested activity in response
         updated_plan = self.get_object(updated_plan.pk, request.user)
-        if should_send_contact_whatsapp and updated_plan:
-            try:
-                from .utils import send_sales_plan_contact_approval_whatsapp
-                send_sales_plan_contact_approval_whatsapp(updated_plan, activity=updated_plan.activities.first())
-            except Exception as exc:
-                logger.error("Failed sending sales plan contact approval WhatsApp on patch for plan %s: %s", updated_plan.id, exc)
+        if updated_plan and updated_plan.status not in ('cancelled', 'completed', 'rejected'):
+            primary_activity = updated_plan.activities.exclude(target_number='').first() or updated_plan.activities.first()
+            new_details = _build_seminar_template_details(updated_plan, activity=primary_activity)
+            if new_details['contact_number'] and (
+                new_details['params'] != old_seminar_params or resend_flag
+            ):
+                _reset_plan_for_contact_reconfirmation(updated_plan)
+                try:
+                    from .utils import send_sales_plan_contact_approval_whatsapp
+                    send_sales_plan_contact_approval_whatsapp(updated_plan, activity=primary_activity)
+                except Exception as exc:
+                    logger.error("Failed sending sales plan contact approval WhatsApp on patch for plan %s: %s", updated_plan.id, exc)
         from .utils import notify_sales_event_change
         event_action = 'cancelled' if updated_plan.status == 'cancelled' else 'updated'
         notify_sales_event_change(plan=updated_plan, action=event_action, actor=request.user)
@@ -2214,11 +2216,18 @@ class LeadFeedbackListView(APIView):
         else:
             qs = LeadFeedback.objects.filter(lead__in=visible_leads)
 
-        qs = qs.select_related('lead').order_by('-submitted_at')
+        qs = qs.select_related('lead', 'lead__counsellor', 'lead__assigned_to').order_by('-submitted_at')
 
         lead_id = request.query_params.get('lead_id')
         if lead_id:
             qs = qs.filter(lead_id=lead_id)
+
+        counsellor_id = request.query_params.get('counsellor_id')
+        if counsellor_id:
+            qs = qs.filter(
+                Q(lead__counsellor_id=counsellor_id)
+                | Q(lead__assigned_to_id=counsellor_id)
+            )
 
         rating = request.query_params.get('rating')
         if rating:
@@ -2237,7 +2246,11 @@ class LeadFeedbackListView(APIView):
 
         counsellor = request.query_params.get('counsellor')
         if counsellor:
-            qs = qs.filter(counsellor_name__icontains=counsellor)
+            qs = qs.filter(
+                Q(counsellor_name__icontains=counsellor)
+                | Q(lead__counsellor__name__icontains=counsellor)
+                | Q(lead__assigned_to__name__icontains=counsellor)
+            )
 
         recommend = request.query_params.get('recommend')
         if recommend in ('yes', 'no'):
@@ -2249,6 +2262,8 @@ class LeadFeedbackListView(APIView):
                 Q(student_name__icontains=search)
                 | Q(mobile__icontains=search)
                 | Q(counsellor_name__icontains=search)
+                | Q(lead__counsellor__name__icontains=search)
+                | Q(lead__assigned_to__name__icontains=search)
                 | Q(lead__first_name__icontains=search)
                 | Q(lead__surname__icontains=search)
                 | Q(sender_name__icontains=search)
@@ -2354,6 +2369,19 @@ class LeadStatusUpdateView(APIView):
             )
         new_stage = serializer.validated_data["stage"]
         note = serializer.validated_data.get("note", "")
+        has_scholarship = serializer.validated_data.get("has_scholarship", False)
+
+        # Prevent overwriting an already-approved scholarship via status update
+        if new_stage == 'converted' and has_scholarship:
+            existing_approved = LeadScholarship.objects.filter(lead=lead, status='approved').first()
+            if existing_approved is not None:
+                return Response(
+                    {
+                        "success": False,
+                        "message": "This lead already has an approved scholarship and cannot be modified here.",
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
         old_stage = lead.current_stage
 
@@ -2428,12 +2456,84 @@ class LeadStatusUpdateView(APIView):
             note=note
         )
 
+        # ── Save pending scholarship request if counsellor provided scholarship on conversion ──
+        scholarship_obj = None
+        scholarship_submitted = False
+        if new_stage == 'converted' and has_scholarship:
+            actor = request.user if request.user.is_authenticated else None
+            scholarship_obj, _created = LeadScholarship.objects.update_or_create(
+                lead=lead,
+                defaults={
+                    'scholarship_1_criteria': serializer.validated_data.get('scholarship_1_criteria', ''),
+                    'scholarship_1_amount': serializer.validated_data.get('scholarship_1_amount', Decimal('0.00')),
+                    'scholarship_2_criteria': serializer.validated_data.get('scholarship_2_criteria', ''),
+                    'scholarship_2_amount': serializer.validated_data.get('scholarship_2_amount', Decimal('0.00')),
+                    'student_reference_name': serializer.validated_data.get('student_reference_name', ''),
+                    'status': 'pending',
+                    'note': note or '',
+                    'requested_by': actor,
+                    'reviewed_by': None,
+                    'reviewed_at': None,
+                    'review_note': '',
+                },
+            )
+            scholarship_submitted = True
+
+            # Notify Super Admin for scholarship approval
+            try:
+                from core.utils import notify_users_by_role
+                lead_full_name = f"{lead.first_name} {lead.surname or ''}".strip() or f"Lead #{lead.id}"
+                actor_name = getattr(actor, 'name', None) or getattr(actor, 'email', None) or 'Counsellor'
+                org = lead.branch.organization if getattr(lead, 'branch', None) else getattr(actor, 'organization', None)
+                notify_users_by_role(
+                    roles=['super_admin'],
+                    title=f"Scholarship Approval Required: {lead_full_name}",
+                    body=(
+                        f"{actor_name} requested a scholarship of ₹{scholarship_obj.total_scholarship_amount} "
+                        f"({scholarship_obj.discount_reason_text}) for {lead_full_name}. "
+                        f"Please review and approve or reject."
+                    ),
+                    organization=org,
+                    branch=getattr(lead, 'branch', None),
+                    metadata={
+                        'type': 'scholarship_approval_pending',
+                        'scholarship_id': str(scholarship_obj.id),
+                        'lead_id': str(lead.id),
+                        'total_scholarship_amount': str(scholarship_obj.total_scholarship_amount),
+                        'route': f"/leads/scholarships/{scholarship_obj.id}",
+                    },
+                    notification_type='leads',
+                    action_required=True,
+                )
+            except Exception as sch_notif_exc:
+                logger.error(
+                    f"Failed sending Super Admin notification for scholarship {scholarship_obj.id}: {sch_notif_exc}"
+                )
+        else:
+            scholarship_obj = LeadScholarship.objects.filter(lead=lead).first()
+
+        # Send counselling feedback WhatsApp once when status changes to
+        # follow_up or converted (for any lead with an assigned counsellor).
+        if new_stage in ('follow_up', 'converted'):
+            try:
+                from .utils import LeadService as _LS
+                _LS.send_feedback_whatsapp_once(lead, delay_seconds=0)
+            except Exception as _fb_exc:
+                logger.error(
+                    f"Failed sending feedback WhatsApp for lead {lead.id} on stage {new_stage}: {_fb_exc}"
+                )
+
         message = "Lead status updated successfully."
         response_data = {
             "lead_id": lead.id,
             "current_stage": lead.current_stage,
             "note": lead.note,
         }
+
+        if scholarship_obj is not None:
+            response_data["scholarship"] = LeadScholarshipSerializer(scholarship_obj).data
+            if scholarship_submitted:
+                message += " Scholarship request submitted for Super Admin approval."
 
         if admission_created and admission:
             message += " Admission record created and assigned for counsellor review."
@@ -4469,3 +4569,353 @@ class SalesPlanInventoryStatusView(APIView):
 
     def patch(self, request, pk):
         return self._handle_update(request, pk)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Lead Scholarship Criteria & Super Admin Approval Views
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _is_super_admin_user(user) -> bool:
+    if not user or not getattr(user, 'is_authenticated', False):
+        return False
+    if getattr(user, 'is_superuser', False):
+        return True
+    role_checker = get_user_role(user)
+    if role_checker and role_checker == 'super_admin':
+        return True
+    return getattr(user, 'role', None) == 'super_admin'
+
+
+def _get_scholarship_queryset(request):
+    qs = LeadScholarship.objects.select_related(
+        'lead', 'lead__branch', 'lead__admission', 'requested_by', 'reviewed_by',
+    ).all()
+    user = request.user
+    if not user or not user.is_authenticated:
+        return qs.none()
+
+    if not getattr(user, 'is_superuser', False):
+        user_org = getattr(user, 'organization', None)
+        if user_org is not None:
+            qs = qs.filter(Q(lead__branch__organization=user_org) | Q(lead__branch__isnull=True))
+
+    if _is_super_admin_user(user):
+        return qs
+
+    role_checker = get_user_role(user)
+    if role_checker and (role_checker in FULL_LEAD_ACCESS_ROLES):
+        branch_ids = get_user_branch_ids(user)
+        if branch_ids is not None:
+            qs = qs.filter(Q(lead__branch_id__in=branch_ids) | Q(lead__branch__isnull=True))
+        return qs
+
+    return qs.filter(
+        Q(requested_by=user) | Q(lead__assigned_to=user) | Q(lead__counsellor=user)
+    )
+
+
+class ScholarshipCriteriaListView(APIView):
+    """
+    GET /api/v1/leads/scholarships/criteria/
+    Returns the 5 predefined scholarship criteria choices for dropdowns.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        criteria = [
+            {
+                'value': key,
+                'label': label,
+                'requires_student_name': key == 'student_reference',
+            }
+            for key, label in SCHOLARSHIP_CRITERIA_CHOICES
+        ]
+        return Response(
+            {
+                'success': True,
+                'max_selectable': 2,
+                'data': criteria,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class LeadScholarshipListView(APIView):
+    """
+    GET /api/v1/leads/scholarships/
+    Lists lead scholarship requests. Super Admin sees all organization requests;
+    counsellors see requests they initiated or leads assigned to them.
+    Supports query params: ?status=pending|approved|rejected, ?lead_id=<id>, ?search=<q>
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        qs = _get_scholarship_queryset(request)
+
+        status_filter = (request.GET.get('status') or '').strip().lower()
+        if status_filter in ('pending', 'approved', 'rejected'):
+            qs = qs.filter(status=status_filter)
+
+        lead_id = request.GET.get('lead_id')
+        if lead_id and str(lead_id).isdigit():
+            qs = qs.filter(lead_id=int(lead_id))
+
+        search = (request.GET.get('search') or '').strip()
+        if search:
+            qs = qs.filter(
+                Q(lead__first_name__icontains=search)
+                | Q(lead__surname__icontains=search)
+                | Q(lead__phone_student__icontains=search)
+                | Q(student_reference_name__icontains=search)
+                | Q(note__icontains=search)
+                | Q(review_note__icontains=search)
+            )
+
+        summary = {
+            'total': qs.count(),
+            'pending': qs.filter(status='pending').count(),
+            'approved': qs.filter(status='approved').count(),
+            'rejected': qs.filter(status='rejected').count(),
+        }
+
+        serializer = LeadScholarshipSerializer(qs, many=True)
+        return Response(
+            {
+                'success': True,
+                'summary': summary,
+                'data': serializer.data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class LeadScholarshipDetailView(APIView):
+    """
+    GET /api/v1/leads/scholarships/<pk>/
+    Retrieve a single lead scholarship request.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, pk):
+        scholarship = _get_scholarship_queryset(request).filter(pk=pk).first()
+        if scholarship is None:
+            return Response(
+                {'success': False, 'message': 'Scholarship request not found.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        return Response(
+            {
+                'success': True,
+                'data': LeadScholarshipSerializer(scholarship).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class LeadScholarshipApproveView(APIView):
+    """
+    POST / PATCH /api/v1/leads/scholarships/<pk>/approve/
+    Super Admin approves a pending scholarship request (optionally adjusting
+    criteria/amounts and adding a review_note) and automatically applies it
+    to the lead, its admission, and any existing StudentFee.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def _approve(self, request, pk):
+        if not _is_super_admin_user(request.user):
+            return Response(
+                {
+                    'success': False,
+                    'message': 'Permission denied. Only Super Admin can approve scholarship requests.',
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        scholarship = _get_scholarship_queryset(request).filter(pk=pk).first()
+        if scholarship is None:
+            return Response(
+                {'success': False, 'message': 'Scholarship request not found.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if scholarship.status != 'pending':
+            return Response(
+                {
+                    'success': False,
+                    'message': f"Only pending scholarship requests can be approved. Current status: '{scholarship.status}'.",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = LeadScholarshipApproveSerializer(
+            data=request.data,
+            context={'scholarship': scholarship},
+        )
+        if not serializer.is_valid():
+            return Response(
+                {'success': False, 'errors': serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if serializer.validated_data.get('has_adjustments'):
+            scholarship.scholarship_1_criteria = serializer.validated_data['scholarship_1_criteria']
+            scholarship.scholarship_1_amount = serializer.validated_data['scholarship_1_amount']
+            scholarship.scholarship_2_criteria = serializer.validated_data['scholarship_2_criteria']
+            scholarship.scholarship_2_amount = serializer.validated_data['scholarship_2_amount']
+            scholarship.student_reference_name = serializer.validated_data.get('student_reference_name', '')
+
+        scholarship.status = 'approved'
+        scholarship.reviewed_by = request.user
+        scholarship.reviewed_at = timezone.now()
+        scholarship.review_note = serializer.validated_data.get('review_note', '') or ''
+        scholarship.save()
+
+        # Sync approved scholarship to linked Admission & StudentFee (if present)
+        apply_approved_scholarship_to_admission_and_fees(scholarship, acting_user=request.user)
+
+        # Mark approval notifications read & notify requesting counsellor
+        try:
+            from chat.notifications import mark_approval_notification_as_read
+            mark_approval_notification_as_read(
+                approval_type='scholarship',
+                record_id=scholarship.id,
+                user=request.user,
+                is_final=True,
+                action_status='approved',
+            )
+        except Exception as exc:
+            logger.warning(f"Failed marking scholarship approval notification read: {exc}")
+
+        if scholarship.requested_by_id and scholarship.requested_by_id != request.user.id:
+            try:
+                lead = scholarship.lead
+                lead_name = f"{lead.first_name} {lead.surname or ''}".strip() or f"Lead #{lead.id}"
+                send_system_notification(
+                    user_id=str(scholarship.requested_by_id),
+                    title=f"Scholarship Approved: {lead_name}",
+                    body=(
+                        f"Your scholarship request of ₹{scholarship.total_scholarship_amount} "
+                        f"for {lead_name} has been approved by {request.user.name or 'Super Admin'}."
+                    ),
+                    metadata={
+                        'type': 'scholarship_approved',
+                        'scholarship_id': str(scholarship.id),
+                        'lead_id': str(lead.id),
+                        'total_scholarship_amount': str(scholarship.total_scholarship_amount),
+                    },
+                    notification_type='leads',
+                )
+            except Exception as notif_exc:
+                logger.error(f"Failed notifying counsellor on scholarship approval {scholarship.id}: {notif_exc}")
+
+        scholarship.refresh_from_db()
+        return Response(
+            {
+                'success': True,
+                'message': 'Scholarship approved and applied to the lead successfully.',
+                'data': LeadScholarshipSerializer(scholarship).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def post(self, request, pk):
+        return self._approve(request, pk)
+
+    def patch(self, request, pk):
+        return self._approve(request, pk)
+
+
+class LeadScholarshipRejectView(APIView):
+    """
+    POST / PATCH /api/v1/leads/scholarships/<pk>/reject/
+    Super Admin rejects a pending scholarship request with an optional review_note.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def _reject(self, request, pk):
+        if not _is_super_admin_user(request.user):
+            return Response(
+                {
+                    'success': False,
+                    'message': 'Permission denied. Only Super Admin can reject scholarship requests.',
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        scholarship = _get_scholarship_queryset(request).filter(pk=pk).first()
+        if scholarship is None:
+            return Response(
+                {'success': False, 'message': 'Scholarship request not found.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if scholarship.status != 'pending':
+            return Response(
+                {
+                    'success': False,
+                    'message': f"Only pending scholarship requests can be rejected. Current status: '{scholarship.status}'.",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = LeadScholarshipRejectSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(
+                {'success': False, 'errors': serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        scholarship.status = 'rejected'
+        scholarship.reviewed_by = request.user
+        scholarship.reviewed_at = timezone.now()
+        scholarship.review_note = serializer.validated_data.get('review_note', '') or ''
+        scholarship.save(update_fields=['status', 'reviewed_by', 'reviewed_at', 'review_note', 'updated_at'])
+
+        try:
+            from chat.notifications import mark_approval_notification_as_read
+            mark_approval_notification_as_read(
+                approval_type='scholarship',
+                record_id=scholarship.id,
+                user=request.user,
+                is_final=True,
+                action_status='rejected',
+            )
+        except Exception as exc:
+            logger.warning(f"Failed marking scholarship rejection notification read: {exc}")
+
+        if scholarship.requested_by_id and scholarship.requested_by_id != request.user.id:
+            try:
+                lead = scholarship.lead
+                lead_name = f"{lead.first_name} {lead.surname or ''}".strip() or f"Lead #{lead.id}"
+                reason_suffix = f" Reason: {scholarship.review_note}" if scholarship.review_note else ""
+                send_system_notification(
+                    user_id=str(scholarship.requested_by_id),
+                    title=f"Scholarship Rejected: {lead_name}",
+                    body=(
+                        f"Your scholarship request of ₹{scholarship.total_scholarship_amount} "
+                        f"for {lead_name} was rejected by {request.user.name or 'Super Admin'}.{reason_suffix}"
+                    ),
+                    metadata={
+                        'type': 'scholarship_rejected',
+                        'scholarship_id': str(scholarship.id),
+                        'lead_id': str(lead.id),
+                    },
+                    notification_type='leads',
+                )
+            except Exception as notif_exc:
+                logger.error(f"Failed notifying counsellor on scholarship rejection {scholarship.id}: {notif_exc}")
+
+        return Response(
+            {
+                'success': True,
+                'message': 'Scholarship request rejected.',
+                'data': LeadScholarshipSerializer(scholarship).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def post(self, request, pk):
+        return self._reject(request, pk)
+
+    def patch(self, request, pk):
+        return self._reject(request, pk)

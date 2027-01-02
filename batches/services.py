@@ -571,3 +571,127 @@ def assign_combo_future_batch(student):
         f"{'enrolled in' if created else 'already in'} CS Executive batch {batch.name}"
     )
     return batch_student
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Syllabus Deep Copy (Modules, Subjects, Chapters)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@transaction.atomic
+def copy_syllabus_data(source_syllabus, target_syllabus) -> dict:
+    """
+    Copy active modules, subjects, and chapters from `source_syllabus` into
+    `target_syllabus` inside a single atomic transaction.
+
+    - Preserves module ordering and metadata.
+    - Maps module-linked subjects and standalone subjects onto `target_syllabus`
+      (and `target_syllabus.level`), generating fresh unique subject codes.
+    - Maps chapters under subjects, under modules, and directly under the
+      syllabus (preserving `order`, `description`, `duration_hours`, `is_active`).
+
+    Returns a summary dict with counts of copied objects.
+    """
+    from batches.models import SyllabusModule, Subject, Chapter
+
+    if not source_syllabus or not target_syllabus or source_syllabus.pk == target_syllabus.pk:
+        return {
+            'modules_copied': 0,
+            'subjects_copied': 0,
+            'chapters_copied': 0,
+        }
+
+    target_org = target_syllabus.organization or source_syllabus.organization
+
+    # 1. Copy active modules
+    module_map = {}
+    source_modules = (
+        SyllabusModule.objects.filter(syllabus=source_syllabus, is_active=True)
+        .order_by('order', 'name')
+    )
+    for src_mod in source_modules:
+        new_mod = SyllabusModule.objects.create(
+            organization=target_org or src_mod.organization,
+            syllabus=target_syllabus,
+            name=src_mod.name,
+            order=src_mod.order,
+            description=src_mod.description,
+            is_active=src_mod.is_active,
+        )
+        module_map[src_mod.id] = new_mod
+
+    # 2. Copy active subjects belonging to the source syllabus (or its modules)
+    subject_map = {}
+    source_subjects = (
+        Subject.objects.filter(is_active=True)
+        .filter(Q(syllabus=source_syllabus) | Q(module__syllabus=source_syllabus))
+        .distinct()
+        .order_by('name')
+    )
+    for src_subj in source_subjects:
+        if src_subj.module_id and src_subj.module_id not in module_map:
+            # Skip subjects attached to an inactive module
+            continue
+        new_mod = module_map.get(src_subj.module_id) if src_subj.module_id else None
+        new_subj = Subject.objects.create(
+            organization=target_org or src_subj.organization,
+            level=target_syllabus.level,
+            syllabus=target_syllabus,
+            module=new_mod,
+            name=src_subj.name,
+            code='',  # auto-generated unique SUB-XXXX code via Subject.save()
+            total_hours=src_subj.total_hours,
+            is_active=src_subj.is_active,
+        )
+        subject_map[src_subj.id] = new_subj
+
+    # 3. Copy active chapters (under copied subjects, under copied modules, or directly under syllabus)
+    chapter_filter = Q(syllabus=source_syllabus)
+    if subject_map:
+        chapter_filter |= Q(subject_id__in=subject_map.keys())
+    if module_map:
+        chapter_filter |= Q(module_id__in=module_map.keys())
+
+    source_chapters = (
+        Chapter.objects.filter(is_active=True)
+        .filter(chapter_filter)
+        .distinct()
+        .order_by('order', 'name')
+    )
+
+    chapters_copied = 0
+    for src_ch in source_chapters:
+        if src_ch.subject_id and src_ch.subject_id not in subject_map:
+            continue
+        if src_ch.module_id and src_ch.module_id not in module_map:
+            continue
+
+        new_subj = subject_map.get(src_ch.subject_id) if src_ch.subject_id else None
+        new_mod = module_map.get(src_ch.module_id) if src_ch.module_id else None
+        new_syl = (
+            target_syllabus
+            if (src_ch.syllabus_id is not None or (new_subj is None and new_mod is None))
+            else None
+        )
+
+        Chapter.objects.create(
+            subject=new_subj,
+            syllabus=new_syl,
+            module=new_mod,
+            name=src_ch.name,
+            order=src_ch.order,
+            description=src_ch.description,
+            is_active=src_ch.is_active,
+            duration_hours=src_ch.duration_hours,
+        )
+        chapters_copied += 1
+
+    summary = {
+        'modules_copied': len(module_map),
+        'subjects_copied': len(subject_map),
+        'chapters_copied': chapters_copied,
+    }
+    logger.info(
+        f"Copied syllabus '{source_syllabus.name}' ({source_syllabus.id}) -> "
+        f"'{target_syllabus.name}' ({target_syllabus.id}): {summary}"
+    )
+    return summary

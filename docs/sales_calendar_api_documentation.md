@@ -526,9 +526,10 @@ Returns `200 OK` with all events scheduled on that date across the organization,
 
 When a salesperson creates a plan (`POST /api/v1/sales/plans/`) or updates it (`PATCH /api/v1/sales/plans/<uuid>/`) with the existing **`target_name`** and **`target_number`** fields (either at top-level or inside `activities`):
 
-1. **Initial Status:**
-   - If `target_number` is provided → `status = "pending_approval"`, `contact_approval_status = "pending"`, and a WhatsApp message with **Confirm** / **Reject** buttons is sent to `target_number`.
+1. **Initial Status & Re-Confirmation on Edit:**
+   - If `target_number` is provided on create → `status = "pending_approval"`, `contact_approval_status = "pending"`, and a WhatsApp message with **Approve** / **Reject** buttons is sent to `target_number`.
    - If `target_number` is not provided → `status = "scheduled"`, `contact_approval_status = "not_required"`.
+   - **On Edit (`PATCH/PUT /api/v1/sales/plans/<uuid>/` or `POST /api/v1/sales/plans/` with `id`):** For active plans (not `cancelled`, `completed`, or `rejected`) that have a `target_number`, if **any** of the 10 seminar confirmation fields change (`place`, `plan_date`/`from_date`/`to_date`, `start_time`/`end_time`, `target_name`, `target_number`, `students_expected`, `medium`, `standard`, or `board`), the plan automatically resets to `status = "pending_approval"` (clearing prior reminder/re-confirm flags) and re-sends `sales_plan_confirmation` to `target_number`. Editing unrelated fields (e.g. `description`, `notes`, `self_vehicle`) does not trigger a resend.
 2. **When the Contact Person Replies on WhatsApp:**
    - **Tap Confirm / Approve** → `status = "confirmed"`, `contact_approval_status = "confirmed"`, `contact_responded_at` is recorded, confirmation WhatsApp is sent back, and the salesperson receives an in-app + WhatsApp notification.
    - **Tap Reject** → `status = "rejected"`, `contact_approval_status = "rejected"`, linked activities are marked `cancelled` (so they do not auto-start or block rescheduling the time slot), and the salesperson receives an in-app + WhatsApp notification. Rejected plans are hidden from the calendar by default.

@@ -13,6 +13,8 @@ from .analytics_views import (
     ViolationsAPIView, ViolationDetailAPIView, AttendanceExportAPIView, AttendanceAuditAPIView,
     BatchWiseAttendanceAPIView, EmployeeAttendanceDetailAPIView,
     EmployeeViolationsAPIView,
+    TopperStudentAttendanceListAPIView, TopperAttendanceHistoryAPIView,
+    TopperBatchAttendanceRegisterAPIView, TopperBatchWiseAttendanceAPIView,
 )
 
 urlpatterns = [
@@ -47,6 +49,12 @@ urlpatterns = [
     path('attendance/faculty/', FacultyAttendanceAPIView.as_view(), name='attendance-faculty-list'),
     path('attendance/faculty/<uuid:faculty_id>/', FacultyAttendanceDetailAPIView.as_view(), name='attendance-faculty-detail'),
     path('attendance/batch-wise/', BatchWiseAttendanceAPIView.as_view(), name='attendance-batch-wise'),
+    # Toppers Attendance APIs (mirror existing attendance endpoints scoped to is_topper=True)
+    path('attendance/toppers/students/', TopperStudentAttendanceListAPIView.as_view(), name='attendance-toppers-students-list'),
+    path('attendance/toppers/history/', TopperAttendanceHistoryAPIView.as_view(), name='attendance-toppers-history'),
+    path('attendance/toppers/batches/register/', TopperBatchAttendanceRegisterAPIView.as_view(), name='attendance-toppers-all-register'),
+    path('attendance/toppers/batches/<uuid:batch_id>/register/', TopperBatchAttendanceRegisterAPIView.as_view(), name='attendance-toppers-batch-register'),
+    path('attendance/toppers/batch-wise/', TopperBatchWiseAttendanceAPIView.as_view(), name='attendance-toppers-batch-wise'),
     path('attendance/analytics/', AttendanceAnalyticsAPIView.as_view(), name='attendance-analytics'),
     path('attendance/defaulters/', DefaulterStudentsAPIView.as_view(), name='attendance-defaulters'),
     path('attendance/violations/', ViolationsAPIView.as_view(), name='attendance-violations'),

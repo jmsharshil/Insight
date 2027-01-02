@@ -759,7 +759,95 @@ def get_student_fee_token_paid_at(student_fee):
     return getattr(student_fee, 'created_at', None)
 
 
-def sync_student_fee_after_24_hours(student_fee, now=None):
+def send_fee_escalated_after_24h_whatsapp(
+    *,
+    student=None,
+    admission=None,
+    previous_total=None,
+    new_total=None,
+    remaining_amount=None,
+) -> bool:
+    """
+    Notify the student via WhatsApp whenever their institute fee escalates after the
+    24-hour post-token window (applies uniformly to all payment modes: Online, Cash, Cheque).
+
+    Uses Meta WhatsApp template: `student_fee_increased_after_24h` (language: `en`)
+    Body variables:
+      {{1}} -> Student full name
+      {{2}} -> Previous total fee (formatted, e.g. "50,000")
+      {{3}} -> New increased total fee (formatted, e.g. "53,000")
+      {{4}} -> Updated remaining fee payable (formatted, e.g. "43,000")
+    """
+    phone = None
+    name = 'Student'
+    if student is not None:
+        name = (
+            getattr(student, 'full_name', None)
+            or f"{getattr(student, 'first_name', '')} {getattr(student, 'surname', '')}".strip()
+            or 'Student'
+        )
+        phone = (
+            getattr(student, 'phone_student', None)
+            or getattr(student, 'phone', None)
+            or (getattr(student.user, 'phone', None) if getattr(student, 'user', None) else None)
+        )
+    if admission is not None:
+        if name == 'Student':
+            name = (
+                f"{getattr(admission, 'first_name', '')} {getattr(admission, 'surname', '')}".strip()
+                or 'Student'
+            )
+        if not phone:
+            phone = getattr(admission, 'phone_student', None)
+
+    if not phone:
+        logger.warning("[24h Fee Escalation WA] No student phone number available; skipping WhatsApp alert.")
+        return False
+
+    prev_num = f"{float(previous_total):,.0f}" if previous_total is not None else "0"
+    new_num = f"{float(new_total):,.0f}" if new_total is not None else "0"
+    rem_num = f"{float(remaining_amount):,.0f}" if remaining_amount is not None else "0"
+    org_name = "Insight Institute of Professional Studies"
+
+    body = (
+        f"Dear {name},\n\n"
+        f"Since your remaining course fee was not paid within 24 hours of your token payment, "
+        f"your total fee has been updated from ₹{prev_num} to ₹{new_num}.\n\n"
+        f"Your updated remaining fee is ₹{rem_num}. Please log in to your student portal (My Fees) "
+        f"to complete your fee payment.\n\n"
+        f"Best Regards,\n{org_name}"
+    )
+
+    try:
+        from chat.notifications import send_whatsapp_with_fallback
+        send_whatsapp_with_fallback(
+            to=phone,
+            template_name="student_fee_increased_after_24h",
+            language_code="en",
+            components=[
+                {
+                    "type": "body",
+                    "parameters": [
+                        {"type": "text", "text": str(name)},
+                        {"type": "text", "text": str(prev_num)},
+                        {"type": "text", "text": str(new_num)},
+                        {"type": "text", "text": str(rem_num)},
+                    ],
+                }
+            ],
+            fallback_body=body,
+        )
+        logger.info(
+            f"[24h Fee Escalation WA] Sent template 'student_fee_increased_after_24h' to {phone} "
+            f"(prev=₹{prev_num}, new=₹{new_num}, remaining=₹{rem_num})."
+        )
+        return True
+    except Exception as exc:
+        logger.error(f"[24h Fee Escalation WA] Failed to send WhatsApp to {phone}: {exc}")
+        return False
+
+
+def sync_student_fee_after_24_hours(student_fee, now=None, notify_whatsapp: bool = True):
     """
     Idempotent 24-hour fee escalation helper (applies uniformly to Online, Cash & Cheque):
     - If an enrolled student paid a token (amount_paid > 0, amount_due > 0) and 24 hours have
@@ -889,7 +977,20 @@ def sync_student_fee_after_24_hours(student_fee, now=None):
             f"[24h Fee Escalation] StudentFee {sf.id} escalated from ₹{orig_total} to "
             f"₹{sf.total_amount} (paid=₹{sf.amount_paid}, remaining=₹{new_due})."
         )
-        return True
+
+    if notify_whatsapp:
+        try:
+            send_fee_escalated_after_24h_whatsapp(
+                student=sf.student,
+                admission=admission,
+                previous_total=orig_total,
+                new_total=sf.total_amount,
+                remaining_amount=new_due,
+            )
+        except Exception as wa_exc:
+            logger.error(f"[24h Fee Escalation] WhatsApp notification error for StudentFee {sf.id}: {wa_exc}")
+
+    return True
 
 
 def get_remaining_fee_link_expiry(student_fee, now=None):

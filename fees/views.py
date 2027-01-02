@@ -900,6 +900,8 @@ def _build_grouped_payment_payloads(page_entries, include_payments=True):
         icsi_verified_rows = [r for r in group_verified_rows if r.get('fee_type') == 'icsi']
 
         # Calculate institute fee totals (strictly separate from ICSI fees)
+        scholarship_obj = admission.scholarship if admission is not None else None
+        scholarship_amount = admission.scholarship_amount if admission is not None else Decimal('0.00')
         if student_fees:
             sf_ids = set(sf_map.keys())
             total_billed = sum((Decimal(str(sf.total_amount or 0)) for sf in student_fees), Decimal('0'))
@@ -914,7 +916,9 @@ def _build_grouped_payment_payloads(page_entries, include_payments=True):
                 ),
                 Decimal('0'),
             )
+            original_total_fees = total_billed
             total_fees = total_billed
+            net_total_fees = net_total
             total_paid = sf_paid + unlinked_verified
             remaining_fees = max(Decimal('0'), net_total - total_paid)
 
@@ -935,7 +939,10 @@ def _build_grouped_payment_payloads(page_entries, include_payments=True):
             icsi_fees_paid = sf_icsi_paid + unlinked_icsi_verified
             icsi_fees_remaining = max(Decimal('0'), icsi_fees_total - icsi_fees_paid)
         elif admission is not None:
+            original_total_fees = Decimal(str(admission.original_total_fees or 0))
+            total_discount = min(original_total_fees, scholarship_amount)
             total_fees = Decimal(str(admission.total_fees or 0))
+            net_total_fees = total_fees
             verified_sum = sum(
                 (Decimal(str(r['amount'] or 0)) for r in institute_verified_rows),
                 Decimal('0'),
@@ -963,6 +970,9 @@ def _build_grouped_payment_payloads(page_entries, include_payments=True):
                 ),
                 Decimal('0'),
             )
+            original_total_fees = total_fees
+            total_discount = Decimal('0')
+            net_total_fees = total_fees
             total_paid = sum(
                 (
                     Decimal(str(p.amount or 0))
@@ -1032,6 +1042,15 @@ def _build_grouped_payment_payloads(page_entries, include_payments=True):
             'course_name': _resolve_grouped_course_name(student, admission, student_fees),
             'batch_name': _resolve_grouped_batch_name(student, admission, student_fees),
             'fee_structure_name': _resolve_grouped_fee_structure_name(admission, student_fees),
+            'original_total_fees': original_total_fees,
+            'discount': total_discount,
+            'scholarship_amount': scholarship_amount,
+            'scholarship': (
+                __import__('leads.serializers', fromlist=['LeadScholarshipSerializer'])
+                .LeadScholarshipSerializer(scholarship_obj).data
+                if scholarship_obj is not None else None
+            ),
+            'net_total_fees': net_total_fees,
             'total_fees': total_fees,
             'total_paid': total_paid,
             'remaining_fees': remaining_fees,
@@ -1040,6 +1059,7 @@ def _build_grouped_payment_payloads(page_entries, include_payments=True):
             'icsi_fees_paid': icsi_fees_paid,
             'icsi_fees_remaining': icsi_fees_remaining,
             'icsi_fees_status': icsi_fees_status,
+            'total_remaining_fees': remaining_fees + icsi_fees_remaining,
             'payment_count': len(sorted_payments),
             'latest_payment_date': latest_payment_date,
         }
@@ -3919,6 +3939,7 @@ class MyFeesAPIView(APIView):
                         'admission_id': str(admission.id) if admission else '',
                         'fee_type': 'icsi',
                         'type': 'payment_approval_pending',
+                        'skip_whatsapp': True,
                     },
                     notification_type='fees',
                     action_required=True,

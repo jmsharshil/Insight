@@ -706,3 +706,426 @@ class CourseUpgradeProgressionTest(TestCase):
         self.assertEqual(self.student.course, 'cs_executive')
         self.assertEqual(self.student.batch_id, new_batch.id)
         self.assertEqual(self.student.current_batch_name, new_batch.name)
+
+
+class StudentTopperTagTest(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.org = Organization.objects.create(name='Topper Test Org')
+        self.branch = Branch.objects.create(
+            name='Topper Branch',
+            city='Ahmedabad',
+            organization=self.org,
+        )
+        self.admin = User.objects.create_user(
+            username='topper-admin',
+            email='topper-admin@example.com',
+            password='password123',
+            name='Topper Admin',
+            role='super_admin',
+            organization=self.org,
+        )
+        self.counsellor = User.objects.create_user(
+            username='topper-counsellor',
+            email='topper-counsellor@example.com',
+            password='password123',
+            name='Topper Counsellor',
+            role='counsellor',
+            organization=self.org,
+            branch=self.branch,
+        )
+        self.student_user_1 = User.objects.create_user(
+            username='topper-stu-1',
+            email='topper-stu-1@example.com',
+            password='password123',
+            name='Aarav Patel',
+            role='student',
+            organization=self.org,
+        )
+        self.student_user_2 = User.objects.create_user(
+            username='topper-stu-2',
+            email='topper-stu-2@example.com',
+            password='password123',
+            name='Diya Shah',
+            role='student',
+            organization=self.org,
+        )
+        self.parent_user = User.objects.create_user(
+            username='topper-parent',
+            email='topper-parent@example.com',
+            password='password123',
+            name='Parent User',
+            role='parents',
+            organization=self.org,
+        )
+
+        self.student_1 = self._create_student(self.student_user_1, 'Aarav', 'Patel', 'topper-stu-1@example.com')
+        self.student_2 = self._create_student(self.student_user_2, 'Diya', 'Shah', 'topper-stu-2@example.com')
+
+    def _create_student(self, user, first_name, surname, email):
+        admission = Admission.objects.create(
+            first_name=first_name,
+            surname=surname,
+            father_name='Father',
+            mother_name='Mother',
+            dob='2005-01-01',
+            category='gen',
+            email=email,
+            email_parent='parent@example.com',
+            phone_student='9876543210',
+            phone_father='9876543211',
+            street='123 Main St',
+            city='Ahmedabad',
+            state='Gujarat',
+            pincode='380001',
+            course='cseet',
+            group_module='full',
+            batch_attempt='june',
+            qualification='pass_12',
+            reference='google',
+            tenth_medium='english',
+            tenth_school='School',
+            tenth_percentage='85.00',
+            tenth_percentile='90.00',
+            twelfth_medium='english',
+            twelfth_school='School',
+            twelfth_percentage='90.00',
+            twelfth_percentile='95.00',
+            branch=self.branch,
+            status='enrolled',
+        )
+        return Student.objects.create(
+            admission=admission,
+            user=user,
+            branch=self.branch,
+            first_name=first_name,
+            surname=surname,
+            father_name='Father',
+            mother_name='Mother',
+            dob='2005-01-01',
+            category='gen',
+            email=email,
+            phone_student='9876543210',
+            phone_father='9876543211',
+            street='123 Main St',
+            city='Ahmedabad',
+            state='Gujarat',
+            pincode='380001',
+            course='cseet',
+            group_module='full',
+            batch_attempt='june',
+            qualification='pass_12',
+            location='Ahmedabad',
+        )
+
+    def test_mark_unmark_and_list_topper_students(self):
+        self.client.force_authenticate(user=self.admin)
+
+        # Initially no toppers
+        res = self.client.get('/api/v1/students/toppers/')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()['count'], 0)
+
+        # Mark student_1 as topper via dedicated endpoint
+        mark_res = self.client.post(
+            f'/api/v1/students/{self.student_1.id}/topper/',
+            {'is_topper': True},
+            format='json',
+        )
+        self.assertEqual(mark_res.status_code, 200)
+        self.assertTrue(mark_res.json()['data']['is_topper'])
+        self.student_1.refresh_from_db()
+        self.assertTrue(self.student_1.is_topper)
+
+        # Topper list includes only student_1
+        toppers_res = self.client.get('/api/v1/students/toppers/')
+        self.assertEqual(toppers_res.status_code, 200)
+        toppers_data = toppers_res.json()['data']
+        self.assertEqual(len(toppers_data), 1)
+        self.assertEqual(toppers_data[0]['id'], str(self.student_1.id))
+        self.assertTrue(toppers_data[0]['is_topper'])
+
+        # Student list filter ?is_topper=true and ?is_topper=false
+        filter_true = self.client.get('/api/v1/students/?is_topper=true')
+        self.assertEqual(filter_true.status_code, 200)
+        self.assertEqual([s['id'] for s in filter_true.json()['data']], [str(self.student_1.id)])
+
+        filter_false = self.client.get('/api/v1/students/?is_topper=false')
+        self.assertEqual(filter_false.status_code, 200)
+        self.assertEqual([s['id'] for s in filter_false.json()['data']], [str(self.student_2.id)])
+
+        # Detail and self-profile expose is_topper
+        detail_res = self.client.get(f'/api/v1/students/{self.student_1.id}/')
+        self.assertEqual(detail_res.status_code, 200)
+        self.assertTrue(detail_res.json()['data']['is_topper'])
+
+        profile_res = self.client.get(f'/api/v1/students/{self.student_1.id}/profile/')
+        self.assertEqual(profile_res.status_code, 200)
+        self.assertTrue(profile_res.json()['data']['is_topper'])
+
+        # Toggle via POST with empty payload unmarks student_1
+        toggle_res = self.client.post(f'/api/v1/students/{self.student_1.id}/topper/', {}, format='json')
+        self.assertEqual(toggle_res.status_code, 200)
+        self.assertFalse(toggle_res.json()['data']['is_topper'])
+
+        # Topper list is empty again
+        self.assertEqual(self.client.get('/api/v1/students/toppers/').json()['count'], 0)
+
+    def test_patch_student_and_staff_can_mark_topper_but_student_parent_forbidden(self):
+        # Counsellor (staff user with students access) can mark topper via PATCH /students/<id>/
+        self.client.force_authenticate(user=self.counsellor)
+        patch_res = self.client.patch(
+            f'/api/v1/students/{self.student_2.id}/',
+            {'is_topper': True},
+            format='json',
+        )
+        self.assertEqual(patch_res.status_code, 200)
+        self.assertTrue(patch_res.json()['data']['is_topper'])
+
+        toppers_res = self.client.get('/api/v1/students/toppers/')
+        self.assertEqual(toppers_res.status_code, 200)
+        self.assertEqual([s['id'] for s in toppers_res.json()['data']], [str(self.student_2.id)])
+
+        # Student role cannot mark/unmark topper
+        self.client.force_authenticate(user=self.student_user_1)
+        stu_res = self.client.post(
+            f'/api/v1/students/{self.student_1.id}/topper/',
+            {'is_topper': True},
+            format='json',
+        )
+        self.assertEqual(stu_res.status_code, 403)
+
+        # Parent role cannot mark/unmark topper
+        self.client.force_authenticate(user=self.parent_user)
+        parent_res = self.client.post(
+            f'/api/v1/students/{self.student_1.id}/topper/',
+            {'is_topper': True},
+            format='json',
+        )
+        self.assertEqual(parent_res.status_code, 403)
+
+    def test_batch_wise_toppers_attendance_and_results_endpoints(self):
+        from datetime import date, time
+        from batches.models import BatchStudent, Subject
+        from attendance.models import AttendanceRecord
+        from exams.models import Exam
+        from results.models import PublishedResult
+
+        course = Course.objects.create(
+            name='Topper CS Course',
+            code='TOP-CS-01',
+            organization=self.org,
+        )
+        subject = Subject.objects.create(
+            name='Company Law',
+            code='CL-101',
+            organization=self.org,
+        )
+        batch_a = Batch.objects.create(
+            name='Batch Alpha',
+            batch_code='TOP-ALPHA',
+            organization=self.org,
+            branch=self.branch,
+            course=course,
+            start_date=date(2026, 1, 1),
+            end_date=date(2026, 12, 31),
+            is_active=True,
+        )
+        batch_b = Batch.objects.create(
+            name='Batch Beta',
+            batch_code='TOP-BETA',
+            organization=self.org,
+            branch=self.branch,
+            course=course,
+            start_date=date(2026, 1, 1),
+            end_date=date(2026, 12, 31),
+            is_active=True,
+        )
+
+        # Assign both students to batch_a, mark ONLY student_1 as topper
+        self.student_1.batch = batch_a
+        self.student_1.current_batch_name = batch_a.name
+        self.student_1.is_topper = True
+        self.student_1.save(update_fields=['batch', 'current_batch_name', 'is_topper'])
+        BatchStudent.objects.create(batch=batch_a, student=self.student_1)
+
+        self.student_2.batch = batch_a
+        self.student_2.current_batch_name = batch_a.name
+        self.student_2.is_topper = False
+        self.student_2.save(update_fields=['batch', 'current_batch_name', 'is_topper'])
+        BatchStudent.objects.create(batch=batch_a, student=self.student_2)
+
+        # Attendance records for both students on 2026-06-15
+        att_date = date(2026, 6, 15)
+        AttendanceRecord.objects.create(
+            student=self.student_1,
+            batch=batch_a,
+            branch=self.branch,
+            date=att_date,
+            status='present',
+        )
+        AttendanceRecord.objects.create(
+            student=self.student_2,
+            batch=batch_a,
+            branch=self.branch,
+            date=att_date,
+            status='absent',
+        )
+
+        # Exam & PublishedResults for both students
+        exam = Exam.objects.create(
+            branch=self.branch,
+            batch=batch_a,
+            subject=subject,
+            title='Company Law Mock Test',
+            exam_type='unit_test',
+            exam_mode='offline',
+            total_marks=100,
+            pass_marks=40,
+            duration_minutes=90,
+            scheduled_date=att_date,
+            start_time=time(10, 0),
+            end_time=time(11, 30),
+            status='published',
+        )
+        PublishedResult.objects.create(
+            exam=exam,
+            student=self.student_1,
+            marks_obtained=92,
+            total_marks=100,
+            percentage=92.0,
+            is_pass=True,
+            rank=1,
+            published_by=self.admin,
+        )
+        PublishedResult.objects.create(
+            exam=exam,
+            student=self.student_2,
+            marks_obtained=30,
+            total_marks=100,
+            percentage=30.0,
+            is_pass=False,
+            rank=2,
+            published_by=self.admin,
+        )
+
+        self.client.force_authenticate(user=self.admin)
+
+        # 1. Batch-wise topper students list (excludes batch_b with 0 toppers by default)
+        bw_students_res = self.client.get('/api/v1/students/toppers/batch-wise/')
+        self.assertEqual(bw_students_res.status_code, 200)
+        bw_payload = bw_students_res.json()
+        self.assertEqual(bw_payload['count'], 1)
+        self.assertEqual(bw_payload['total_toppers'], 1)
+        self.assertEqual(bw_payload['data'][0]['batch_id'], str(batch_a.id))
+        self.assertEqual(bw_payload['data'][0]['topper_count'], 1)
+        self.assertEqual([s['id'] for s in bw_payload['data'][0]['students']], [str(self.student_1.id)])
+
+        # include_empty=true returns batch_b with topper_count=0 as well
+        bw_all_res = self.client.get('/api/v1/students/toppers/batch-wise/?include_empty=true')
+        self.assertEqual(bw_all_res.status_code, 200)
+        self.assertEqual(bw_all_res.json()['count'], 2)
+
+        # 2. Toppers Attendance endpoints
+        att_students_res = self.client.get(f'/api/v1/attendance/toppers/students/?batch_id={batch_a.id}')
+        self.assertEqual(att_students_res.status_code, 200)
+        self.assertEqual([s['id'] for s in att_students_res.json()['data']], [str(self.student_1.id)])
+        self.assertEqual(att_students_res.json()['data'][0]['attendance_percentage'], 100.0)
+        self.assertTrue(att_students_res.json()['data'][0]['student_profile']['is_topper'])
+
+        # Existing attendance students endpoint supports ?is_topper=true
+        att_filter_res = self.client.get(f'/api/v1/attendance/students/?batch_id={batch_a.id}&is_topper=true')
+        self.assertEqual(att_filter_res.status_code, 200)
+        self.assertEqual([s['id'] for s in att_filter_res.json()['data']], [str(self.student_1.id)])
+
+        att_bw_res = self.client.get(f'/api/v1/attendance/toppers/batch-wise/?date={att_date.isoformat()}')
+        self.assertEqual(att_bw_res.status_code, 200)
+        att_bw_data = att_bw_res.json()['data']
+        self.assertEqual(len(att_bw_data), 1)
+        self.assertEqual(att_bw_data[0]['batch_id'], str(batch_a.id))
+        self.assertEqual(att_bw_data[0]['total_students'], 1)
+        self.assertEqual(att_bw_data[0]['present_count'], 1)
+        self.assertEqual(att_bw_data[0]['absent_count'], 0)
+        self.assertEqual(att_bw_data[0]['attendance_percentage'], 100.0)
+
+        att_reg_res = self.client.get(f'/api/v1/attendance/toppers/batches/{batch_a.id}/register/?month=2026-06')
+        self.assertEqual(att_reg_res.status_code, 200)
+        reg_rows = att_reg_res.json()['data']['register']
+        self.assertEqual([r['student_id'] for r in reg_rows], [str(self.student_1.id)])
+
+        att_hist_res = self.client.get(f'/api/v1/attendance/toppers/history/?batch_id={batch_a.id}')
+        self.assertEqual(att_hist_res.status_code, 200)
+        hist_rows = att_hist_res.json()['data']
+        self.assertEqual(len(hist_rows), 1)
+        self.assertEqual(hist_rows[0]['student_id'], str(self.student_1.id))
+        self.assertEqual(hist_rows[0]['status'], 'present')
+
+        # 3. Toppers Results endpoints
+        res_bw = self.client.get('/api/v1/results/toppers/batch-wise/')
+        self.assertEqual(res_bw.status_code, 200)
+        self.assertEqual(len(res_bw.json()['data']), 1)
+        self.assertEqual(res_bw.json()['data'][0]['batch_id'], str(batch_a.id))
+        self.assertEqual(res_bw.json()['data'][0]['total_students'], 1)
+        self.assertEqual(res_bw.json()['data'][0]['passed_students'], 1)
+        self.assertEqual(res_bw.json()['data'][0]['pass_percentage'], 100.0)
+
+        res_subj = self.client.get('/api/v1/results/toppers/subject-wise/')
+        self.assertEqual(res_subj.status_code, 200)
+        self.assertEqual(len(res_subj.json()['data']), 1)
+        self.assertEqual(res_subj.json()['data'][0]['subject_id'], str(subject.id))
+        self.assertEqual(res_subj.json()['data'][0]['total_students'], 1)
+
+        res_students = self.client.get(f'/api/v1/results/toppers/students/?batch_id={batch_a.id}')
+        self.assertEqual(res_students.status_code, 200)
+        self.assertEqual(res_students.json()['count'], 1)
+        self.assertEqual(res_students.json()['data'][0]['student'], str(self.student_1.id))
+        self.assertEqual(res_students.json()['data'][0]['batch_name'], batch_a.name)
+        self.assertEqual(res_students.json()['data'][0]['subject_name'], subject.name)
+        self.assertTrue(res_students.json()['data'][0]['is_topper'])
+
+        res_summary = self.client.get('/api/v1/results/toppers/summary/')
+        self.assertEqual(res_summary.status_code, 200)
+        self.assertEqual(res_summary.json()['data']['overall']['total_students'], 1)
+        self.assertEqual(res_summary.json()['data']['overall']['pass_percentage'], 100.0)
+
+        res_exam_toppers = self.client.get(f'/api/v1/exams/{exam.id}/results/toppers/')
+        self.assertEqual(res_exam_toppers.status_code, 200)
+        self.assertEqual(res_exam_toppers.json()['count'], 1)
+        self.assertEqual(res_exam_toppers.json()['data'][0]['student'], str(self.student_1.id))
+
+        res_exam_filter = self.client.get(f'/api/v1/exams/{exam.id}/results/?is_topper=true')
+        self.assertEqual(res_exam_filter.status_code, 200)
+        self.assertEqual(res_exam_filter.json()['count'], 1)
+        self.assertEqual(res_exam_filter.json()['data'][0]['student'], str(self.student_1.id))
+
+        # 4. Toppers Results Export endpoints (CSV & Excel)
+        export_default = self.client.get(f'/api/v1/results/toppers/export/?batch_id={batch_a.id}')
+        self.assertEqual(export_default.status_code, 200)
+        self.assertIn('text/csv', export_default['Content-Type'])
+        self.assertIn('topper_results_students_', export_default['Content-Disposition'])
+        csv_text = export_default.content.decode('utf-8')
+        self.assertIn('Aarav Patel', csv_text)
+        self.assertNotIn('Diya Shah', csv_text)
+
+        export_bw = self.client.get('/api/v1/results/toppers/export/?type=batch-wise')
+        self.assertEqual(export_bw.status_code, 200)
+        bw_csv = export_bw.content.decode('utf-8')
+        self.assertIn('Batch Alpha', bw_csv)
+        self.assertIn(',1,1,100.0,', bw_csv)
+
+        export_subj = self.client.get('/api/v1/results/toppers/export/?type=subject-wise')
+        self.assertEqual(export_subj.status_code, 200)
+        self.assertIn('Company Law', export_subj.content.decode('utf-8'))
+
+        export_exam = self.client.get(f'/api/v1/results/toppers/export/?type=exam&exam_id={exam.id}')
+        self.assertEqual(export_exam.status_code, 200)
+        self.assertIn('spreadsheetml.sheet', export_exam['Content-Type'])
+        self.assertIn('topper_results_exam_', export_exam['Content-Disposition'])
+
+        # Verify Excel workbook contains only topper student (header + 1 topper row)
+        from io import BytesIO
+        from openpyxl import load_workbook
+        wb = load_workbook(BytesIO(export_exam.content))
+        ws = wb.active
+        names = [ws.cell(row=r, column=1).value for r in range(2, ws.max_row + 1)]
+        self.assertEqual(names, ['Aarav Patel'])

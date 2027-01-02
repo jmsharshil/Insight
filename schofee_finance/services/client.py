@@ -425,11 +425,12 @@ class SchoFeeClient:
             payload["courseShortDescription"] = str(course_short_description)
         if extra_payload:
             payload.update(extra_payload)
+        key = idempotency_key or f"course-{uuid.uuid4().hex[:12]}"
         return self._request(
             "POST",
             endpoint,
             json_data=payload,
-            idempotency_key=idempotency_key,
+            idempotency_key=key,
         )
 
     def list_banks(self) -> Dict[str, Any]:
@@ -634,7 +635,7 @@ class SchoFeeClient:
         if participant_id:
             payload["participantId"] = participant_id
 
-        key = idempotency_key or f"credit-{student_id}-{participant_id or 'default'}-{int(time.time())}"
+        key = idempotency_key or f"credit-{student_id}-{participant_id or 'default'}-{uuid.uuid4().hex[:12]}"
         return self._request(
             "POST",
             f"students/{student_id}/credit-report-requests",
@@ -658,7 +659,7 @@ class SchoFeeClient:
             "requestId": request_id,
             "RequestId": request_id,
         }
-        key = idempotency_key or f"credit-resend-{request_id}-{int(time.time())}"
+        key = idempotency_key or f"credit-resend-{request_id}-{uuid.uuid4().hex[:12]}"
         return self._request(
             "POST",
             f"students/{student_id}/credit-otp-resends",
@@ -684,7 +685,7 @@ class SchoFeeClient:
             "RequestId": request_id,
             "otp": str(otp),
         }
-        key = idempotency_key or f"credit-verify-{request_id}-{int(time.time())}"
+        key = idempotency_key or f"credit-verify-{request_id}-{uuid.uuid4().hex[:12]}"
         return self._request(
             "POST",
             f"students/{student_id}/credit-otp-verifications",
@@ -714,7 +715,7 @@ class SchoFeeClient:
         if password:
             data_payload["password"] = password
 
-        key = idempotency_key or f"bank-stmt-{student_id}-{bank_id}-{int(time.time())}"
+        key = idempotency_key or f"bank-stmt-{student_id}-{bank_id}-{uuid.uuid4().hex[:12]}"
         return self._request(
             "POST",
             f"students/{student_id}/bank-statements",
@@ -740,7 +741,7 @@ class SchoFeeClient:
             "bankId": int(bank_id),
             "documentIds": document_ids,
         }
-        key = idempotency_key or f"bank-val-{student_id}-{int(time.time())}"
+        key = idempotency_key or f"bank-val-{student_id}-{uuid.uuid4().hex[:12]}"
         return self._request(
             "POST",
             f"students/{student_id}/bank-statements/validations",
@@ -767,7 +768,7 @@ class SchoFeeClient:
             "documentIds": document_ids,
             "DocumentIds": document_ids,
         }
-        key = idempotency_key or f"bank-rep-{student_id}-{int(time.time())}"
+        key = idempotency_key or f"bank-rep-{student_id}-{uuid.uuid4().hex[:12]}"
         return self._request(
             "POST",
             f"students/{student_id}/banking-report-requests",
@@ -786,7 +787,7 @@ class SchoFeeClient:
         Scope: banking:documents:write
         Returns: {documentId, status: 'DELETED'}
         """
-        key = idempotency_key or f"bank-del-{student_id}-{document_id}-{int(time.time())}"
+        key = idempotency_key or f"bank-del-{student_id}-{document_id}-{uuid.uuid4().hex[:12]}"
         return self._request(
             "POST",
             f"students/{student_id}/bank-statements/{document_id}/delete",
@@ -813,7 +814,7 @@ class SchoFeeClient:
         if password:
             data["password"] = password
 
-        key = idempotency_key or f"bank-rep-{student_id}-{document_id}-{int(time.time())}"
+        key = idempotency_key or f"bank-reupload-{student_id}-{document_id}-{uuid.uuid4().hex[:12]}"
         return self._request(
             "POST",
             f"students/{student_id}/bank-statements/{document_id}/reupload",
@@ -866,20 +867,29 @@ class SchoFeeClient:
         Scope: offers:evaluate
         Returns: {evaluationId, status: 'PROCESSING'|'ACCEPTED'}
         """
-        key = idempotency_key or f"offer-eval-{loan_application_id}-{int(time.time())}"
+        key = idempotency_key or f"offer-eval-{loan_application_id}-{uuid.uuid4().hex[:12]}"
         return self._request(
             "POST",
             f"loan-applications/{loan_application_id}/offer-evaluations",
             idempotency_key=key,
         )
 
-    def get_loan_offers(self, loan_application_id: str) -> Dict[str, Any]:
+    def get_loan_offers(
+        self,
+        loan_application_id: str,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         GET /v1/loan-applications/{loanApplicationId}/offers
         Scope: offers:read
         Returns: {evaluationId, evaluationStatus, policyEvaluationStatus, items: [{offerId, nbfcId, lenderName, emiAmount, tenureInMonths, ...}]}
         """
-        return self._request("GET", f"loan-applications/{loan_application_id}/offers")
+        key = idempotency_key or f"offers-{loan_application_id}-{uuid.uuid4().hex[:12]}"
+        return self._request(
+            "GET",
+            f"loan-applications/{loan_application_id}/offers",
+            idempotency_key=key,
+        )
 
     def pay_processing_fee(
         self,
@@ -892,7 +902,7 @@ class SchoFeeClient:
         Scope: payments:write
         Returns: {loanApplicationId, nbfcId, amount, currency, status: 'PAYMENT_REQUIRED'|'PAID'|'NOT_REQUIRED', linkId, shortUrl, expiresAt}
         """
-        key = idempotency_key or f"proc-fee-{loan_application_id}-{nbfc_id}-{int(time.time())}"
+        key = idempotency_key or f"proc-fee-{loan_application_id}-{nbfc_id}-{uuid.uuid4().hex[:12]}"
         return self._request(
             "POST",
             f"loan-applications/{loan_application_id}/{nbfc_id}/payprocessingfees",
@@ -915,7 +925,7 @@ class SchoFeeClient:
             "offerId": offer_id,
             "OfferId": offer_id,
         }
-        key = idempotency_key or f"submit-{loan_application_id}-{offer_id}-{int(time.time())}"
+        key = idempotency_key or f"submit-{loan_application_id}-{offer_id}-{uuid.uuid4().hex[:12]}"
         return self._request(
             "POST",
             f"loan-applications/{loan_application_id}/submissions",
@@ -927,10 +937,16 @@ class SchoFeeClient:
         self,
         loan_application_id: str,
         submission_id: str,
+        idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         GET /v1/loan-applications/{loanApplicationId}/submissions/{submissionId}
         Scope: loan-applications:read
         Returns: {submissionId, status: 'PROCESSING'|'SUBMITTED'|'FAILED', errorCode, updatedAt}
         """
-        return self._request("GET", f"loan-applications/{loan_application_id}/submissions/{submission_id}")
+        key = idempotency_key or f"sub-status-{submission_id}-{uuid.uuid4().hex[:12]}"
+        return self._request(
+            "GET",
+            f"loan-applications/{loan_application_id}/submissions/{submission_id}",
+            idempotency_key=key,
+        )

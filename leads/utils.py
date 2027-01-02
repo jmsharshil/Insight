@@ -50,8 +50,10 @@ class LeadService:
             # Set initial stage based on form type
             form_type = validated_data.get('form_type')
             # Inquiry forms start in 'visited' status; an Admission is still
-            # auto-created below so the student receives the admission-form link
-            # along with the brochure, video, and feedback WhatsApp messages.
+            # auto-created below so the student receives the brochure, video,
+            # and admission-form WhatsApp messages in order (feedback is sent
+            # later when a lead with an assigned counsellor moves to follow_up
+            # or converted).
             initial_stage = 'visited' if form_type == 'inquiry' else STAGE_NEW
             validated_data['current_stage'] = initial_stage
 
@@ -118,35 +120,29 @@ class LeadService:
             # an Admission record and notify the student with an admission-form link.
             if form_type == 'inquiry':
                 try:
-                    LeadService.auto_create_admission_for_lead(
-                        lead,
-                        changed_by=user,
-                        send_whatsapp=True,
-                    )
-                except Exception as _exc:
-                    logger.error(
-                        f"auto_create_admission_for_lead failed for lead {lead.id}: {_exc}"
-                    )
-                    # Non-fatal — the lead was created successfully.
-                try:
-                    LeadService.send_contact_form_brochure_whatsapp(lead, delay_seconds=3)
+                    LeadService.send_contact_form_brochure_whatsapp(lead, delay_seconds=0)
                 except Exception as _exc:
                     logger.error(
                         f"send_contact_form_brochure_whatsapp failed for inquiry lead {lead.id}: {_exc}"
                     )
                     # Non-fatal — the lead was created successfully.
                 try:
-                    LeadService.send_contact_form_video_whatsapp(lead, delay_seconds=6)
+                    LeadService.send_contact_form_video_whatsapp(lead, delay_seconds=3)
                 except Exception as _exc:
                     logger.error(
                         f"send_contact_form_video_whatsapp failed for inquiry lead {lead.id}: {_exc}"
                     )
                     # Non-fatal — the lead was created successfully.
                 try:
-                    LeadService.send_inquiry_feedback_whatsapp(lead, delay_seconds=9)
+                    LeadService.auto_create_admission_for_lead(
+                        lead,
+                        changed_by=user,
+                        send_whatsapp=True,
+                        whatsapp_delay_seconds=6,
+                    )
                 except Exception as _exc:
                     logger.error(
-                        f"send_inquiry_feedback_whatsapp failed for inquiry lead {lead.id}: {_exc}"
+                        f"auto_create_admission_for_lead failed for lead {lead.id}: {_exc}"
                     )
                     # Non-fatal — the lead was created successfully.
             elif form_type == 'contact':
@@ -221,7 +217,7 @@ class LeadService:
         task_id = send_whatsapp_with_fallback(
             to=phone,
             template_name="contact_form_brochure__",
-            language_code="en_US",
+            language_code="en",
             components=components,
             delay_seconds=delay_seconds,
             fallback_body=fallback_body,
@@ -350,6 +346,52 @@ class LeadService:
         )
         return task_id
 
+    @staticmethod
+    def has_assigned_counsellor(lead) -> bool:
+        """
+        Return True if the lead has a counsellor assigned (via `lead.counsellor`,
+        `lead.assigned_to` holding the counsellor role, or `'counsellor'` in
+        `lead.role_attributions`).
+        """
+        from incentives.services import _user_matches_role
+
+        if getattr(lead, 'counsellor_id', None):
+            return True
+        assigned = getattr(lead, 'assigned_to', None)
+        if assigned is not None and _user_matches_role(assigned, 'counsellor'):
+            return True
+        attrs = getattr(lead, 'role_attributions', None)
+        if isinstance(attrs, dict) and attrs.get('counsellor'):
+            return True
+        return False
+
+    @staticmethod
+    def send_feedback_whatsapp_once(lead, delay_seconds: int = 0):
+        """
+        Send the counselling feedback WhatsApp Flow (`counselling_feedback`)
+        at most ONCE per lead, and only if the lead has a counsellor assigned.
+        """
+        if getattr(lead, 'feedback_whatsapp_sent', False):
+            logger.info(
+                f"Lead {lead.id} already received feedback WhatsApp — skipping duplicate send."
+            )
+            return None
+
+        if not LeadService.has_assigned_counsellor(lead):
+            logger.info(
+                f"Lead {lead.id} has no assigned counsellor — skipping feedback WhatsApp."
+            )
+            return None
+
+        task_id = LeadService.send_inquiry_feedback_whatsapp(
+            lead,
+            delay_seconds=delay_seconds,
+        )
+        if task_id:
+            Lead.objects.filter(pk=lead.pk).update(feedback_whatsapp_sent=True)
+            lead.feedback_whatsapp_sent = True
+        return task_id
+
     # ─────────────────────────────────────────────────────────────────────────
 
     @staticmethod
@@ -428,7 +470,7 @@ class LeadService:
         return admission
 
     @staticmethod
-    def auto_create_admission_for_lead(lead, changed_by=None, send_whatsapp=True):
+    def auto_create_admission_for_lead(lead, changed_by=None, send_whatsapp=True, whatsapp_delay_seconds=0):
         """
         Auto-create an Admission record from a Lead and optionally send the
         student their admission-form link via email and WhatsApp.
@@ -438,10 +480,11 @@ class LeadService:
           - A CRM user manually moves a lead to the 'converted' stage (send_whatsapp=False)
 
         Args:
-            lead          : Lead instance (already saved)
-            changed_by    : User | None — the actor (None for public form submissions)
-            send_whatsapp : bool — whether to dispatch WhatsApp messages (True on inquiry form,
-                            False on manual stage change to 'converted')
+            lead                   : Lead instance (already saved)
+            changed_by             : User | None — the actor (None for public form submissions)
+            send_whatsapp          : bool — whether to dispatch WhatsApp messages (True on inquiry form,
+                                     False on manual stage change to 'converted')
+            whatsapp_delay_seconds : int — delay before sending the student `admission_process` template
 
         Returns:
             Admission instance, or None if one already exists.
@@ -635,6 +678,7 @@ class LeadService:
                     template_name="admission_process",
                     language_code="en",
                     components=admission_wa_components,
+                    delay_seconds=whatsapp_delay_seconds,
                     fallback_body=text_content,
                 )
                 logger.info(f"Admission form WhatsApp sent to {admission.phone_student} for admission {adm_code}")
@@ -1817,6 +1861,65 @@ def handle_inquiry_feedback_flow_response(
     if lead is None:
         lead = _find_lead_by_phone(sender_wa_id) or _find_lead_by_phone(parsed['mobile'])
 
+    # Auto-populate student_name, mobile, counsellor_name, and course from the linked Lead
+    # (so the WhatsApp Flow only needs to ask the feedback questions).
+    resolved_student_name = ''
+    resolved_mobile = ''
+    resolved_counsellor_name = ''
+    resolved_course = ''
+
+    if lead is not None:
+        resolved_student_name = f"{lead.first_name or ''} {lead.surname or ''}".strip()[:150]
+        resolved_mobile = (lead.phone_student or '').strip()[:32]
+
+        from incentives.services import _user_matches_role
+        from django.contrib.auth import get_user_model
+
+        counsellor_user = getattr(lead, 'counsellor', None)
+        if counsellor_user is None:
+            assigned = getattr(lead, 'assigned_to', None)
+            if assigned is not None and _user_matches_role(assigned, 'counsellor'):
+                counsellor_user = assigned
+        if counsellor_user is None:
+            attrs = getattr(lead, 'role_attributions', None)
+            c_id = attrs.get('counsellor') if isinstance(attrs, dict) else None
+            if c_id:
+                User = get_user_model()
+                counsellor_user = User.objects.filter(id=c_id).first()
+        if counsellor_user is None:
+            counsellor_user = getattr(lead, 'assigned_to', None)
+
+        if counsellor_user is not None:
+            resolved_counsellor_name = (
+                getattr(counsellor_user, 'name', None)
+                or f"{getattr(counsellor_user, 'first_name', '')} {getattr(counsellor_user, 'last_name', '')}".strip()
+                or getattr(counsellor_user, 'email', '')
+                or ''
+            ).strip()[:150]
+
+        lead_course_raw = (getattr(lead, 'course', None) or '').strip().lower()
+        if lead_course_raw == 'cseet':
+            resolved_course = 'cseet'
+        elif lead_course_raw in ('cs_executive', 'executive'):
+            resolved_course = 'executive'
+        elif lead_course_raw in ('cs_professional', 'professional'):
+            resolved_course = 'professional'
+        elif lead_course_raw:
+            resolved_course = 'other'
+
+    parsed['student_name'] = (
+        resolved_student_name
+        or parsed['student_name']
+        or str(sender_name or '').strip()[:150]
+    )
+    parsed['mobile'] = (
+        resolved_mobile
+        or parsed['mobile']
+        or str(sender_wa_id or '').strip()[:32]
+    )
+    parsed['counsellor_name'] = resolved_counsellor_name or parsed['counsellor_name']
+    parsed['course'] = parsed['course'] or resolved_course
+
     defaults = {
         'lead': lead,
         'sender_wa_id': str(sender_wa_id or '').strip(),
@@ -2585,5 +2688,115 @@ def handle_sales_plan_whatsapp_approval(sender_wa_id, payload_str, text_str=""):
 
     apply_sales_plan_contact_decision(plan, action=action, sender_wa_id=sender_wa_id)
     return True
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Lead Scholarship — Sync Approved Scholarship to Admission & StudentFee
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def apply_approved_scholarship_to_admission_and_fees(scholarship, acting_user=None):
+    """
+    Sync an approved LeadScholarship to its linked Admission (unpaid payment amount /
+    pending offline payment / Razorpay link) and any existing StudentFee records.
+    Safe and idempotent — calling multiple times will never double-deduct.
+    """
+    from decimal import Decimal
+
+    if not scholarship or scholarship.status != 'approved':
+        return
+
+    lead = scholarship.lead
+    if not lead:
+        return
+
+    try:
+        admission = lead.admission
+    except Exception:
+        admission = None
+
+    if admission is None:
+        return
+
+    # 1. Sync unpaid Admission payment amount & pending admission payment
+    try:
+        if (
+            admission.fee_structure_id
+            and not admission.is_paid
+            and not admission.is_razorpay_paid
+            and admission.status not in ('enrolled', 'approved')
+            and admission.payment_type in ('token', 'full_payment')
+        ):
+            new_amount = admission.get_effective_payment_amount()
+            if new_amount is not None and Decimal(str(admission.payment_amount or 0)) != new_amount:
+                admission.payment_amount = new_amount
+                admission.save(update_fields=['payment_amount', 'updated_at'])
+
+            # Update pending (unverified) institute payment on this admission if full_payment
+            if admission.payment_type == 'full_payment' and new_amount is not None:
+                from fees.models import Payment
+                pending_payments = Payment.objects.filter(
+                    admission=admission,
+                    fee_type='institute',
+                    status='approval_pending',
+                )
+                for pmt in pending_payments:
+                    if Decimal(str(pmt.amount or 0)) != new_amount:
+                        pmt.amount = new_amount
+                        pmt.save(update_fields=['amount', 'updated_at'])
+
+            # If an unpaid Razorpay link was already generated for the old amount,
+            # attempt to refresh it safely (non-fatal if Razorpay is not configured).
+            if admission.razorpay_payment_link and admission.payment_type == 'full_payment':
+                try:
+                    from onboarding.views import _setup_payment_bank_and_notify
+                    _setup_payment_bank_and_notify(admission)
+                except Exception as rp_exc:
+                    logger.warning(
+                        "Scholarship %s: could not refresh Razorpay link for admission %s: %s",
+                        scholarship.id, admission.id, rp_exc,
+                    )
+    except Exception as adm_exc:
+        logger.error(
+            "Scholarship %s: failed syncing admission %s: %s",
+            scholarship.id, getattr(admission, 'id', None), adm_exc,
+        )
+
+    # 2. Sync existing StudentFee records if student is already enrolled
+    try:
+        student = getattr(admission, 'student_profile', None)
+    except Exception:
+        student = None
+
+    if student is not None:
+        try:
+            from fees.models import InstallmentItem
+            from fees.utils import update_student_fee_status
+
+            applied = scholarship.applied_amount
+            reason = scholarship.discount_reason_text
+
+            for sf in student.student_fees.all():
+                sf_total = Decimal(str(sf.total_amount or 0))
+                new_discount = min(sf_total, applied).quantize(Decimal('0.01'))
+                sf.discount = new_discount
+                if reason:
+                    sf.discount_reason = reason
+                sf.save(update_fields=['discount', 'discount_reason', 'updated_at'])
+
+                # Update single lumpsum unpaid installment item if present
+                for plan in sf.installment_plans.filter(installment_months__isnull=True):
+                    items = list(plan.items.all())
+                    if len(items) == 1 and not items[0].is_paid:
+                        net_amt = max(Decimal('0.00'), sf_total - new_discount).quantize(Decimal('0.01'))
+                        if Decimal(str(items[0].amount or 0)) != net_amt:
+                            items[0].amount = net_amt
+                            items[0].save(update_fields=['amount'])
+
+                update_student_fee_status(sf.id)
+        except Exception as sf_exc:
+            logger.error(
+                "Scholarship %s: failed syncing StudentFee for student %s: %s",
+                scholarship.id, getattr(student, 'id', None), sf_exc,
+            )
 
 

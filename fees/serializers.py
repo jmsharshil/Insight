@@ -338,10 +338,25 @@ class StudentFeeListSerializer(serializers.ModelSerializer):
     student_name = serializers.SerializerMethodField()
     fee_name = serializers.CharField(source='fee_structure.name', read_only=True)
     amount_due = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    net_amount = serializers.SerializerMethodField()
+    scholarship = serializers.SerializerMethodField()
     icsi_amount_due = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     icsi_fees_payment = serializers.SerializerMethodField()
     course_name = serializers.SerializerMethodField()
     batch_name = serializers.SerializerMethodField()
+
+    def get_net_amount(self, obj):
+        total = Decimal(str(obj.total_amount or 0))
+        disc = Decimal(str(obj.discount or 0))
+        return f"{max(Decimal('0.00'), total - disc):.2f}"
+
+    def get_scholarship(self, obj):
+        adm = getattr(getattr(obj, 'student', None), 'admission', None)
+        sch = adm.scholarship if adm is not None else None
+        if sch is None:
+            return None
+        from leads.serializers import LeadScholarshipSerializer
+        return LeadScholarshipSerializer(sch).data
 
     def get_student_name(self, obj):
         return obj.student.full_name if obj.student else ''
@@ -365,7 +380,8 @@ class StudentFeeListSerializer(serializers.ModelSerializer):
         fields = ['id', 'student', 'student_name', 'fee_structure', 'fee_name',
                   'total_amount', 'original_total_amount', 'total_fees_after_installment',
                   'after_24h_fee_applied', 'after_24h_fee_applied_at', 'token_paid_at',
-                  'discount', 'amount_paid', 'amount_due',
+                  'discount', 'discount_reason', 'net_amount', 'scholarship',
+                  'amount_paid', 'amount_due',
                   'status', 'status_display',
                   'icsi_fees_payment', 'icsi_total_amount', 'icsi_amount_paid', 'icsi_amount_due',
                   'icsi_status', 'icsi_status_display',
@@ -378,12 +394,27 @@ class StudentFeeDetailSerializer(serializers.ModelSerializer):
     student_email = serializers.CharField(source='student.email', read_only=True)
     fee_name = serializers.CharField(source='fee_structure.name', read_only=True)
     amount_due = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+    net_amount = serializers.SerializerMethodField()
+    scholarship = serializers.SerializerMethodField()
     icsi_amount_due = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     icsi_fees_payment = serializers.SerializerMethodField()
     status_display = serializers.CharField(source='get_status_display', read_only=True)
     icsi_status_display = serializers.CharField(source='get_icsi_status_display', read_only=True)
     payments = serializers.SerializerMethodField()
     installment_plans = serializers.SerializerMethodField()
+
+    def get_net_amount(self, obj):
+        total = Decimal(str(obj.total_amount or 0))
+        disc = Decimal(str(obj.discount or 0))
+        return f"{max(Decimal('0.00'), total - disc):.2f}"
+
+    def get_scholarship(self, obj):
+        adm = getattr(getattr(obj, 'student', None), 'admission', None)
+        sch = adm.scholarship if adm is not None else None
+        if sch is None:
+            return None
+        from leads.serializers import LeadScholarshipSerializer
+        return LeadScholarshipSerializer(sch).data
 
     def get_student_name(self, obj):
         return obj.student.full_name if obj.student else ''
@@ -714,6 +745,11 @@ class GroupedStudentPaymentSummarySerializer(serializers.Serializer):
     course_name = serializers.CharField(allow_null=True)
     batch_name = serializers.CharField(allow_null=True)
     fee_structure_name = serializers.CharField(allow_null=True)
+    original_total_fees = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
+    discount = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
+    scholarship_amount = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
+    scholarship = serializers.DictField(allow_null=True, required=False)
+    net_total_fees = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
     total_fees = serializers.DecimalField(max_digits=12, decimal_places=2)
     total_paid = serializers.DecimalField(max_digits=12, decimal_places=2)
     remaining_fees = serializers.DecimalField(max_digits=12, decimal_places=2)
@@ -722,6 +758,7 @@ class GroupedStudentPaymentSummarySerializer(serializers.Serializer):
     icsi_fees_paid = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
     icsi_fees_remaining = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
     icsi_fees_status = serializers.CharField(required=False)
+    total_remaining_fees = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
     payment_count = serializers.IntegerField()
     latest_payment_date = serializers.DateField(allow_null=True)
 

@@ -528,8 +528,34 @@ class Admission(models.Model):
         return compute_icsi_fee_status(total, paid, pending_statuses=pending_statuses)
 
     @property
-    def total_fees(self):
-        """Total fees defined for this admission based on fee structure and selected group_module.
+    def scholarship(self):
+        """Return the LeadScholarship linked to this admission's lead, if any."""
+        if not self.lead_id:
+            return None
+        try:
+            return self.lead.scholarship
+        except Exception:
+            return None
+
+    @property
+    def scholarship_amount(self):
+        """Return approved scholarship amount applied to this admission (0.00 if none/pending/rejected)."""
+        sch = self.scholarship
+        if sch and sch.status == 'approved':
+            return Decimal(str(sch.total_scholarship_amount or 0)).quantize(Decimal('0.01'))
+        return Decimal('0.00')
+
+    @property
+    def scholarship_discount_reason(self):
+        """Human-readable discount reason derived from approved scholarship criteria."""
+        sch = self.scholarship
+        if sch and sch.status == 'approved':
+            return sch.discount_reason_text
+        return ''
+
+    @property
+    def original_total_fees(self):
+        """Gross institute fees defined for this admission BEFORE scholarship deduction.
         Resolves module-specific fees (e.g. module_1, module_2, or both/all modules) via _get_module_fee,
         falling back to FeeStructure.total_amount, StudentFee, or course defaults.
         """
@@ -574,6 +600,123 @@ class Admission(models.Model):
         }
         normalized = (getattr(self, 'course', '') or '').strip().lower().replace(' ', '_').replace('-', '_')
         return default_course_fees.get(normalized, Decimal('1000'))
+
+    @property
+    def total_fees(self):
+        """Net institute fees payable for this admission after deducting any Super Admin-approved scholarship."""
+        gross = self.original_total_fees
+        approved_sch = self.scholarship_amount
+        if approved_sch > Decimal('0'):
+            return max(Decimal('0.00'), gross - approved_sch)
+        return gross
+
+    def get_effective_payment_amount(self):
+        """
+        Compute the configured payable amount for this admission based on fee_structure,
+        payment_type, and approved scholarship (deducted from institute fees only).
+        - token: token_amount (capped at net institute fee if net fee is lower)
+        - full_payment: net institute fee (gross institute fee - approved scholarship, >= 0)
+        - otherwise: net institute fee
+        """
+        fs = getattr(self, 'fee_structure', None)
+        if not fs:
+            return self.total_fees
+
+        from onboarding.views import _get_module_fee
+        gross_module_fee = _get_module_fee(
+            fs,
+            self.group_module,
+            icsi_fees_payment=getattr(self, 'icsi_fees_payment', None),
+        )
+        if gross_module_fee <= Decimal('0'):
+            gross_module_fee = Decimal(str(fs.total_amount or 0))
+        net_fee = max(Decimal('0.00'), gross_module_fee - self.scholarship_amount)
+
+        if self.payment_type == 'token':
+            token_val = Decimal(str(fs.token_amount or 0))
+            if token_val > Decimal('0') and net_fee > Decimal('0'):
+                return min(token_val, net_fee)
+            return Decimal('0.00') if net_fee <= Decimal('0') else token_val
+        if self.payment_type == 'full_payment':
+            return net_fee
+        return net_fee
+
+    @property
+    def fee_breakdown(self):
+        """Structured fee breakdown showing gross institute fees, scholarship details, net institute fees, and ICSI fees."""
+        has_student_fee = False
+        if hasattr(self, 'student_profile') and self.student_profile:
+            try:
+                has_student_fee = self.student_profile.student_fees.exists()
+            except Exception:
+                has_student_fee = False
+
+        fee_structure_selected = bool(self.fee_structure_id) or has_student_fee
+        gross = (
+            Decimal(str(self.original_total_fees or 0)).quantize(Decimal('0.01'))
+            if fee_structure_selected
+            else Decimal('0.00')
+        )
+        sch = self.scholarship
+        approved_sch = self.scholarship_amount
+        deducted = min(gross, approved_sch).quantize(Decimal('0.01')) if gross > Decimal('0') else Decimal('0.00')
+        net_inst = max(Decimal('0.00'), gross - approved_sch).quantize(Decimal('0.01')) if fee_structure_selected else Decimal('0.00')
+        icsi_reg = Decimal(str(self.icsi_registration_fees or 0)).quantize(Decimal('0.01'))
+        icsi_exam = Decimal(str(self.icsi_exam_fees or 0)).quantize(Decimal('0.01'))
+        icsi_total = Decimal(str(self.icsi_fees_total or 0)).quantize(Decimal('0.01'))
+        paid = Decimal(str(self.paid_amount or 0)).quantize(Decimal('0.01'))
+        remaining = (
+            Decimal(str(self.remaining_fees or 0)).quantize(Decimal('0.01'))
+            if fee_structure_selected
+            else Decimal('0.00')
+        )
+
+        raw_token = Decimal(str(getattr(self.fee_structure, 'token_amount', 0) or 0)).quantize(Decimal('0.01')) if self.fee_structure_id else Decimal('0.00')
+        effective_token = (
+            min(raw_token, net_inst).quantize(Decimal('0.01'))
+            if (raw_token > Decimal('0') and net_inst > Decimal('0'))
+            else (Decimal('0.00') if net_inst <= Decimal('0') else raw_token)
+        )
+
+        items = []
+        if sch is not None:
+            for item in sch.scholarship_items:
+                entry = {
+                    'slot': item['slot'],
+                    'criteria': item['criteria'],
+                    'criteria_display': item['criteria_display'],
+                    'amount': f"{item['amount']:.2f}",
+                }
+                if item.get('student_reference_name'):
+                    entry['student_reference_name'] = item['student_reference_name']
+                items.append(entry)
+
+        return {
+            'fee_structure_selected': fee_structure_selected,
+            'fee_structure_id': str(self.fee_structure_id) if self.fee_structure_id else None,
+            'fee_structure_name': self.fee_structure.name if (self.fee_structure_id and self.fee_structure) else None,
+            'institute_fees': f"{gross:.2f}",
+            'original_total_fees': f"{gross:.2f}",
+            'scholarship_status': sch.status if sch else None,
+            'scholarship_status_display': sch.get_status_display() if sch else None,
+            'scholarship_applied': bool(sch and sch.is_approved and approved_sch > Decimal('0')),
+            'scholarship_items': items,
+            'student_reference_name': (sch.student_reference_name or None) if sch else None,
+            'requested_scholarship_amount': f"{Decimal(str(sch.total_scholarship_amount or 0)):.2f}" if sch else '0.00',
+            'approved_scholarship_amount': f"{approved_sch:.2f}",
+            'scholarship_amount': f"{approved_sch:.2f}",
+            'effective_scholarship_deduction': f"{deducted:.2f}",
+            'net_institute_fees': f"{net_inst:.2f}",
+            'total_fees': f"{net_inst:.2f}",
+            'token_amount': f"{effective_token:.2f}",
+            'icsi_registration_fees': f"{icsi_reg:.2f}",
+            'icsi_exam_fees': f"{icsi_exam:.2f}",
+            'icsi_discount_percent': self.icsi_discount_percent,
+            'icsi_fees_total': f"{icsi_total:.2f}",
+            'total_payable_fees': f"{(net_inst + icsi_total):.2f}",
+            'paid_amount': f"{paid:.2f}",
+            'remaining_fees': f"{remaining:.2f}",
+        }
 
     @property
     def remaining_fees(self):

@@ -360,6 +360,10 @@ def is_notification_allowed_for_super_admin(
     if event_type in FACULTY_SESSION_EVENT_TYPES or 'session_report_id' in data:
         return True
 
+    # 10. Lead scholarship approval requests
+    if 'scholarship_id' in data or event_type.startswith('scholarship_'):
+        return True
+
     return False
 
 

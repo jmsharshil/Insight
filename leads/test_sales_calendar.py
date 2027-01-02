@@ -1005,3 +1005,80 @@ class SalesCalendarAPITests(TestCase):
         # Second run does not duplicate any of them
         counts2 = send_sales_plan_contact_reminders_and_reconfirmations()
         self.assertEqual(sum(counts2.values()), 0)
+
+    @patch('leads.utils.send_sales_plan_contact_approval_whatsapp', return_value=True)
+    @patch('leads.utils.notify_sales_event_change', return_value=None)
+    def test_editing_any_of_10_seminar_fields_resends_confirmation_and_skips_rejected_or_unrelated(
+        self, mock_notify, mock_send_wa
+    ):
+        self.client.force_authenticate(user=self.sales1)
+
+        # 1. Editing unrelated field (description) on a confirmed plan -> NO resend, stays confirmed
+        r_unrelated = self.client.patch(
+            f'/api/v1/sales/plans/{self.seminar_plan.id}/',
+            {'description': 'Updated internal description only'},
+            format='json',
+        )
+        self.assertEqual(r_unrelated.status_code, status.HTTP_200_OK)
+        self.seminar_plan.refresh_from_db()
+        self.assertEqual(self.seminar_plan.status, 'confirmed')
+        mock_send_wa.assert_not_called()
+
+        # 2. Editing seminar details via PATCH (e.g., time + attendees + board) -> resets to pending_approval & resends!
+        r_patch = self.client.patch(
+            f'/api/v1/sales/plans/{self.seminar_plan.id}/',
+            {
+                'start_time': '11:00:00',
+                'end_time': '13:00:00',
+                'students_expected': 200,
+                'board': 'gseb',
+            },
+            format='json',
+        )
+        self.assertEqual(r_patch.status_code, status.HTTP_200_OK)
+        self.seminar_plan.refresh_from_db()
+        self.seminar_activity.refresh_from_db()
+        self.assertEqual(self.seminar_plan.status, 'pending_approval')
+        self.assertEqual(self.seminar_plan.contact_approval_status, 'pending')
+        self.assertEqual(self.seminar_activity.students_expected, 200)
+        self.assertEqual(self.seminar_activity.board, 'gseb')
+        self.assertEqual(mock_send_wa.call_count, 1)
+
+        # 3. Mark confirmed again, then edit place via POST /sales/plans/ with `id` -> resends again!
+        self.seminar_plan.status = 'confirmed'
+        self.seminar_plan.contact_approval_status = 'confirmed'
+        self.seminar_plan.contact_confirmed_reminder_7d_sent = True
+        self.seminar_plan.save()
+
+        r_post_edit = self.client.post(
+            '/api/v1/sales/plans/',
+            {
+                'id': str(self.seminar_plan.id),
+                'place': 'St. Xavier Auditorium (New Wing)',
+            },
+            format='json',
+        )
+        self.assertEqual(r_post_edit.status_code, status.HTTP_200_OK)
+        self.seminar_plan.refresh_from_db()
+        self.assertEqual(self.seminar_plan.status, 'pending_approval')
+        self.assertFalse(self.seminar_plan.contact_confirmed_reminder_7d_sent)
+        self.assertEqual(mock_send_wa.call_count, 2)
+
+        # 4. Editing a REJECTED plan -> stays rejected, does NOT resend confirmation
+        SalesDailyActivity.objects.create(
+            user=self.sales1,
+            plan=self.rejected_plan,
+            activity_date=self.rejected_plan.plan_date,
+            name='Rejected Meeting',
+            target_name='Someone',
+            target_number='9825099999',
+        )
+        r_rej = self.client.patch(
+            f'/api/v1/sales/plans/{self.rejected_plan.id}/',
+            {'place': 'New Place', 'start_time': '12:00:00', 'end_time': '13:00:00'},
+            format='json',
+        )
+        self.assertEqual(r_rej.status_code, status.HTTP_200_OK)
+        self.rejected_plan.refresh_from_db()
+        self.assertEqual(self.rejected_plan.status, 'rejected')
+        self.assertEqual(mock_send_wa.call_count, 2)

@@ -146,9 +146,9 @@ def _not_found():
     )
 
 
-def _assign_fee_structure(admission):
-    """Assign the regular or combo FeeStructure when the admission has none."""
-    if admission.fee_structure_id:
+def _assign_fee_structure(admission, force=False):
+    """Assign the regular or combo FeeStructure when the admission has none (or when force=True)."""
+    if admission.fee_structure_id and not force:
         return
 
     if not admission.course or not admission.batch_attempt:
@@ -207,13 +207,13 @@ def _assign_fee_structure(admission):
                 year=attempt_year,
             ).filter(Q(name__icontains='combo') | Q(description__icontains='combo'))
         fs = combo_qs.order_by('-created_at').first()
-        if fs:
+        if fs and (force or not admission.fee_structure_id) and admission.fee_structure_id != fs.id:
             admission.fee_structure = fs
             admission.save(update_fields=['fee_structure'])
             return
         return
 
-    fs = admission.fee_structure
+    fs = None if force else admission.fee_structure
 
     # 1. Try with specific group_module + exact year
     if admission.course != 'cseet' and admission.group_module:
@@ -239,7 +239,7 @@ def _assign_fee_structure(admission):
                 result = qs.filter(batch__course__name__icontains=level_query).first()
             fs = result
 
-    if fs and not admission.fee_structure:
+    if fs and (force or not admission.fee_structure_id) and admission.fee_structure_id != fs.id:
         admission.fee_structure = fs
         admission.save(update_fields=['fee_structure'])
 
@@ -360,27 +360,29 @@ def _setup_payment_bank_and_notify(admission):
     #   5. No fee_structure but payment_amount > 0 → use payment_amount
     #   6. Fallback to hard-coded defaults by course (never 1 Rs)
     total_module_fee = _get_module_fee(fs, admission.group_module, icsi_fees_payment=getattr(admission, 'icsi_fees_payment', None)) if fs else Decimal('0')
+    gross_fee = total_module_fee if total_module_fee > Decimal('0') else (Decimal(str(fs.total_amount or 0)) if fs else Decimal('0'))
+    net_module_fee = max(Decimal('0.00'), gross_fee - admission.scholarship_amount) if fs else Decimal('0')
     token_val = Decimal(str(fs.token_amount or 0)) if fs else Decimal('0')
     curr_pmt_amt = Decimal(str(admission.payment_amount or 0))
 
     if fs:
         if admission.payment_type == 'token':
-            amount_to_pay = token_val
+            amount_to_pay = min(token_val, net_module_fee) if (token_val > Decimal('0') and net_module_fee > Decimal('0')) else (Decimal('0') if net_module_fee <= Decimal('0') else token_val)
         elif admission.payment_type == 'full_payment':
-            amount_to_pay = total_module_fee if total_module_fee > Decimal('0') else Decimal(str(fs.total_amount or 0))
+            amount_to_pay = net_module_fee
         elif admission.payment_type == 'finance':
-            if curr_pmt_amt > 0 and (total_module_fee <= 0 or curr_pmt_amt < total_module_fee):
+            if curr_pmt_amt > 0 and (net_module_fee <= 0 or curr_pmt_amt < net_module_fee):
                 amount_to_pay = curr_pmt_amt
             elif token_val > 0:
-                amount_to_pay = token_val
+                amount_to_pay = min(token_val, net_module_fee) if net_module_fee > Decimal('0') else Decimal('0')
             else:
                 amount_to_pay = Decimal('0')
         else:
             # payment_type not set
-            if curr_pmt_amt > 0 and (total_module_fee <= 0 or curr_pmt_amt <= total_module_fee):
+            if curr_pmt_amt > 0 and (net_module_fee <= 0 or curr_pmt_amt <= net_module_fee):
                 amount_to_pay = curr_pmt_amt
             else:
-                amount_to_pay = total_module_fee
+                amount_to_pay = net_module_fee
     else:
         if curr_pmt_amt > 0:
             amount_to_pay = curr_pmt_amt
@@ -1143,6 +1145,11 @@ class AdmissionListView(APIView):
             from .utils import sync_admission_branch_to_related
             sync_admission_branch_to_related(admission, force_lead_sync=explicit_branch_requested)
             resolve_combo_executive_course(admission)
+            if not admission.fee_structure_id and (
+                admission.payment_type in ('token', 'full_payment', 'finance')
+                or admission.attempt_year is not None
+            ):
+                _assign_fee_structure(admission)
 
             # ── Hook for SchoFee Finance ─────────────────────────────────────────
             if admission.payment_type == 'finance':
@@ -1200,6 +1207,14 @@ class AdmissionListView(APIView):
                     'payment_type':            admission.payment_type,
                     'payment_choice':          admission.payment_choice,
                     'payment_choice_display':  admission.get_payment_choice_display(),
+                    'original_total_fees':     admission.original_total_fees,
+                    'scholarship_amount':      admission.scholarship_amount,
+                    'scholarship': (
+                        __import__('leads.serializers', fromlist=['LeadScholarshipSerializer'])
+                        .LeadScholarshipSerializer(admission.scholarship).data
+                        if admission.scholarship else None
+                    ),
+                    'fee_breakdown':           admission.fee_breakdown,
                     'total_fees':              admission.total_fees,
                     'remaining_fees':          admission.remaining_fees,
                     'category':                admission.category,
@@ -1329,6 +1344,13 @@ class AdmissionDetailView(APIView):
             )
 
         previous_branch_id = admission.branch_id
+        previous_academic = (
+            admission.course,
+            admission.batch_attempt,
+            admission.attempt_year,
+            admission.group_module,
+            admission.combo_offer,
+        )
         serializer = AdmissionUpdateSerializer(admission, data=request.data, partial=partial)
         if not serializer.is_valid():
             return Response(
@@ -1347,8 +1369,32 @@ class AdmissionDetailView(APIView):
         has_payment_selection = has_payment_type and (
             bool(admission.payment_choice) or admission.payment_type == 'finance'
         )
-        if has_payment_type:
-            _assign_fee_structure(admission)
+        explicit_fs_sent = any(
+            request.data.get(k) not in (None, '', 'null', 'undefined')
+            for k in ('fee_structure', 'fee_structure_id')
+        )
+        current_academic = (
+            admission.course,
+            admission.batch_attempt,
+            admission.attempt_year,
+            admission.group_module,
+            admission.combo_offer,
+        )
+        academic_changed = current_academic != previous_academic
+        can_reassign_fs = (
+            not explicit_fs_sent
+            and not admission.is_paid
+            and admission.status in ('form_pending', 'payment_pending')
+        )
+        # Only assign FeeStructure when the student reaches the Course/Payment step
+        # (attempt_year or payment_type chosen) — never prematurely on Personal Info (Step 1).
+        # If academic preferences (attempt, attempt_year, module, combo) change before payment,
+        # re-evaluate the matching FeeStructure automatically.
+        if can_reassign_fs and (has_payment_type or admission.attempt_year is not None):
+            if not admission.fee_structure_id:
+                _assign_fee_structure(admission, force=False)
+            elif academic_changed:
+                _assign_fee_structure(admission, force=True)
 
         explicit_payment_fields = {
             'icsi_fees_payment',
@@ -1356,11 +1402,25 @@ class AdmissionDetailView(APIView):
             'payment_choice',
             'payment_amount',
             'fee_structure',
+            'fee_structure_id',
         }
         payment_updated = any(
             f in request.data and request.data.get(f) not in (None, '')
             for f in explicit_payment_fields
         )
+
+        # Keep payment_amount synced with the assigned FeeStructure & approved scholarship
+        # (replaces any stale fallback amount once a FeeStructure is linked).
+        if (
+            admission.fee_structure_id
+            and not admission.is_paid
+            and admission.status in ('form_pending', 'payment_pending')
+        ):
+            from decimal import Decimal as _Dec
+            effective_amt = admission.get_effective_payment_amount()
+            if effective_amt is not None and _Dec(str(admission.payment_amount or 0)) != effective_amt:
+                admission.payment_amount = effective_amt
+                admission.save(update_fields=['payment_amount', 'updated_at'])
 
         if has_payment_selection and (
             (is_student_form_submit and admission.status == 'form_pending')
@@ -1543,14 +1603,7 @@ class AdmissionUpdateView(APIView):
             admission.refresh_from_db()
             current_amount = _Dec(str(admission.payment_amount or 0))
             if (fee_or_type_updated or current_amount <= _Dec('0')) and getattr(admission, 'fee_structure', None):
-                fs = admission.fee_structure
-                if admission.payment_type == 'token':
-                    new_amount = _Dec(str(fs.token_amount or 0))
-                elif admission.payment_type == 'full_payment':
-                    module_fee = _get_module_fee(fs, admission.group_module, icsi_fees_payment=admission.icsi_fees_payment)
-                    new_amount = module_fee if module_fee > _Dec('0') else _Dec(str(fs.total_amount or 0))
-                else:
-                    new_amount = _get_module_fee(fs, admission.group_module, icsi_fees_payment=admission.icsi_fees_payment)
+                new_amount = admission.get_effective_payment_amount()
                 if (
                     new_amount > _Dec('0') and (current_amount <= _Dec('0') or fee_or_type_updated)
                 ) or (
@@ -2028,20 +2081,13 @@ class AdmissionPaymentSubmitView(APIView):
         admission.payment_note         = serializer.validated_data.get('payment_note', '')
         admission.payment_submitted_at = timezone.now()
         submitted_amount = serializer.validated_data.get('payment_amount')
-        if admission.fee_structure and admission.payment_type == 'token':
-            submitted_amount = admission.fee_structure.token_amount
-        elif admission.fee_structure and admission.payment_type == 'full_payment':
-            module_fee = _get_module_fee(
-                admission.fee_structure,
-                admission.group_module,
-                icsi_fees_payment=admission.icsi_fees_payment,
-            )
-            submitted_amount = module_fee if module_fee > Decimal('0') else admission.fee_structure.total_amount
+        if admission.fee_structure and admission.payment_type in ('token', 'full_payment'):
+            submitted_amount = admission.get_effective_payment_amount()
         elif submitted_amount is None or Decimal(str(submitted_amount)) <= 0:
             if admission.payment_type == 'token' and getattr(admission, 'fee_structure', None):
                 token_val = admission.fee_structure.token_amount or 0
                 if token_val > 0:
-                    submitted_amount = token_val
+                    submitted_amount = min(Decimal(str(token_val)), admission.total_fees) if admission.total_fees > Decimal('0') else Decimal('0')
                 elif admission.payment_amount and Decimal(str(admission.payment_amount)) < admission.total_fees:
                     submitted_amount = admission.payment_amount
                 elif admission.total_fees > Decimal('5000'):
@@ -2050,12 +2096,6 @@ class AdmissionPaymentSubmitView(APIView):
                     submitted_amount = admission.total_fees
             elif admission.payment_amount and Decimal(str(admission.payment_amount)) > 0:
                 submitted_amount = admission.payment_amount
-            elif getattr(admission, 'fee_structure', None):
-                from .utils import get_module_fee
-                if admission.payment_type == 'full_payment':
-                    submitted_amount = get_module_fee(admission.fee_structure, admission.group_module, icsi_fees_payment=admission.icsi_fees_payment)
-                else:
-                    submitted_amount = admission.total_fees
             else:
                 submitted_amount = admission.total_fees
         admission.payment_amount = submitted_amount
@@ -2089,6 +2129,14 @@ class AdmissionPaymentSubmitView(APIView):
                     'status_display':          admission.get_status_display(),
                     'transaction_id':          admission.transaction_id,
                     'payment_choice':          admission.payment_choice,
+                    'original_total_fees':     admission.original_total_fees,
+                    'scholarship_amount':      admission.scholarship_amount,
+                    'scholarship': (
+                        __import__('leads.serializers', fromlist=['LeadScholarshipSerializer'])
+                        .LeadScholarshipSerializer(admission.scholarship).data
+                        if admission.scholarship else None
+                    ),
+                    'fee_breakdown':           admission.fee_breakdown,
                     'total_fees':              admission.total_fees,
                     'remaining_fees':          admission.remaining_fees,
                     'category':                admission.category,
@@ -2316,16 +2364,24 @@ class AdmissionPaymentSetupView(APIView):
 
         raw_fee_structure = data.get('fee_structure', data.get('fee_structure_id'))
         if isinstance(raw_fee_structure, dict):
-            raw_fee_structure = raw_fee_structure.get('id')
+            raw_fee_structure = raw_fee_structure.get('id') or raw_fee_structure.get('pk') or raw_fee_structure.get('name')
         if raw_fee_structure not in (None, ''):
             from fees.models import FeeStructure
             from django.core.exceptions import ValidationError
+            fee_structure = None
+            raw_fs_str = str(raw_fee_structure).strip()
             try:
                 fee_structure = FeeStructure.objects.get(
-                    pk=raw_fee_structure,
+                    pk=raw_fs_str,
                     is_active=True,
                 )
             except (FeeStructure.DoesNotExist, ValidationError, ValueError, TypeError):
+                fee_structure = (
+                    FeeStructure.objects.filter(name__iexact=raw_fs_str, is_active=True)
+                    .order_by('-created_at')
+                    .first()
+                )
+            if fee_structure is None:
                 return Response(
                     {
                         'success': False,
@@ -2431,6 +2487,14 @@ class AdmissionPaymentSetupView(APIView):
                     'payment_type':            admission.payment_type,
                     'payment_choice':          admission.payment_choice,
                     'payment_choice_display':  admission.get_payment_choice_display(),
+                    'original_total_fees':     admission.original_total_fees,
+                    'scholarship_amount':      admission.scholarship_amount,
+                    'scholarship': (
+                        __import__('leads.serializers', fromlist=['LeadScholarshipSerializer'])
+                        .LeadScholarshipSerializer(admission.scholarship).data
+                        if admission.scholarship else None
+                    ),
+                    'fee_breakdown':           admission.fee_breakdown,
                     'total_fees':              admission.total_fees,
                     'remaining_fees':          admission.remaining_fees,
                     'category':                admission.category,

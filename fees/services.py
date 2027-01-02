@@ -63,13 +63,36 @@ def create_student_fee(student, acting_user=None):
     # Compute separate ICSI fees when student opted to pay ICSI fees through institute
     icsi_total = get_applicable_icsi_fee(fs, admission=admission)
 
+    # Gross institute fee and approved scholarship discount (kept separate on StudentFee
+    # so fee breakdown shows both original institute fees and scholarship deduction).
+    gross_total = (
+        admission.original_total_fees
+        if (admission and getattr(admission, 'original_total_fees', None) and admission.original_total_fees > Decimal('0'))
+        else fs.total_amount
+    )
+    approved_scholarship = (
+        admission.scholarship_amount
+        if (admission and getattr(admission, 'scholarship_amount', None))
+        else Decimal('0')
+    )
+    scholarship_discount = min(
+        Decimal(str(gross_total or 0)),
+        Decimal(str(approved_scholarship or 0)),
+    ).quantize(Decimal('0.01'))
+    scholarship_reason = (
+        admission.scholarship_discount_reason
+        if (admission and scholarship_discount > Decimal('0'))
+        else ''
+    )
+
     # Create or get StudentFee
     student_fee, created = StudentFee.objects.get_or_create(
         student=student,
         fee_structure=fs,
         defaults={
-            'total_amount': admission.total_fees if (admission and getattr(admission, 'total_fees', None) and admission.total_fees > Decimal('0')) else fs.total_amount,
-            'discount': Decimal('0'),
+            'total_amount': gross_total,
+            'discount': scholarship_discount,
+            'discount_reason': scholarship_reason,
             'amount_paid': Decimal('0'),
             'status': 'approval_pending',
             'icsi_total_amount': icsi_total,
@@ -98,9 +121,12 @@ def create_student_fee(student, acting_user=None):
 
     # Create verified Payment if admission has payment info (as in approval flow)
     payment_amount = getattr(admission, 'payment_amount', Decimal('0')) or Decimal('0')
-    # For lumpsum default plan, the installment item represents the full amount.
-    # Payment (token or full) is linked to it; status will be partial/paid via signals.
-    item_amount = student_fee.total_amount
+    # For lumpsum default plan, the installment item represents the net payable amount
+    # (after deducting any approved scholarship/discount).
+    item_amount = max(
+        Decimal('0.00'),
+        Decimal(str(student_fee.total_amount or 0)) - Decimal(str(student_fee.discount or 0)),
+    )
 
     item = InstallmentItem.objects.create(
         plan=plan,

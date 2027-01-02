@@ -10,6 +10,7 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.filters import SearchFilter, OrderingFilter
 from django_filters.rest_framework import DjangoFilterBackend
 from core.utils import apply_filters, get_user_branch_ids
+from core.pagination import paginate_queryset
 from django.db.models import Avg, Count, F, Q, ExpressionWrapper, FloatField, Max, Min
 from django.db.models.functions import Coalesce
 import csv
@@ -20,7 +21,7 @@ from openpyxl.styles import PatternFill
 
 from .models import MarkSheet, PublishedResult, RecheckRequest, CheckerQuery
 from .serializers import (
-    MarkSheetSerializer, PublishedResultSerializer,
+    MarkSheetSerializer, PublishedResultSerializer, TopperStudentResultSerializer,
     RecheckRequestSerializer, RecheckRequestCreateSerializer,
     RecheckRequestActionSerializer, CheckerQuerySerializer,
     CheckerQueryCreateSerializer,
@@ -100,7 +101,21 @@ def _parse_filter_date(val):
         return None, f"Invalid date format: '{val}'. Expected YYYY-MM-DD."
 
 
-def apply_exam_filters_to_results(qs, request):
+def _resolve_is_topper_filter(request, topper_only=False):
+    if topper_only:
+        return True
+    raw = request.query_params.get('is_topper')
+    if raw is None:
+        return None
+    val = str(raw).strip().lower()
+    if val in ('true', '1', 'yes'):
+        return True
+    if val in ('false', '0', 'no'):
+        return False
+    return None
+
+
+def apply_exam_filters_to_results(qs, request, topper_only=False, ignore_type_param=False):
     """
     Applies branch wise, batch wise, subject wise, mode wise, type wise,
     status wise, and date filters across PublishedResult (via exam__ relation),
@@ -154,7 +169,10 @@ def apply_exam_filters_to_results(qs, request):
         qs = qs.filter(exam__exam_mode__iexact=mode_val)
 
     # 6. Type filter (exam_type / type)
-    type_val = (request.query_params.get('exam_type') or request.query_params.get('type') or '').strip()
+    type_raw = request.query_params.get('exam_type')
+    if not type_raw and not ignore_type_param:
+        type_raw = request.query_params.get('type')
+    type_val = (type_raw or '').strip()
     if type_val:
         qs = qs.filter(exam__exam_type__iexact=type_val)
 
@@ -195,10 +213,25 @@ def apply_exam_filters_to_results(qs, request):
         else:
             qs = qs.filter(exam__title__icontains=exam_val)
 
-    # 10. Search filter (exam title or subject name)
+    # 10. Student & Topper filters
+    student_val = (request.query_params.get('student_id') or '').strip()
+    if student_val and _is_valid_uuid(student_val):
+        qs = qs.filter(student_id=student_val)
+
+    is_topper_filter = _resolve_is_topper_filter(request, topper_only=topper_only)
+    if is_topper_filter is not None:
+        qs = qs.filter(student__is_topper=is_topper_filter)
+
+    # 11. Search filter (exam title, subject name, student name, admission number)
     search_val = (request.query_params.get('search') or '').strip()
     if search_val:
-        qs = qs.filter(Q(exam__title__icontains=search_val) | Q(exam__subject__name__icontains=search_val))
+        qs = qs.filter(
+            Q(exam__title__icontains=search_val)
+            | Q(exam__subject__name__icontains=search_val)
+            | Q(student__first_name__icontains=search_val)
+            | Q(student__surname__icontains=search_val)
+            | Q(student__admission_number__icontains=search_val)
+        )
 
     return qs, None
 
@@ -777,6 +810,7 @@ class ResultView(APIView):
     filterset_fields = ['is_pass']
     search_fields = ['student__user__name']
     ordering_fields = '__all__'
+    topper_only = False
 
     def get(self, request, exam_id):
         role = _user_role(request.user)
@@ -796,6 +830,10 @@ class ResultView(APIView):
             ).values_list('student_id', flat=True)
             qs = qs.filter(student_id__in=linked_student_ids)
 
+        is_topper_filter = _resolve_is_topper_filter(request, topper_only=self.topper_only)
+        if is_topper_filter is not None:
+            qs = qs.filter(student__is_topper=is_topper_filter)
+
         qs = apply_filters(self, request, qs)
 
         # Compute exam attendance percentage
@@ -804,13 +842,18 @@ class ResultView(APIView):
             exam_obj = Exam.objects.filter(is_deleted=False).get(id=exam_id)
             if exam_obj.batch_id and exam_obj.status not in ('draft', 'scheduled'):
                 from students.models import Student
-                total_enrolled = Student.objects.filter(
+                enrolled_qs = Student.objects.filter(
                     batch_id=exam_obj.batch_id, status='active'
-                ).count()
+                )
+                attended_qs = MarkSheet.objects.filter(
+                    exam_id=exam_id, exam__is_deleted=False, is_absent=False
+                )
+                if is_topper_filter is not None:
+                    enrolled_qs = enrolled_qs.filter(is_topper=is_topper_filter)
+                    attended_qs = attended_qs.filter(student__is_topper=is_topper_filter)
+                total_enrolled = enrolled_qs.count()
                 if total_enrolled > 0:
-                    total_attended = MarkSheet.objects.filter(
-                        exam_id=exam_id, exam__is_deleted=False, is_absent=False
-                    ).count()
+                    total_attended = attended_qs.count()
                     exam_att_pct = round(total_attended / total_enrolled * 100, 2)
         except Exception:
             pass
@@ -1430,10 +1473,11 @@ class SubjectWiseResultView(APIView):
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
     filterset_fields = ['exam_mode', 'exam_type', 'status', 'batch_id', 'scheduled_date', 'branch_id', 'subject_id']
     search_fields = ['exam__title', 'exam__subject__name']
+    topper_only = False
 
     def get(self, request):
         role = _user_role(request.user)
-        if role not in ['super_admin', 'admin_senior_executive', 'branch_manager', 'faculty', 'student', 'parents']:
+        if role not in ['super_admin', 'admin_senior_executive', 'branch_manager', 'head_coordinator', 'cmo', 'faculty', 'student', 'parents']:
             return Response({'success': False, 'message': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
 
         qs = PublishedResult.objects.select_related(
@@ -1454,7 +1498,7 @@ class SubjectWiseResultView(APIView):
             ).values_list('student_id', flat=True)
             qs = qs.filter(student_id__in=linked_student_ids)
 
-        qs, err = apply_exam_filters_to_results(qs, request)
+        qs, err = apply_exam_filters_to_results(qs, request, topper_only=self.topper_only)
         if err:
             return Response({'success': False, 'message': err}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1563,10 +1607,11 @@ class BatchWiseResultView(APIView):
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
     filterset_fields = ['exam_mode', 'exam_type', 'status', 'batch_id', 'scheduled_date', 'branch_id', 'subject_id']
     search_fields = ['exam__title', 'exam__batch__name', 'exam__subject__name']
+    topper_only = False
 
     def get(self, request):
         role = _user_role(request.user)
-        if role not in ['super_admin', 'admin_senior_executive', 'branch_manager', 'faculty', 'student', 'parents']:
+        if role not in ['super_admin', 'admin_senior_executive', 'branch_manager', 'head_coordinator', 'cmo', 'faculty', 'student', 'parents']:
             return Response({'success': False, 'message': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
 
         qs = PublishedResult.objects.select_related(
@@ -1587,7 +1632,7 @@ class BatchWiseResultView(APIView):
             ).values_list('student_id', flat=True)
             qs = qs.filter(student_id__in=linked_student_ids)
 
-        qs, err = apply_exam_filters_to_results(qs, request)
+        qs, err = apply_exam_filters_to_results(qs, request, topper_only=self.topper_only)
         if err:
             return Response({'success': False, 'message': err}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1634,10 +1679,11 @@ class ResultAnalyticsView(APIView):
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
     filterset_fields = ['exam_mode', 'exam_type', 'status', 'batch_id', 'scheduled_date', 'branch_id', 'subject_id']
     search_fields = ['exam__title', 'exam__subject__name']
+    topper_only = False
 
     def get(self, request):
         role = _user_role(request.user)
-        if role not in ['super_admin', 'admin_senior_executive', 'branch_manager', 'faculty', 'student', 'parents']:
+        if role not in ['super_admin', 'admin_senior_executive', 'branch_manager', 'head_coordinator', 'cmo', 'faculty', 'student', 'parents']:
             return Response({'success': False, 'message': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
 
         base_qs = PublishedResult.objects.select_related('exam__subject', 'exam__batch', 'exam__faculty', 'exam__branch', 'student__user').filter(
@@ -1654,7 +1700,7 @@ class ResultAnalyticsView(APIView):
                 parent=request.user
             ).values_list('student_id', flat=True)
             base_qs = base_qs.filter(student_id__in=linked_student_ids)
-        base_qs, err = apply_exam_filters_to_results(base_qs, request)
+        base_qs, err = apply_exam_filters_to_results(base_qs, request, topper_only=self.topper_only)
         if err:
             return Response({'success': False, 'message': err}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1733,23 +1779,29 @@ class ResultAnalyticsView(APIView):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class ResultExportView(APIView):
-    """GET /results/export/ — Export results or aggregates as CSV.
+    """GET /results/export/ — Export results or aggregates as CSV / Excel.
     Examples:
-      - ?type=exam&exam_id=xxx → per-exam student results CSV
-      - ?type=subject-wise&subject_id=... → subject-wise aggregates
-      - ?type=analytics → overall summary + top lists (flattened)
+      - ?type=exam&exam_id=xxx → per-exam student results Excel (.xlsx)
+      - ?type=students → detailed student-wise published exam results CSV
+      - ?type=subject-wise&subject_id=... → subject-wise aggregates CSV
+      - ?type=faculty-wise → faculty-wise aggregates CSV
+      - ?type=batch-wise → batch-wise aggregates CSV
+      - ?type=analytics (or summary) → overall summary + top lists CSV
+    Supports ?is_topper=true|false (or topper_only=True on TopperResultExportView).
     Uses same role checks and scoping as analytics views. No new models.
     """
+    topper_only = False
+
     def get(self, request):
         role = _user_role(request.user)
-        if role not in ['super_admin', 'admin_senior_executive', 'branch_manager']:
+        if role not in ['super_admin', 'admin_senior_executive', 'branch_manager', 'head_coordinator', 'cmo']:
             return Response({'success': False, 'message': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
 
-        export_type = request.query_params.get('type', 'exam')
         exam_id = request.query_params.get('exam_id')
-        subject_id = request.query_params.get('subject_id')
-        faculty_id = request.query_params.get('faculty_id')
-        batch_id = request.query_params.get('batch_id')
+        default_type = ('exam' if exam_id else 'students') if self.topper_only else 'exam'
+        export_type = request.query_params.get('type', default_type)
+        is_topper_filter = _resolve_is_topper_filter(request, topper_only=self.topper_only)
+        filename_prefix = 'topper_results' if self.topper_only else 'results'
 
         org_filter = getattr(request.user, 'organization', None)
 
@@ -1762,6 +1814,8 @@ class ResultExportView(APIView):
             )
             if org_filter:
                 qs = qs.filter(exam__branch__organization=org_filter)
+            if is_topper_filter is not None:
+                qs = qs.filter(student__is_topper=is_topper_filter)
             rows = []
             for pr in qs.order_by('rank'):
                 student_name = pr.student.user.name if hasattr(pr.student, 'user') and pr.student.user else 'N/A'
@@ -1790,13 +1844,56 @@ class ResultExportView(APIView):
             output = BytesIO()
             workbook.save(output)
             response = HttpResponse(output.getvalue(), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-            response['Content-Disposition'] = f'attachment; filename="results_{export_type}_{timezone.now().strftime("%Y%m%d")}.xlsx"'
+            response['Content-Disposition'] = f'attachment; filename="{filename_prefix}_{export_type}_{timezone.now().strftime("%Y%m%d")}.xlsx"'
             return response
 
         else:
             response = HttpResponse(content_type='text/csv')
-            response['Content-Disposition'] = f'attachment; filename="results_{export_type}_{timezone.now().strftime("%Y%m%d")}.csv"'
+            response['Content-Disposition'] = f'attachment; filename="{filename_prefix}_{export_type}_{timezone.now().strftime("%Y%m%d")}.csv"'
             writer = csv.writer(response)
+
+        if export_type == 'students':
+            qs = PublishedResult.objects.select_related(
+                'student__user', 'exam__subject', 'exam__batch', 'exam__branch'
+            ).filter(
+                exam__is_deleted=False,
+            )
+            qs, err = apply_exam_filters_to_results(qs, request, topper_only=self.topper_only, ignore_type_param=True)
+            if err:
+                return Response({'success': False, 'message': err}, status=status.HTTP_400_BAD_REQUEST)
+
+            is_pass_param = request.query_params.get('is_pass')
+            if is_pass_param is not None:
+                val = str(is_pass_param).strip().lower()
+                if val in ('true', '1', 'yes'):
+                    qs = qs.filter(is_pass=True)
+                elif val in ('false', '0', 'no'):
+                    qs = qs.filter(is_pass=False)
+
+            writer.writerow([
+                'Student Name', 'Admission Number', 'Roll Number', 'Is Topper',
+                'Batch Name', 'Branch Name', 'Subject Name', 'Exam Title',
+                'Scheduled Date', 'Marks Obtained', 'Total Marks', 'Percentage',
+                'Rank', 'Is Pass', 'Published At'
+            ])
+            for pr in qs.order_by('-exam__scheduled_date', '-published_at', 'rank'):
+                student_name = pr.student.full_name if pr.student else 'N/A'
+                admission_no = getattr(pr.student, 'admission_number', '') if pr.student else ''
+                roll_number = getattr(pr.student, 'roll_number', '') if pr.student else ''
+                batch_name = pr.exam.batch.name if pr.exam and pr.exam.batch else ''
+                branch_name = pr.exam.branch.name if pr.exam and pr.exam.branch else ''
+                subject_name = pr.exam.subject.name if pr.exam and pr.exam.subject else ''
+                exam_title = pr.exam.title if pr.exam else ''
+                sched_date = pr.exam.scheduled_date.isoformat() if pr.exam and pr.exam.scheduled_date else ''
+                pub_at = pr.published_at.isoformat() if pr.published_at else ''
+                writer.writerow([
+                    student_name, admission_no, roll_number,
+                    bool(pr.student.is_topper) if pr.student else False,
+                    batch_name, branch_name, subject_name, exam_title,
+                    sched_date, pr.marks_obtained, pr.total_marks, pr.percentage,
+                    pr.rank if pr.rank is not None else '', pr.is_pass, pub_at
+                ])
+            return response
 
         if export_type == 'subject-wise':
             # Reuse updated aggregation logic from SubjectWiseResultView (no duplication by subject)
@@ -1806,7 +1903,7 @@ class ResultExportView(APIView):
                 exam__subject__isnull=False,
                 exam__is_deleted=False,
             )
-            qs, err = apply_exam_filters_to_results(qs, request)
+            qs, err = apply_exam_filters_to_results(qs, request, topper_only=self.topper_only, ignore_type_param=True)
             if err:
                 return Response({'success': False, 'message': err}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1851,7 +1948,7 @@ class ResultExportView(APIView):
             )
             if role == 'faculty':
                 qs = qs.filter(exam__faculty__user=request.user)
-            qs, err = apply_exam_filters_to_results(qs, request)
+            qs, err = apply_exam_filters_to_results(qs, request, topper_only=self.topper_only, ignore_type_param=True)
             if err:
                 return Response({'success': False, 'message': err}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1888,7 +1985,7 @@ class ResultExportView(APIView):
                 exam__batch__isnull=False,
                 exam__is_deleted=False,
             )
-            qs, err = apply_exam_filters_to_results(qs, request)
+            qs, err = apply_exam_filters_to_results(qs, request, topper_only=self.topper_only, ignore_type_param=True)
             if err:
                 return Response({'success': False, 'message': err}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1924,7 +2021,7 @@ class ResultExportView(APIView):
             base_qs = PublishedResult.objects.select_related('exam__subject', 'exam__batch', 'exam__faculty', 'exam__branch').filter(
                 exam__is_deleted=False
             )
-            base_qs, err = apply_exam_filters_to_results(base_qs, request)
+            base_qs, err = apply_exam_filters_to_results(base_qs, request, topper_only=self.topper_only, ignore_type_param=True)
             if err:
                 return Response({'success': False, 'message': err}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1960,7 +2057,7 @@ class ResultExportView(APIView):
 
         return Response({
             'success': False,
-            'message': 'Invalid export type. Use: exam, subject-wise, faculty-wise, batch-wise, analytics.'
+            'message': 'Invalid export type. Use: exam, students, subject-wise, faculty-wise, batch-wise, summary, analytics.'
         }, status=status.HTTP_400_BAD_REQUEST)
 
 
@@ -2157,3 +2254,87 @@ class ResultDelayFlowView(APIView):
             },
             'data': data,
         })
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 15. Topper-Scoped Results APIs (mirror existing results views for is_topper=True)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TopperExamResultView(ResultView):
+    """GET /api/v1/exams/<exam_id>/results/toppers/ — topper results for a specific exam."""
+    topper_only = True
+
+
+class TopperSubjectWiseResultView(SubjectWiseResultView):
+    """GET /api/v1/results/toppers/subject-wise/ — subject-wise results for toppers."""
+    topper_only = True
+
+
+class TopperBatchWiseResultView(BatchWiseResultView):
+    """GET /api/v1/results/toppers/batch-wise/ — batch-wise results for toppers."""
+    topper_only = True
+
+
+class TopperResultAnalyticsView(ResultAnalyticsView):
+    """GET /api/v1/results/toppers/summary/ and /analytics/ — summary & analytics for toppers."""
+    topper_only = True
+
+
+class TopperResultExportView(ResultExportView):
+    """GET /api/v1/results/toppers/export/ — export topper results (CSV or Excel for exam)."""
+    topper_only = True
+
+
+class TopperStudentResultsListView(APIView):
+    """
+    GET /api/v1/results/toppers/students/
+    Paginated list of published exam results for topper students.
+    Supports filters: branch_id, batch_id, subject_id, faculty_id, exam_id,
+    exam_mode, exam_type, status, scheduled_date, date_from, date_to,
+    student_id, is_pass, search.
+    """
+    def get(self, request):
+        role = _user_role(request.user)
+        if role not in ['super_admin', 'admin_senior_executive', 'branch_manager', 'head_coordinator', 'cmo', 'faculty', 'student', 'parents']:
+            return Response({'success': False, 'message': 'Permission denied.'}, status=status.HTTP_403_FORBIDDEN)
+
+        qs = PublishedResult.objects.select_related(
+            'exam__subject', 'exam__batch', 'exam__branch', 'exam__faculty', 'student__user'
+        ).filter(
+            exam__is_deleted=False,
+            student__is_topper=True,
+        )
+
+        if role == 'faculty':
+            qs = qs.filter(exam__faculty__user=request.user)
+        elif role == 'student':
+            qs = qs.filter(student__user=request.user)
+        elif role == 'parents':
+            from students.models import ParentLink
+            linked_student_ids = ParentLink.objects.filter(
+                parent=request.user
+            ).values_list('student_id', flat=True)
+            qs = qs.filter(student_id__in=linked_student_ids)
+
+        qs, err = apply_exam_filters_to_results(qs, request, topper_only=True)
+        if err:
+            return Response({'success': False, 'message': err}, status=status.HTTP_400_BAD_REQUEST)
+
+        is_pass_param = request.query_params.get('is_pass')
+        if is_pass_param is not None:
+            val = str(is_pass_param).strip().lower()
+            if val in ('true', '1', 'yes'):
+                qs = qs.filter(is_pass=True)
+            elif val in ('false', '0', 'no'):
+                qs = qs.filter(is_pass=False)
+
+        qs = qs.order_by('-exam__scheduled_date', '-published_at', 'rank')
+        comparison = _percentage_comparison_summary(qs)
+        response = paginate_queryset(
+            qs,
+            request,
+            TopperStudentResultSerializer,
+            serializer_context={'request': request},
+        )
+        response.data['percentage_comparison'] = comparison
+        return response

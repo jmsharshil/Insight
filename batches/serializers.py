@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 
+from django.db import transaction
 from rest_framework import serializers
 from .models import (
     Course, Subject, Batch, BatchStudent, BatchFaculty,
@@ -62,6 +63,12 @@ class SyllabusSerializer(serializers.ModelSerializer):
     course_name = serializers.CharField(source='level.course.name', read_only=True, default=None)
     subjects = serializers.SerializerMethodField(read_only=True)  # subjects not in any module
     chapters = serializers.SerializerMethodField(read_only=True)  # chapters not in any module
+    existing_syllabus = serializers.PrimaryKeyRelatedField(
+        queryset=Syllabus.objects.select_related('level', 'level__course').all(),
+        required=False,
+        allow_null=True,
+        write_only=True,
+    )
 
     class Meta:
         model = Syllabus
@@ -70,16 +77,55 @@ class SyllabusSerializer(serializers.ModelSerializer):
             'start_date', 'end_date',
             'is_active', 'created_at',
             'modules_count', 'modules', 'subjects', 'chapters', 'organization',
+            'existing_syllabus',
         ]
         read_only_fields = ['id', 'created_at']
         extra_kwargs = {'organization': {'required': False, 'allow_null': True}}
 
+    def to_internal_value(self, data):
+        if hasattr(data, 'copy'):
+            data = data.copy()
+        elif isinstance(data, dict):
+            data = dict(data)
+        if isinstance(data, dict) and data.get('existing_syllabus') in ('', 'null', 'None'):
+            data['existing_syllabus'] = None
+        return super().to_internal_value(data)
+
+    def validate_existing_syllabus(self, value):
+        if value is None:
+            return None
+        request = self.context.get('request')
+        user = getattr(request, 'user', None) if request else None
+        if user and getattr(user, 'organization', None) and not getattr(user, 'is_superuser', False):
+            user_org_id = user.organization_id
+            if value.organization_id and value.organization_id != user_org_id:
+                raise serializers.ValidationError('Selected existing syllabus does not belong to your organization.')
+            if not value.organization_id:
+                course_org_id = (
+                    getattr(value.level.course, 'organization_id', None)
+                    if (value.level and value.level.course)
+                    else None
+                )
+                if course_org_id and course_org_id != user_org_id:
+                    raise serializers.ValidationError('Selected existing syllabus does not belong to your organization.')
+        return value
+
     def create(self, validated_data):
+        existing_syllabus = validated_data.pop('existing_syllabus', None)
         if 'organization' not in validated_data or validated_data.get('organization') is None:
             request = self.context.get('request')
             if request and getattr(request.user, 'organization', None):
                 validated_data['organization'] = request.user.organization
-        return super().create(validated_data)
+        with transaction.atomic():
+            syllabus = super().create(validated_data)
+            if existing_syllabus:
+                from .services import copy_syllabus_data
+                copy_syllabus_data(existing_syllabus, syllabus)
+        return syllabus
+
+    def update(self, instance, validated_data):
+        validated_data.pop('existing_syllabus', None)
+        return super().update(instance, validated_data)
 
     def get_modules_count(self, obj):
         return obj.modules.filter(is_active=True).count()

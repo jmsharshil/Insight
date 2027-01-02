@@ -118,6 +118,7 @@ class Student(models.Model):
     )
     roll_number = models.CharField(max_length=50, blank=True, db_index=True, help_text="Roll number within batch.")
     is_active = models.BooleanField(default=True, help_text="Active student flag.")
+    is_topper = models.BooleanField(default=False, db_index=True, help_text="Marks whether this student is tagged as a topper.")
     qr_blocked = models.BooleanField(default=False, help_text="QR temporarily blocked due to violations.")
     # ── Personal Info ─────────────────────────────────────────────────────────
     first_name  = models.CharField(max_length=100)

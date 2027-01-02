@@ -6,7 +6,9 @@ from .views import (
     StudentRecheckRequestView, RecheckRequestListView, RecheckRequestActionView,
     MarkAbsentView, MarkAllAbsentView, BulkRecheckRequestView, PaperCheckerQueryView,
     SubjectWiseResultView, FacultyWiseResultView, BatchWiseResultView, ResultAnalyticsView,
-    ResultExportView, ResultDelayFlowView
+    ResultExportView, ResultDelayFlowView,
+    TopperExamResultView, TopperSubjectWiseResultView, TopperBatchWiseResultView,
+    TopperResultAnalyticsView, TopperStudentResultsListView, TopperResultExportView,
 )
 
 urlpatterns = [
@@ -22,6 +24,7 @@ urlpatterns = [
     path('exams/<uuid:exam_id>/checker-collect/', CheckerCollectPapersView.as_view(), name='checker-collect'),
     path('exams/<uuid:exam_id>/results/publish/', PublishResultView.as_view(), name='publish-result'),
     path('exams/<uuid:exam_id>/results/', ResultView.as_view(), name='exam-results'),
+    path('exams/<uuid:exam_id>/results/toppers/', TopperExamResultView.as_view(), name='exam-results-toppers'),
     path('exams/<uuid:exam_id>/results/<uuid:result_id>/', ResultDeleteView.as_view(), name='result-delete'),
     
     # v2 NEW: FRD §4.6.2 Recheck Requests
@@ -40,6 +43,14 @@ urlpatterns = [
     path('results/batch-wise/', BatchWiseResultView.as_view(), name='batch-wise-results'),
     path('results/summary/', ResultAnalyticsView.as_view(), name='result-summary'),
     path('results/analytics/', ResultAnalyticsView.as_view(), name='result-analytics'),
+
+    # Toppers Results APIs (mirror existing results endpoints scoped to is_topper=True)
+    path('results/toppers/batch-wise/', TopperBatchWiseResultView.as_view(), name='topper-batch-wise-results'),
+    path('results/toppers/subject-wise/', TopperSubjectWiseResultView.as_view(), name='topper-subject-wise-results'),
+    path('results/toppers/students/', TopperStudentResultsListView.as_view(), name='topper-student-results'),
+    path('results/toppers/summary/', TopperResultAnalyticsView.as_view(), name='topper-result-summary'),
+    path('results/toppers/analytics/', TopperResultAnalyticsView.as_view(), name='topper-result-analytics'),
+    path('results/toppers/export/', TopperResultExportView.as_view(), name='topper-results-export'),
     
     # NEW: Delay Flow tracking report
     path('results/delay-flow/', ResultDelayFlowView.as_view(), name='result-delay-flow'),

@@ -189,7 +189,8 @@ flowchart TD
   "schofee_student_id": "08df4f89-5bd8-48d6-8c6f-15ce33fc4ded",
   "number_of_emis": 12,
   "number_of_advance_emi": 0,
-  "downpayment_amount": "0.00"
+  "downpayment_amount": "0.00",
+  "discount_amount": "1000.00"
 }
 ```
 * **Response (`201 Created`):**
@@ -208,6 +209,7 @@ flowchart TD
     "number_of_emis": 12,
     "number_of_advance_emi": 0,
     "downpayment_amount": "0.00",
+    "discount_amount": "1000.00",
     "estimated_emi_amount": "2083.33",
     "loan_application_code": "COLA261202",
     "schofee_status": "PENDING",

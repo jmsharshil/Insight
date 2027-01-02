@@ -21,6 +21,20 @@ from django.core.exceptions import ValidationError
 logger = logging.getLogger(__name__)
 
 
+def _resolve_is_topper_filter(request, topper_only=False):
+    if topper_only:
+        return True
+    raw = request.GET.get('is_topper')
+    if raw is None:
+        return None
+    val = str(raw).strip().lower()
+    if val in ('true', '1', 'yes'):
+        return True
+    if val in ('false', '0', 'no'):
+        return False
+    return None
+
+
 class SafeAPIView(APIView):
     def handle_exception(self, exc):
         response = None
@@ -195,6 +209,7 @@ class DashboardSummaryAPIView(SafeAPIView):
 
 class StudentAttendanceListAPIView(SafeAPIView):
     permission_classes = [IsAuthenticated]
+    topper_only = False
 
     def get(self, request):
         user = request.user
@@ -202,6 +217,10 @@ class StudentAttendanceListAPIView(SafeAPIView):
 
         from students.models import Student
         student_qs = Student.objects.filter(is_active=True).select_related('user', 'branch', 'batch')
+
+        is_topper_filter = _resolve_is_topper_filter(request, self.topper_only)
+        if is_topper_filter is not None:
+            student_qs = student_qs.filter(is_topper=is_topper_filter)
 
         if getattr(user, 'organization', None):
             student_qs = student_qs.filter(branch__organization=user.organization)
@@ -224,8 +243,8 @@ class StudentAttendanceListAPIView(SafeAPIView):
         # Filters
         student_id = request.GET.get('student_id')
         enrollment_no = request.GET.get('enrollment_no')
-        branch_id = request.GET.get('branch_id')
-        batch_id = request.GET.get('batch_id')
+        branch_id = request.GET.get('branch_id') or request.GET.get('branch')
+        batch_id = request.GET.get('batch_id') or request.GET.get('batch')
         course_id = request.GET.get('course_id')
         status_filter = request.GET.get('status')
         search_query = request.GET.get('search')
@@ -240,7 +259,9 @@ class StudentAttendanceListAPIView(SafeAPIView):
         if branch_id:
             student_qs = student_qs.filter(branch_id=branch_id)
         if batch_id:
-            student_qs = student_qs.filter(batch_id=batch_id)
+            student_qs = student_qs.filter(
+                Q(batch_id=batch_id) | Q(batch_enrollments__batch_id=batch_id)
+            ).distinct()
         if course_id:
             student_qs = student_qs.filter(batch__course_id=course_id)
         if status_filter:
@@ -313,6 +334,8 @@ class StudentAttendanceListAPIView(SafeAPIView):
                     'branch_name': s.branch.name if s.branch else None,
                     'batch_name': s.batch.name if s.batch else None,
                     'branch_id': str(s.branch.id) if s.branch else None,
+                    'batch_id': str(s.batch.id) if s.batch else None,
+                    'is_topper': s.is_topper,
                 },
                 'attendance_percentage': pct,
                 'present_count': present_count,
@@ -667,6 +690,7 @@ class StudentAttendanceDetailAPIView(SafeAPIView):
 
 class AttendanceHistoryAPIView(SafeAPIView):
     permission_classes = [IsAuthenticated]
+    topper_only = False
 
     def get(self, request):
         user = request.user
@@ -676,6 +700,10 @@ class AttendanceHistoryAPIView(SafeAPIView):
         from batches.models import TimetableSlot
 
         qs = AttendanceRecord.objects.all().select_related('student', 'student__user', 'batch', 'branch')
+
+        is_topper_filter = _resolve_is_topper_filter(request, self.topper_only)
+        if is_topper_filter is not None:
+            qs = qs.filter(student__is_topper=is_topper_filter)
 
         # Scoping by organization
         if getattr(user, 'organization', None):
@@ -770,6 +798,12 @@ class AttendanceHistoryAPIView(SafeAPIView):
                 continue
 
             history_list.append({
+                'student_id': str(r.student_id),
+                'student_name': r.student.full_name if r.student else None,
+                'admission_number': r.student.admission_number if r.student else None,
+                'batch_id': str(r.batch_id) if r.batch_id else None,
+                'batch_name': r.batch.name if r.batch else None,
+                'is_topper': r.student.is_topper if r.student else False,
                 'date': r.date,
                 'check_in_time': r.checked_in_at,
                 'check_out_time': r.checked_out_at,
@@ -809,6 +843,7 @@ class AttendanceHistoryAPIView(SafeAPIView):
 
 class BatchAttendanceRegisterAPIView(SafeAPIView):
     permission_classes = [IsAuthenticated]
+    topper_only = False
 
     def get(self, request, batch_id=None):
         # Filters
@@ -816,12 +851,18 @@ class BatchAttendanceRegisterAPIView(SafeAPIView):
         if not month:
             month = timezone.now().strftime('%Y-%m')
 
-        query_batch_id = request.GET.get('batch_id')
-        branch_id = request.GET.get('branch_id')
+        query_batch_id = request.GET.get('batch_id') or request.GET.get('batch')
+        branch_id = request.GET.get('branch_id') or request.GET.get('branch')
+        is_topper_filter = _resolve_is_topper_filter(request, self.topper_only)
 
         active_batch_id = batch_id or query_batch_id
 
-        sheet = get_batch_attendance_sheet(batch_id=active_batch_id, month=month, branch_id=branch_id)
+        sheet = get_batch_attendance_sheet(
+            batch_id=active_batch_id,
+            month=month,
+            branch_id=branch_id,
+            is_topper=is_topper_filter,
+        )
 
         from .utils import get_all_dates_in_month
         dates = get_all_dates_in_month(month)
@@ -834,6 +875,7 @@ class BatchAttendanceRegisterAPIView(SafeAPIView):
                 'roll_number': info['roll_number'],
                 'branch_name': info.get('branch_name', ''),
                 'batch_name': info.get('batch_name', ''),
+                'is_topper': info.get('is_topper', False),
                 'attendance': {}
             }
             for d in dates:
@@ -1748,6 +1790,7 @@ class AttendanceAuditAPIView(SafeAPIView):
 
 class BatchWiseAttendanceAPIView(SafeAPIView):
     permission_classes = [IsAuthenticated]
+    topper_only = False
 
     def get(self, request):
         user = request.user
@@ -1760,8 +1803,11 @@ class BatchWiseAttendanceAPIView(SafeAPIView):
         date = request.GET.get('date')
         date_from = request.GET.get('date_from')
         date_to = request.GET.get('date_to')
-        branch_id = request.GET.get('branch')
+        branch_id = request.GET.get('branch_id') or request.GET.get('branch')
+        batch_id = request.GET.get('batch_id') or request.GET.get('batch')
         faculty_id = request.GET.get('faculty')
+        is_topper_filter = _resolve_is_topper_filter(request, self.topper_only)
+        include_empty = request.GET.get('include_empty', '').lower() == 'true'
 
         from batches.models import Batch
         from students.models import Student
@@ -1770,7 +1816,9 @@ class BatchWiseAttendanceAPIView(SafeAPIView):
         batches = Batch.objects.all()
 
         if getattr(user, 'organization', None):
-            batches = batches.filter(branch__organization=user.organization)
+            batches = batches.filter(
+                Q(organization=user.organization) | Q(branch__organization=user.organization)
+            ).distinct()
 
         if role == 'faculty':
             batch_ids = list(user.faculty_profile.batch_assignments.values_list('batch_id', flat=True)) if hasattr(user, 'faculty_profile') else []
@@ -1778,16 +1826,22 @@ class BatchWiseAttendanceAPIView(SafeAPIView):
 
         if branch_id:
             batches = batches.filter(branch_id=branch_id)
+        if batch_id:
+            batches = batches.filter(id=batch_id)
         
         if faculty_id:
             faculty_batches = list(FacultyProfile.objects.filter(id=faculty_id).values_list('batch_assignments__batch_id', flat=True))
             batches = batches.filter(id__in=faculty_batches)
 
         records_qs = AttendanceRecord.objects.all()
+        if is_topper_filter is not None:
+            records_qs = records_qs.filter(student__is_topper=is_topper_filter)
         if getattr(user, 'organization', None):
             records_qs = records_qs.filter(branch__organization=user.organization)
         if branch_id:
             records_qs = records_qs.filter(branch_id=branch_id)
+        if batch_id:
+            records_qs = records_qs.filter(batch_id=batch_id)
         if role == 'faculty':
             faculty_batch_ids = list(user.faculty_profile.batch_assignments.values_list('batch_id', flat=True)) if hasattr(user, 'faculty_profile') else []
             records_qs = records_qs.filter(batch_id__in=faculty_batch_ids)
@@ -1835,7 +1889,16 @@ class BatchWiseAttendanceAPIView(SafeAPIView):
             absent = b_records.filter(status='absent').count()
             pct = round((present / total) * 100, 2) if total > 0 else 0.0
 
-            total_students = Student.objects.filter(batch=b, is_active=True).count()
+            student_count_qs = Student.objects.filter(
+                Q(batch=b) | Q(batch_enrollments__batch=b),
+                is_active=True,
+            ).distinct()
+            if is_topper_filter is not None:
+                student_count_qs = student_count_qs.filter(is_topper=is_topper_filter)
+            total_students = student_count_qs.count()
+
+            if self.topper_only and not include_empty and total_students == 0 and total == 0:
+                continue
 
             daily_attendance = []
             daily_records = b_records.values('date').annotate(
@@ -2370,3 +2433,27 @@ class EmployeeViolationsAPIView(SafeAPIView):
             'data': paginated,
             'message': 'Employee violations retrieved successfully.'
         })
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Topper-Scoped Attendance Views (mirror existing attendance APIs for toppers)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TopperStudentAttendanceListAPIView(StudentAttendanceListAPIView):
+    """GET /api/v1/attendance/toppers/students/ — student-wise attendance summary for toppers."""
+    topper_only = True
+
+
+class TopperAttendanceHistoryAPIView(AttendanceHistoryAPIView):
+    """GET /api/v1/attendance/toppers/history/ — attendance history for toppers."""
+    topper_only = True
+
+
+class TopperBatchAttendanceRegisterAPIView(BatchAttendanceRegisterAPIView):
+    """GET /api/v1/attendance/toppers/batches/[<batch_id>/]register/ — batch attendance register for toppers."""
+    topper_only = True
+
+
+class TopperBatchWiseAttendanceAPIView(BatchWiseAttendanceAPIView):
+    """GET /api/v1/attendance/toppers/batch-wise/ — batch-wise attendance summary for toppers."""
+    topper_only = True

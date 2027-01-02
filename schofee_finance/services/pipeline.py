@@ -601,13 +601,12 @@ class FinancePipelineService:
         advance_emis = int(loan_terms.get("number_of_advance_emi", 0))
         downpayment = Decimal(str(loan_terms.get("downpayment_amount", 0)))
         disc_amt = loan_terms.get("discount_amount")
-        disc_pct = loan_terms.get("discount_percentage")
 
         finance_app.number_of_emis = emis
         finance_app.number_of_advance_emi = advance_emis
         finance_app.downpayment_amount = downpayment
         finance_app.discount_amount = Decimal(str(disc_amt)) if disc_amt is not None else None
-        finance_app.discount_percentage = Decimal(str(disc_pct)) if disc_pct is not None else None
+        finance_app.discount_percentage = None
 
         terms_sig = hashlib.md5(json.dumps(loan_terms, sort_keys=True, default=str).encode()).hexdigest()[:8]
         idempotency_key = f"loan-{finance_app.external_application_ref}-{terms_sig}"
@@ -620,7 +619,7 @@ class FinancePipelineService:
             number_of_advance_emi=advance_emis,
             downpayment_amount=float(downpayment),
             discount_amount=float(disc_amt) if disc_amt is not None else None,
-            discount_percentage=float(disc_pct) if disc_pct is not None else None,
+            discount_percentage=None,
             idempotency_key=idempotency_key,
         )
 
